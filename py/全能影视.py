@@ -86,7 +86,8 @@ _SUBS = {
     "1": [("5", "动作片"), ("6", "喜剧片"), ("7", "爱情片"), ("8", "科幻片"),
           ("9", "恐怖片"), ("10", "剧情片"), ("11", "战争片"), ("12", "纪录片")],
     "2": [("13", "国产剧"), ("14", "香港剧"), ("15", "台湾剧"), ("16", "欧美剧"),
-          ("25", "韩国剧"), ("26", "日本剧"), ("27", "泰国剧"), ("28", "海外剧")],
+          ("25", "韩国剧"), ("26", "日本剧"), ("27", "泰国剧"), ("28", "海外剧"),
+          ("29", "短剧")],
     "3": [("30", "大陆综艺"), ("31", "港台综艺"), ("32", "日韩综艺"), ("33", "欧美综艺")],
     "4": [("34", "大陆动漫"), ("35", "日本动漫"), ("36", "欧美动漫"),
           ("37", "海外动漫"), ("38", "动画片")],
@@ -99,14 +100,14 @@ _AREAS = [
     {"n": "欧美", "v": "欧美"}, {"n": "泰国", "v": "泰国"}, {"n": "其他", "v": "其他"},
 ]
 _YEARS = [{"n": "全部", "v": ""}] + \
-         [{"n": str(y), "v": str(y)} for y in range(2026, 2006, -1)]
+         [{"n": str(y), "v": str(y)} for y in range(2026, 2011, -1)]
 _LANGS = [
     {"n": "全部", "v": ""}, {"n": "国语", "v": "国语"}, {"n": "粤语", "v": "粤语"},
-    {"n": "日语", "v": "日语"}, {"n": "韩语", "v": "韩语"}, {"n": "英语", "v": "英语"},
-    {"n": "法语", "v": "法语"}, {"n": "泰语", "v": "泰语"},
+    {"n": "英语", "v": "英语"}, {"n": "日语", "v": "日语"}, {"n": "韩语", "v": "韩语"},
+    {"n": "泰语", "v": "泰语"}, {"n": "法语", "v": "法语"},
 ]
 _SORTS = [
-    {"n": "人气", "v": "hit"}, {"n": "评分", "v": "commend"}, {"n": "时间", "v": "time"},
+    {"n": "时间", "v": "time"}, {"n": "人气", "v": "hit"}, {"n": "评分", "v": "commend"},
 ]
 
 FILTERS = {}
@@ -150,6 +151,12 @@ _RE_THUMB = re.compile(
 _RE_THUMB_HREF = re.compile(r'href="(/quanneng/\d+\.html)"', re.I)
 _RE_THUMB_TITLE = re.compile(r'title="([^"]+)"', re.I)
 _RE_BOX_PIC = re.compile(r'background:\s*url\(([^)]+)\)', re.I)
+# 锚点自身懒加载属性(搜索页 a.thumb.lazyload 封面挂 data-original)
+_RE_BOX_ANCHOR_PIC = re.compile(
+    r'(?:data-original|data-src)="([^"]+\.(?:jpg|jpeg|png|webp|gif)[^"]*)"', re.I)
+_RE_BOX_IMG = re.compile(
+    r'<img[^>]*?(?:data-original|data-src|src)="([^"]+\.(?:jpg|jpeg|png|webp|gif)[^"]*)"',
+    re.I)
 _RE_BOX_TITLE = re.compile(
     r'<h4 class="title[^"]*">\s*<a[^>]*title="([^"]*)"', re.I)
 _RE_BOX_SUB = re.compile(
@@ -259,7 +266,7 @@ class Spider(Spider):
     def _fix_url(self, url):
         if not url:
             return ""
-        url = url.strip()
+        url = url.strip().strip("\"'").rstrip(";").strip()
         if url.startswith("//"):
             return "https:" + url
         if url.startswith("http"):
@@ -321,6 +328,13 @@ class Spider(Spider):
                 title = mt.group(1) if mt else ""
                 mp = _RE_BOX_PIC.search(box)
                 pic = mp.group(1) if mp else ""
+            # 封面兜底: 锚背景图 → 锚点 data-original/data-src → 卡片 body 内 img
+            if not pic:
+                ma = _RE_BOX_ANCHOR_PIC.search(box)
+                pic = ma.group(1) if ma else ""
+            if not pic:
+                mi = _RE_BOX_IMG.search(box)
+                pic = mi.group(1) if mi else ""
             href = href.replace("&amp;", "&")
             if href in seen:
                 continue
@@ -465,6 +479,10 @@ class Spider(Spider):
             m = _RE_DETAIL_PIC.search(html)
             if m:
                 pic = self._fix_url(m.group(1))
+            else:
+                mi = _RE_BOX_IMG.search(html)
+                if mi:
+                    pic = self._fix_url(mi.group(1))
 
             # 元信息标签配对
             meta = {}
