@@ -260,27 +260,62 @@ class Spider(Spider):
             self.log("预热失败: %s" % e)
 
     def _fetch(self, url, timeout=20, headers=None):
-        """与历史八站一致的标准 fetch 调用 (已在用户壳子实测通关).
-        同时记录最后一次请求状态, 供空结果自检诊断使用."""
+        """多重降级取数: 兼容不同壳子的 fetch 实现差异.
+        沙箱标准调用可用, 但 Chaquopy/Android 壳子可能出现:
+          - verify=True 缺 CA 证书 -> SSLError
+          - fetch 签名只接受 url -> TypeError
+        依次尝试多种方式, 任一成功即返回. 同时记录诊断信息."""
         self._last_url = url
         self._last_html = ""
+        h = dict(getattr(self, "headers", {}))
+        if headers:
+            h.update(headers)
+
+        attempts = []
+
+        def _std():
+            return self.fetch(url, headers=h, timeout=timeout)
+
+        def _noverify():
+            return self.fetch(url, headers=h, timeout=timeout, verify=False)
+
+        def _minimal():
+            return self.fetch(url)
+
+        attempts.append(("std", _std))
+        attempts.append(("noverify", _noverify))
+        attempts.append(("minimal", _minimal))
+
+        # 终极兜底: 直接用 requests 模块, 完全绕开壳子 fetch
         try:
-            h = dict(self.headers)
-            if headers:
-                h.update(headers)
-            rsp = self.fetch(url, headers=h, timeout=timeout)
-            if hasattr(rsp, "text"):
-                text = rsp.text or ""
-            elif hasattr(rsp, "content"):
-                text = rsp.content.decode("utf-8", "ignore")
-            else:
-                text = str(rsp)
-            self._last_html = text
-            return text
-        except Exception as e:
-            self.log("fetch FAIL %s -> %s" % (url, e))
-            self._last_html = "FETCH_EXCEPTION:" + str(e)
-            return ""
+            import requests as _rq2
+
+            def _direct():
+                return _rq2.get(url, headers=h, timeout=timeout, verify=False)
+            attempts.append(("direct", _direct))
+        except Exception:
+            pass
+
+        errs = []
+        for tag, fn in attempts:
+            try:
+                rsp = fn()
+                if hasattr(rsp, "text"):
+                    text = rsp.text or ""
+                elif hasattr(rsp, "content"):
+                    text = rsp.content.decode("utf-8", "ignore")
+                else:
+                    text = str(rsp)
+                if text:
+                    self._last_html = text
+                    return text
+            except Exception as e:
+                errs.append("[%s]%s" % (tag, e))
+                continue
+        detail = " | ".join(errs)[:240]
+        self.log("fetch FAIL %s -> %s" % (url, detail))
+        self._last_html = "FETCH_EXCEPTION:" + detail
+        return ""
 
     def _diag_video(self, ctx=""):
         """空结果自检条: 把失败原因/URL/响应长度写进片名, 让壳子里一眼可见."""
@@ -290,20 +325,20 @@ class Spider(Spider):
         if not html:
             why = "请求失败或空响应"
         elif html.startswith("FETCH_EXCEPTION:"):
-            why = "异常:" + html[16:60]
+            why = "异常:" + html[16:]
         elif ("请稍候" in html) or ("正在验证" in html):
             why = "Cookie盾未通过"
         elif "搜索限制" in html:
             why = "搜索限频"
         elif len(html) < 500:
-            why = "响应过短(疑似拦截)"
+            why = "响应过短:" + html[:80]
         else:
             why = "页面无卡片(结构变化?)"
         return {
             "vod_id": "/list/2.html",
-            "vod_name": "【自检%s】%s" % (PYVER, why),
+            "vod_name": "【自检%s】%s" % (PYVER, why[:60]),
             "vod_pic": "",
-            "vod_remarks": "%s | len=%d | %s" % (ctx, ln, url[-100:]),
+            "vod_remarks": "%s | len=%d | %s" % (ctx, ln, why[:40]),
         }
 
     # ---- idc_search_browser 盾 (仅 search.php 接口) ----
