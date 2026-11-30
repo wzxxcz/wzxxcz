@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-全能影视 www.jspottery.com | TVBox Python 爬虫
+全能影视 www.jspottery.com | TVBox Python 爬虫 
 关键:
   - 破解 idc_search_browser JS Cookie 盾 (搜索/筛选接口专用, 列表/详情不设防)
   - 搜索限频 10 秒一次, 自动等待重试
@@ -189,10 +189,12 @@ _RE_GUARD_TOKEN = re.compile(r'idc_search_browser=([0-9a-f]+)')
 # 伦理片/成人向标题关键词黑名单 (基于站点真实伦理片标题校准的高精度词)
 # 注意: 不封杀"诱惑/欲望"等宽泛词, 避免误伤《百万诱惑》《猫妖的诱惑》等正常影片
 _ETHICS_KEYWORDS = (
-    "伦理", "人妻", "少妇", "情色", "色情", "欲乱", "情欲", "肉欲", "欲海",
-    "淫", "偷情", "性爱", "做爱", "床戏", "一夜情", "换妻", "巨乳",
-    "强奸", "轮奸", "乱伦", "群交", "奸情", "插翅难逃入洞房", "饥渴",
-    "艳母", "艳妇", "欲妇", "骚货", "骚母", "密穴", "高潮床", "糜烂",
+    "伦理", "人妻", "少妇", "熟女", "未亡人", "援交", "情色", "色情",
+    "欲乱", "情欲", "肉欲", "欲海", "淫", "偷情", "性爱", "做爱",
+    "床戏", "一夜情", "换妻", "巨乳", "强奸", "轮奸", "乱伦", "群交",
+    "奸情", "插翅难逃入洞房", "饥渴", "艳母", "艳妇", "欲妇", "骚货",
+    "骚母", "密穴", "高潮床", "糜烂", "ntr", "NTR", "欧尼酱", "后宫露营",
+    "鼠标光标",
 )
 
 # 正常作品白名单: 命中黑名单但属于知名正常影片, 放行 (避免误伤)
@@ -405,6 +407,8 @@ class Spider(Spider):
         """主体板块: list 页锚 #type-hot 横滑墙(active 前); 筛选页主体在
         myui-panel myui-panel-bg 面板(active 筛选面板排除); 其余兜底全量。"""
         ih = html.find('id="type-hot"')
+        if ih < 0:
+            ih = html.find('id="index-hot"')
         ia = html.find('myui-panel active')
         if ih > 0:
             end = ia if ia > ih else len(html)
@@ -423,12 +427,12 @@ class Spider(Spider):
         return html
 
 
-    def _extract_videos(self, html, filter_intro=False):
+    def _extract_videos(self, html, filter_intro=False, cut_segment=True):
         """box 开标签切片; 封面三级兜底; 备注/主演/评分提取; 伦理双侧拦截。"""
         videos, seen = [], set()
         if not html:
             return videos
-        seg = self._main_segment(html)
+        seg = self._main_segment(html) if cut_segment else html
         opens = [m.start() for m in _RE_BOX.finditer(seg)]
         for i, op in enumerate(opens):
             end = opens[i + 1] if i + 1 < len(opens) else len(seg)
@@ -491,13 +495,26 @@ class Spider(Spider):
         return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
+        try:
+            return self._home_video_impl()
+        except Exception as e:
+            self.log("home FAIL %s" % e)
+            return {"list": []}
+
+    def _home_video_impl(self):
         self._warm_up()
         html = self._fetch(self.site_url + "/")
-        videos = self._extract_videos(html)
+        videos = self._extract_videos(html, cut_segment=False)
         self.log("home: %d 条" % len(videos))
         return {"list": videos}
 
     def categoryContent(self, tid, pg, filter, extend):
+        try:
+            return self._category_impl(tid, pg, filter, extend)
+        except Exception as e:
+            self.log("category FAIL %s" % e)
+            return {"list": [], "page": 1, "pagecount": 1, "limit": 15, "total": 0}
+    def _category_impl(self, tid, pg, filter, extend):
         self._warm_up()
         page = int(pg) if pg else 1
         if isinstance(extend, str):
@@ -559,10 +576,8 @@ class Spider(Spider):
         self.log("  %d 条, 总页数: %s" % (len(videos), pagecount))
         return {
             "list": videos, "page": page, "pagecount": pagecount,
-            "limit": limit, "total": len(videos),
+            "limit": limit, "total": limit * pagecount,
         }
-
-
     def searchContent(self, key, quick, pg="1"):
         try:
             page = int(pg) if pg else 1
@@ -575,7 +590,7 @@ class Spider(Spider):
             if _RE_SEARCH_EMPTY.search(seg) or seg.count("myui-vodlist__box") == 0:
                 videos = []
             else:
-                videos = self._extract_videos(seg, filter_intro=True)
+                videos = self._extract_videos(seg, filter_intro=True, cut_segment=False)
             return {
                 "list": videos, "page": page,
                 "pagecount": self._page_count(seg or html),
@@ -590,6 +605,13 @@ class Spider(Spider):
         return self.searchContent(key, quick, pg)
 
     def detailContent(self, ids):
+        try:
+            return self._detail_impl(ids)
+        except Exception as e:
+            self.log("detail FAIL %s" % e)
+            return {"list": []}
+
+    def _detail_impl(self, ids):
         if not ids:
             return {"list": []}
         vod_id = str(ids[0])
@@ -716,9 +738,14 @@ class Spider(Spider):
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url),
         }]}
-
-
     def playerContent(self, flag, id, vipFlags):
+        try:
+            return self._player_impl(flag, id, vipFlags)
+        except Exception as e:
+            self.log("player FAIL %s" % e)
+            return {"parse": 1, "playUrl": "", "url": "", "header": {}}
+
+    def _player_impl(self, flag, id, vipFlags):
         raw = str(id)
         play_page = raw if raw.startswith("http") else self._fix_url(raw)
         self.log("player: %s" % play_page)
@@ -751,8 +778,6 @@ class Spider(Spider):
                "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
         self._play_cache[raw] = (now, res)
         return res
-
-
     def _resolve_master(self, url):
         """master m3u8 解析到首条子流; 裸子流/mp4/异常原样返回。"""
         try:
