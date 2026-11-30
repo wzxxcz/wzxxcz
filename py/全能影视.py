@@ -276,46 +276,32 @@ class Spider(Spider):
     def _fetch_guarded(self, url, timeout=20):
         """搜索/筛选接口: JS Cookie 盾 + 10秒限频, 自动重试.
 
-        盾页 JS: document.cookie="idc_search_browser=<hex>; Path=/; Secure"
-                 然后带 _idc_pass=<base36时间戳+6位随机> 重定向.
-        关键: 必须通过【显式 Cookie 请求头】携带 token —— 不能只靠
-        session cookie jar, 因为 TVBox 壳子的 fetch 常每次新建连接,
-        cookie jar 不持久, 盾会反复触发导致筛选空列表.
+        盾页 JS: document.cookie="idc_search_browser=<hex>; Max-Age=1800; Path=/; SameSite=Lax"...
+                 然后带 _idc_pass=<base36时间戳+6位随机> 跳转回原地址.
+        关键: 本壳子(Chaquo/FongMi)的基类 fetch 是 requests.get 直连,
+        【没有 session、没有 cookie jar】(已核对 fish2018webhtv 源码:
+        base/spider.py 的 fetch 直接 requests.get(...), 无 Session)。
+        因此 token 必须通过【显式 Cookie 请求头】携带, 不能依赖任何
+        self._sess / self._s 之类的 session 属性 —— 那些属性在本壳子里
+        根本不存在, 会导致盾反复触发、筛选永远空列表。
         """
-        token = ""
-        host_only = self.site_url.split("://")[-1]      # www.jspottery.com
-        root_dom = ".".join(host_only.split(".")[-2:])  # jspottery.com
-
-        # 适配不同壳子的 session 属性名 (标准 fallback=_sess, TVBox 壳子=_s)
-        sess = getattr(self, "_sess", None) or getattr(self, "_s", None)
-
         for attempt in range(6):
             text = self._fetch(url, timeout=timeout)
             if not _is_blocked(text):
                 return text
 
+            # 盾页: 提取 token, 用显式 Cookie 头 + _idc_pass 重放
             m = _RE_GUARD_TOKEN.search(text)
-            if m:
-                token = m.group(1)
-                self.log("盾: 取得 token=%s..." % token[:8])
-                # 写进 session jar (TVBox 壳子 fetch 通常复用同一 session)
-                if sess is not None:
-                    for dom in (host_only, root_dom, None):
-                        try:
-                            if dom:
-                                sess.cookies.set(
-                                    "idc_search_browser", token, domain=dom, path="/")
-                            else:
-                                sess.cookies.set("idc_search_browser", token)
-                        except Exception:
-                            pass
-
-            # 模拟 JS 跳转: 带 _idc_pass 重放 (cookie 已在 jar 中自动携带)
+            token = m.group(1) if m else ""
             pass_val = _b36(int(time.time() * 1000)) + \
                 "".join(random.choices("0123456789abcdefghijklmnopqrstuvwxyz", k=6))
             sep = "&" if "?" in url else "?"
             replay_url = url + sep + "_idc_pass=" + pass_val
-            text = self._fetch(replay_url, timeout=timeout)
+            extra = {}
+            if token:
+                extra["Cookie"] = "idc_search_browser=" + token
+                self.log("盾 token=%s..., 显式Cookie重放" % token[:8])
+            text = self._fetch(replay_url, timeout=timeout, headers=extra)
             if not _is_blocked(text):
                 return text
 
