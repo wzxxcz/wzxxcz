@@ -228,34 +228,61 @@ class Spider(Spider):
             self.log("预热失败: %s" % e)
 
     def _fetch(self, url, timeout=15, headers=None, cookies=None):
-        """连接层(v8重写): 标准 fetch 优先; 失败自动用硬编码IP+Host直连绕过DNS污染."""
+        """连接层(v9): 四层降级, 每层记录失败原因.
+        L1 精确复刻修改前可用的调用; L2 关证书验证(Chaquopy 缺 CA);
+        L3 requests 直连; L4 硬编码 IP + Host 绕过 DNS."""
+        self._last_url = url
+        self._fetch_errs = []
         h = dict(self.headers)
         if headers:
             h.update(headers)
-        # 1) 标准 fetch (修改前可用写法)
+        # L1) 与修改前正常版完全一致的调用
         try:
-            rsp = self.fetch(url, headers=h, cookies=cookies, timeout=timeout)
-            text = self._resp_text(rsp)
+            text = self._resp_text(self.fetch(url, headers=h, timeout=timeout))
+            if text:
+                return text
+            self._fetch_errs.append("L1:空响应")
+        except Exception as e:
+            self._fetch_errs.append("L1:%s" % type(e).__name__)
+        # L2) verify=False (缺 CA 证书时 SSLError 是 ConnectionError 子类)
+        try:
+            text = self._resp_text(self.fetch(url, headers=h, timeout=timeout, verify=False))
             if text:
                 return text
         except Exception as e:
-            self.log("fetch失败, 尝试IP直连: %s" % type(e).__name__)
-        # 2) 硬编码 IP + Host 头直连 (绕过 DNS)
-        for ip in HOST_IPS:
+            self._fetch_errs.append("L2:%s" % type(e).__name__)
+        # L3) requests 直连, 完全绕开壳子 fetch
+        try:
+            import requests as _rq
             try:
-                import socket
-                parts = urllib.parse.urlparse(url)
-                ipurl = url.replace(parts.netloc, ip, 1)
-                hh = dict(h)
-                hh["Host"] = parts.netloc
-                import requests as _rq
-                rsp = _rq.get(ipurl, headers=hh, cookies=cookies, timeout=timeout, verify=False)
-                text = self._resp_text(rsp)
-                if text:
-                    self.log("IP直连成功: %s" % ip)
-                    return text
-            except Exception as e:
-                self.log("IP直连失败 %s: %s" % (ip, type(e).__name__))
+                import urllib3 as _u3
+                _u3.disable_warnings()
+            except Exception:
+                pass
+            text = self._resp_text(_rq.get(url, headers=h, cookies=cookies,
+                                           timeout=timeout, verify=False))
+            if text:
+                return text
+        except Exception as e:
+            self._fetch_errs.append("L3:%s" % type(e).__name__)
+        # L4) 硬编码 IP + Host 头直连 (绕过 DNS 污染)
+        try:
+            import requests as _rq
+            parts = urllib.parse.urlparse(url)
+            hh = dict(h)
+            hh["Host"] = parts.netloc
+            for ip in HOST_IPS:
+                try:
+                    text = self._resp_text(_rq.get(url.replace(parts.netloc, ip, 1),
+                                                   headers=hh, cookies=cookies,
+                                                   timeout=timeout, verify=False))
+                    if text:
+                        return text
+                except Exception as e:
+                    self._fetch_errs.append("L4:%s" % type(e).__name__)
+        except Exception as e:
+            self._fetch_errs.append("L4:%s" % type(e).__name__)
+        self.log("fetch 全部失败 %s -> %s" % (url, "|".join(self._fetch_errs)))
         return ""
 
     def _resp_text(self, rsp):
@@ -433,6 +460,15 @@ class Spider(Spider):
         videos = self._extract_videos(html)
         pagecount = self._page_count(html)
         self.log("  %d 条, 总页数: %s" % (len(videos), pagecount))
+        # 空结果诊断条: 显示四层取数各自的失败类型 (正常出片时不出现)
+        if not videos:
+            errs = "|".join(getattr(self, "_fetch_errs", []) or ["L?:无记录"])[:80]
+            videos = [{
+                "vod_id": "/list/2.html",
+                "vod_name": "【诊断v9】%s" % errs[:34],
+                "vod_pic": "",
+                "vod_remarks": errs,
+            }]
         return {
             "list": videos, "page": page, "pagecount": pagecount,
             "limit": 48, "total": pagecount * 48,
