@@ -179,6 +179,22 @@ _RE_NOW = re.compile(r'var now="([^"]+)"', re.I)
 _RE_GUARD_TOKEN = re.compile(r'idc_search_browser=([0-9a-f]+)')
 
 
+# 伦理片/成人向标题关键词黑名单 (基于站点真实伦理片标题校准的高精度词)
+# 注意: 不封杀"诱惑/欲望"等宽泛词, 避免误伤《百万诱惑》《猫妖的诱惑》等正常影片
+_ETHICS_KEYWORDS = (
+    "伦理", "人妻", "少妇", "情色", "色情", "欲乱", "情欲", "肉欲", "欲海",
+    "淫", "偷情", "性爱", "做爱", "床戏", "一夜情", "换妻", "巨乳",
+    "强奸", "轮奸", "乱伦", "群交", "奸情", "插翅难逃入洞房", "饥渴",
+    "艳母", "艳妇", "欲妇", "骚货", "骚母", "密穴", "高潮床", "糜烂",
+)
+
+# 简介中的伦理特征词 (搜索结果卡片带简介, 二次过滤)
+_ETHICS_INTRO_KEYWORDS = (
+    "伦理", "情色", "肉欲", "欲望纠葛", "肌肤之亲", "床笫", "肉体关系",
+    "情欲纠葛", "欲火", "肉体的", "身体交换",
+)
+
+
 def _b36(n):
     chars = "0123456789abcdefghijklmnopqrstuvwxyz"
     out = ""
@@ -303,12 +319,24 @@ class Spider(Spider):
         return s.strip()
 
     def _is_ethics(self, name):
-        """过滤所有伦理片"""
+        """过滤所有伦理片/成人向标题"""
         if not name:
             return False
-        return "伦理" in name
+        for kw in _ETHICS_KEYWORDS:
+            if kw in name:
+                return True
+        return False
 
-    def _extract_videos(self, html):
+    def _is_ethics_intro(self, intro):
+        """简介中的伦理特征二次过滤 (搜索结果用)"""
+        if not intro:
+            return False
+        for kw in _ETHICS_INTRO_KEYWORDS:
+            if kw in intro:
+                return True
+        return False
+
+    def _extract_videos(self, html, filter_intro=False):
         """列表卡片: (href, title, pic) + pic-text 备注"""
         videos = []
         seen = set()
@@ -319,6 +347,14 @@ class Spider(Spider):
         for href, rem in _RE_PIC_TEXT.findall(html):
             remarks_map[href] = self._clean(rem)[:20]
 
+        # 搜索结果卡片自带简介 → 简介级伦理过滤
+        intro_map = {}
+        if filter_intro:
+            for intro, href in re.findall(
+                    r'简介：</span>([\s\S]*?)<a href="(/quanneng/\d+\.html)">详情',
+                    html, re.S | re.I):
+                intro_map[href] = self._clean(intro)
+
         cards = _RE_CARD.findall(html) or _RE_CARD_LOOSE.findall(html)
         for href, title, pic in cards:
             if href in seen:
@@ -326,6 +362,8 @@ class Spider(Spider):
             seen.add(href)
             name = self._clean(title)[:100]
             if self._is_ethics(name):
+                continue
+            if filter_intro and self._is_ethics_intro(intro_map.get(href, "")):
                 continue
             videos.append({
                 "vod_id": href,
@@ -429,7 +467,7 @@ class Spider(Spider):
             self.site_url, keyword, page)
         self.log("search: %s" % url)
         html = self._fetch_guarded(url)
-        videos = self._extract_videos(html)
+        videos = self._extract_videos(html, filter_intro=True)
         self.log("  %d 条" % len(videos))
         pagecount = self._page_count(html)
         return {
