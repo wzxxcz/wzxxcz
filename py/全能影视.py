@@ -60,13 +60,12 @@ except ImportError:
 
 
 HOST = "https://www.jspottery.com"
+# 硬编码 IP: 用于绕过壳子环境的 DNS 污染 (v8 重写连接层)
+HOST_IPS = ["103.118.241.204"]
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
-
-# 版本标记: 空结果自检条会带上它, 用于确认壳子是否加载了本版本
-PYVER = "v7"
 
 # 一级分类 (短剧独立一级, 不放电视剧)
 CLASSES = [
@@ -109,11 +108,6 @@ _ORDERS = [{"n": "全部", "v": ""},
            {"n": "人气", "v": "hit"},
            {"n": "评分", "v": "commend"}]
 
-# 状态 (网站筛选页: 全部/完结/连载中 → state w/l)
-_STATES = [{"n": "全部", "v": ""},
-           {"n": "完结", "v": "w"},
-           {"n": "连载中", "v": "l"}]
-
 FILTERS = {}
 for c in CLASSES:
     tid = c["type_id"]
@@ -124,7 +118,6 @@ for c in CLASSES:
         {"key": "area", "name": "地区", "value": _AREAS},
         {"key": "year", "name": "年份", "value": _YEARS},
         {"key": "yuyan", "name": "语言", "value": _LANGS},
-        {"key": "state", "name": "状态", "value": _STATES},
         {"key": "order", "name": "排序", "value": _ORDERS},
     ]
 
@@ -175,8 +168,7 @@ _RE_META_DESC = re.compile(
 _RE_TABS = re.compile(
     r'<a href="#(playlist\d+)" data-toggle="tab">([^<]+)</a>', re.I)
 _RE_PLAYLIST_BLOCK = re.compile(
-    r'<div id="(playlist\d+)" class="tab-pane[^"]*">([\s\S]*?)</div>\s*'
-    r'(?=\s*(?:</div>|<div|<!--))',
+    r'<div id="(playlist\d+)" class="tab-pane[^"]*">([\s\S]*?)</div>\s*(?:</div>|<div|<!--)',
     re.S | re.I)
 _RE_EP = re.compile(
     r'<a title="[^"]*" href="(/play/\d+-\d+-\d+\.html)"[^>]*>([^<]+)</a>', re.I)
@@ -186,30 +178,6 @@ _RE_NOW = re.compile(r'var now="([^"]+)"', re.I)
 
 # 盾特征
 _RE_GUARD_TOKEN = re.compile(r'idc_search_browser=([0-9a-f]+)')
-
-
-# 伦理片/成人向标题关键词黑名单 (基于站点真实伦理片标题校准的高精度词)
-# 注意: 不封杀"诱惑/欲望"等宽泛词, 避免误伤《百万诱惑》《猫妖的诱惑》等正常影片
-_ETHICS_KEYWORDS = (
-    "伦理", "人妻", "少妇", "情色", "色情", "欲乱", "情欲", "肉欲", "欲海",
-    "淫", "偷情", "性爱", "做爱", "床戏", "一夜情", "换妻", "巨乳",
-    "强奸", "轮奸", "乱伦", "群交", "奸情", "插翅难逃入洞房", "饥渴",
-    "艳母", "艳妇", "欲妇", "骚货", "骚母", "密穴", "高潮床", "糜烂",
-)
-
-# 正常作品白名单: 命中黑名单但属于知名正常影片, 放行 (避免误伤)
-# 例: 《情色漫画老师》是知名日本动漫 エロマンガ先生; "偷情报"非"偷情"
-_ETHICS_WHITELIST = (
-    "情色漫画老师",   # 日本动漫 エロマンガ先生
-    "情色小说家",     # 正经日本剧情剧
-    "偷情报",         # "偷情报"不是"偷情"
-)
-
-# 简介中的伦理特征词 (搜索结果卡片带简介, 二次过滤)
-_ETHICS_INTRO_KEYWORDS = (
-    "伦理", "情色", "肉欲", "欲望纠葛", "肌肤之亲", "床笫", "肉体关系",
-    "情欲纠葛", "欲火", "肉体的", "身体交换",
-)
 
 
 def _b36(n):
@@ -259,6 +227,37 @@ class Spider(Spider):
         except Exception as e:
             self.log("预热失败: %s" % e)
 
+    def _fetch(self, url, timeout=15, headers=None, cookies=None):
+        """连接层(v8重写): 标准 fetch 优先; 失败自动用硬编码IP+Host直连绕过DNS污染."""
+        h = dict(self.headers)
+        if headers:
+            h.update(headers)
+        # 1) 标准 fetch (修改前可用写法)
+        try:
+            rsp = self.fetch(url, headers=h, cookies=cookies, timeout=timeout)
+            text = self._resp_text(rsp)
+            if text:
+                return text
+        except Exception as e:
+            self.log("fetch失败, 尝试IP直连: %s" % type(e).__name__)
+        # 2) 硬编码 IP + Host 头直连 (绕过 DNS)
+        for ip in HOST_IPS:
+            try:
+                import socket
+                parts = urllib.parse.urlparse(url)
+                ipurl = url.replace(parts.netloc, ip, 1)
+                hh = dict(h)
+                hh["Host"] = parts.netloc
+                import requests as _rq
+                rsp = _rq.get(ipurl, headers=hh, cookies=cookies, timeout=timeout, verify=False)
+                text = self._resp_text(rsp)
+                if text:
+                    self.log("IP直连成功: %s" % ip)
+                    return text
+            except Exception as e:
+                self.log("IP直连失败 %s: %s" % (ip, type(e).__name__))
+        return ""
+
     def _resp_text(self, rsp):
         if rsp is None:
             return ""
@@ -271,160 +270,28 @@ class Spider(Spider):
                 return str(rsp)
         return str(rsp)
 
-    def _fetch(self, url, timeout=15, headers=None, cookies=None):
-        """重写连接层: 多路径尝试, 任一成功即返回.
-        壳子报 ConnectionError(DNS污染/线路不通), 依次尝试:
-          1) 标准 fetch  2) 精简 fetch  3) verify=False
-          4) requests 直连  5) 解析IP直连(绕过DNS)  6) 强制官方域名重写
-        同时把每种尝试的结果记录到诊断信息."""
-        self._last_url = url
-        self._last_html = ""
-        h = dict(getattr(self, "headers", {}) or {})
-        if headers:
-            h.update(headers)
-        errs = []
-
-        # 1) 标准 fetch (修改前可用写法)
-        try:
-            if cookies:
-                rsp = self.fetch(url, headers=h, cookies=cookies, timeout=timeout)
-            else:
-                rsp = self.fetch(url, headers=h, timeout=timeout)
-            t = self._resp_text(rsp)
-            if t:
-                self._last_html = t
-                return t
-        except Exception as e:
-            errs.append("std:" + type(e).__name__)
-
-        # 2) 精简签名 (只传 url)
-        try:
-            t = self._resp_text(self.fetch(url))
-            if t:
-                self._last_html = t
-                return t
-        except Exception as e:
-            errs.append("min:" + type(e).__name__)
-
-        # 3) verify=False
-        try:
-            t = self._resp_text(self.fetch(url, headers=h, timeout=timeout, verify=False))
-            if t:
-                self._last_html = t
-                return t
-        except Exception as e:
-            errs.append("nv:" + type(e).__name__)
-
-        # 4) requests 直连 (绕开壳子 fetch 实现)
-        try:
-            import requests as _rq
-            if cookies:
-                rsp = _rq.get(url, headers=h, cookies=cookies, timeout=timeout, verify=False)
-            else:
-                rsp = _rq.get(url, headers=h, timeout=timeout, verify=False)
-            t = self._resp_text(rsp)
-            if t:
-                self._last_html = t
-                return t
-        except Exception as e:
-            errs.append("req:" + type(e).__name__)
-
-        # 5) 解析 IP 直连 (绕过 DNS 污染)
-        try:
-            import socket
-            import requests as _rq
-            parts = urllib.parse.urlparse(url)
-            dom = parts.netloc.split(":")[0]
-            ip = socket.gethostbyname(dom)
-            ipurl = url.replace(dom, ip, 1)
-            hh = dict(h)
-            hh["Host"] = parts.netloc
-            rsp = _rq.get(ipurl, headers=hh, timeout=timeout, verify=False)
-            t = self._resp_text(rsp)
-            if t:
-                self._last_html = t
-                return t
-        except Exception as e:
-            errs.append("ip:" + type(e).__name__)
-
-        # 6) 强制官方域名重写 (site 配错时)
-        try:
-            if HOST not in url:
-                parts = urllib.parse.urlparse(url)
-                newurl = HOST + parts.path + (("?" + parts.query) if parts.query else "")
-                import requests as _rq
-                rsp = _rq.get(newurl, headers=h, timeout=timeout, verify=False)
-                t = self._resp_text(rsp)
-                if t:
-                    self._last_html = t
-                    return t
-        except Exception as e:
-            errs.append("host:" + type(e).__name__)
-
-        detail = "|".join(errs) or "all-failed"
-        self.log("fetch FAIL %s -> %s" % (url, detail))
-        self._last_html = "FETCH_EXCEPTION:" + detail
-        return ""
-
-    def _diag_video(self, ctx=""):
-        """空结果自检条: 把失败原因/URL/响应长度写进片名, 让壳子里一眼可见."""
-        url = getattr(self, "_last_url", "")
-        html = getattr(self, "_last_html", "")
-        ln = len(html) if html else 0
-        if not html:
-            why = "请求失败或空响应"
-        elif html.startswith("FETCH_EXCEPTION:"):
-            detail = html[16:]
-            tm = re.search(r'\[std\]([A-Za-z]+)', detail)
-            etype = tm.group(1) if tm else "Err"
-            why = "%s|%s" % (etype, detail[:50])
-        elif ("请稍候" in html) or ("正在验证" in html):
-            why = "Cookie盾未通过"
-        elif "搜索限制" in html:
-            why = "搜索限频"
-        elif len(html) < 500:
-            why = "响应过短:" + html[:80]
-        else:
-            why = "页面无卡片(结构变化?)"
-        return {
-            "vod_id": "/list/2.html",
-            "vod_name": "【自检%s】%s" % (PYVER, why[:60]),
-            "vod_pic": "",
-            "vod_remarks": "%s | len=%d | %s" % (ctx, ln, url),
-        }
 
     # ---- idc_search_browser 盾 (仅 search.php 接口) ----
     def _fetch_guarded(self, url, timeout=20):
-        """搜索/筛选接口: JS Cookie 盾 + 10秒限频, 自动重试.
-
-        盾页 JS: document.cookie="idc_search_browser=<hex>; Max-Age=1800; Path=/; SameSite=Lax"...
-                 然后带 _idc_pass=<base36时间戳+6位随机> 跳转回原地址.
-        关键: 本壳子(Chaquo/FongMi)的基类 fetch 是 requests.get 直连,
-        【没有 session、没有 cookie jar】(已核对 fish2018webhtv 源码:
-        base/spider.py 的 fetch 直接 requests.get(...), 无 Session)。
-        因此 token 必须通过【显式 Cookie 请求头】携带, 不能依赖任何
-        self._sess / self._s 之类的 session 属性 —— 那些属性在本壳子里
-        根本不存在, 会导致盾反复触发、筛选永远空列表。
-        """
-        for attempt in range(6):
+        """搜索/筛选接口: JS Cookie 盾 + 10秒限频, 自动重试"""
+        for attempt in range(4):
             text = self._fetch(url, timeout=timeout)
             if not _is_blocked(text):
                 return text
 
-            # 盾页: 提取 token, 用【基类原生 cookies 参数 + Cookie 请求头】双保险重放
             m = _RE_GUARD_TOKEN.search(text)
             token = m.group(1) if m else ""
-            pass_val = _b36(int(time.time() * 1000)) + \
-                "".join(random.choices("0123456789abcdefghijklmnopqrstuvwxyz", k=6))
-            sep = "&" if "?" in url else "?"
-            replay_url = url + sep + "_idc_pass=" + pass_val
-            extra = {}
-            ck = None
             if token:
-                extra["Cookie"] = "idc_search_browser=" + token
-                ck = {"idc_search_browser": token}
-                self.log("盾 token=%s..., cookies+header双保险重放" % token[:8])
-            text = self._fetch(replay_url, timeout=timeout, headers=extra, cookies=ck)
+                self.log("盾: 取得 token=%s..." % token[:8])
+
+            # 模拟 JS 跳转: 显式 Cookie + _idc_pass 重放 (不依赖 session)
+            pass_val = _b36(int(time.time() * 1000)) + \
+                "".join(random.choices("0123456789abcdefghijklmnopqrstuvwxyz", k=8))
+            sep = "&" if "?" in url else "?"
+            extra = {"Cookie": "idc_search_browser=" + token} if token else None
+            ck = {"idc_search_browser": token} if token else None
+            text = self._fetch(url + sep + "_idc_pass=" + pass_val,
+                               timeout=timeout, headers=extra, cookies=ck)
             if not _is_blocked(text):
                 return text
 
@@ -461,27 +328,12 @@ class Spider(Spider):
         return s.strip()
 
     def _is_ethics(self, name):
-        """过滤所有伦理片/成人向标题 (白名单例外: 知名正常作品放行)"""
+        """过滤所有伦理片"""
         if not name:
             return False
-        for w in _ETHICS_WHITELIST:
-            if w in name:
-                return False
-        for kw in _ETHICS_KEYWORDS:
-            if kw in name:
-                return True
-        return False
+        return "伦理" in name
 
-    def _is_ethics_intro(self, intro):
-        """简介中的伦理特征二次过滤 (搜索结果用)"""
-        if not intro:
-            return False
-        for kw in _ETHICS_INTRO_KEYWORDS:
-            if kw in intro:
-                return True
-        return False
-
-    def _extract_videos(self, html, filter_intro=False):
+    def _extract_videos(self, html):
         """列表卡片: (href, title, pic) + pic-text 备注"""
         videos = []
         seen = set()
@@ -492,14 +344,6 @@ class Spider(Spider):
         for href, rem in _RE_PIC_TEXT.findall(html):
             remarks_map[href] = self._clean(rem)[:20]
 
-        # 搜索结果卡片自带简介 → 简介级伦理过滤
-        intro_map = {}
-        if filter_intro:
-            for intro, href in re.findall(
-                    r'简介：</span>([\s\S]*?)<a href="(/quanneng/\d+\.html)">详情',
-                    html, re.S | re.I):
-                intro_map[href] = self._clean(intro)
-
         cards = _RE_CARD.findall(html) or _RE_CARD_LOOSE.findall(html)
         for href, title, pic in cards:
             if href in seen:
@@ -507,8 +351,6 @@ class Spider(Spider):
             seen.add(href)
             name = self._clean(title)[:100]
             if self._is_ethics(name):
-                continue
-            if filter_intro and self._is_ethics_intro(intro_map.get(href, "")):
                 continue
             videos.append({
                 "vod_id": href,
@@ -557,38 +399,17 @@ class Spider(Spider):
                 del extend[k]
 
         # 类型子分类 → 替换 tid
-        real_tid = str(tid)
+        real_tid = tid
         if extend.get("class"):
             real_tid = str(extend["class"])
             del extend["class"]
 
-        # 兼容壳子传来的组合 tid (如 138 = 电视剧2 + 国产剧13):
-        # 未知 tid 归一化为网站认识的类型 id
-        _VALID_TIDS = set("1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 "
-                          "25 26 27 28 29 30 31 32 33 34 35 36 37 38".split())
-        if real_tid not in _VALID_TIDS:
-            # 尝试拆解组合 tid (如 138 = 国产剧13 + 后缀8):
-            # 优先取前导两位/前导位, 再试后两位/去首位
-            fixed = ""
-            for cand in (real_tid[:2], real_tid[:-1], real_tid[-2:], real_tid[1:]):
-                if cand in _VALID_TIDS:
-                    fixed = cand
-                    break
-            if not fixed:
-                # 从 class 值或一级分类推断
-                fixed = str(extend.get("class") or tid)
-            self.log("未知tid=%s → 归一化=%s" % (real_tid, fixed))
-            real_tid = fixed
-            if fixed not in _VALID_TIDS:
-                real_tid = "2"  # 兜底电视剧
-
         area = extend.get("area", "")
         year = extend.get("year", "")
         yuyan = extend.get("yuyan", "")
-        state = extend.get("state", "")
         order = extend.get("order", "")
 
-        if not (area or year or yuyan or state or order):
+        if not (area or year or yuyan or order):
             # 纯分类/子分类列表
             url = "%s/list/%s.html" % (self.site_url, real_tid) if page <= 1 \
                 else "%s/list/%s-%d.html" % (self.site_url, real_tid, page)
@@ -603,8 +424,6 @@ class Spider(Spider):
                 params["year"] = year
             if yuyan:
                 params["yuyan"] = yuyan
-            if state:
-                params["state"] = state
             if order:
                 params["order"] = order
             url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
@@ -613,41 +432,6 @@ class Spider(Spider):
 
         videos = self._extract_videos(html)
         pagecount = self._page_count(html)
-
-        # 空结果兜底: 去掉筛选条件逐层降级重试 (壳子参数偶发不兼容时保底出片)
-        ext_map = {"area": area, "year": year, "yuyan": yuyan,
-                   "state": state, "order": order}
-        if not videos and any(ext_map.values()):
-            self.log("筛选空结果, 降级重试...")
-            for drop_key in ("state", "order", "yuyan", "area", "year"):
-                if not ext_map.get(drop_key):
-                    continue
-                p2 = {"page": page, "searchtype": "5", "tid": real_tid}
-                for k, v in ext_map.items():
-                    if v and k != drop_key:
-                        p2[k] = v
-                u2 = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(p2))
-                h2 = self._fetch_guarded(u2)
-                v2 = self._extract_videos(h2)
-                if v2:
-                    self.log("  降级[去%s]成功: %d条" % (drop_key, len(v2)))
-                    videos, pagecount = v2, self._page_count(h2)
-                    break
-            # 仍空则回退到该 tid 的纯列表页
-            if not videos:
-                u3 = "%s/list/%s.html" % (self.site_url, real_tid)
-                h3 = self._fetch(u3)
-                videos = self._extract_videos(h3)
-                if videos:
-                    pagecount = self._page_count(h3)
-                    self.log("  回退列表页成功: %d条" % len(videos))
-
-        # 空结果自检: 返回一条带诊断信息的影片, 便于在壳子里确认版本与失败原因
-        if not videos:
-            videos = [self._diag_video("tid=%s" % real_tid)]
-            pagecount = 1
-            self.log("空结果, 已插入自检条")
-
         self.log("  %d 条, 总页数: %s" % (len(videos), pagecount))
         return {
             "list": videos, "page": page, "pagecount": pagecount,
@@ -670,7 +454,7 @@ class Spider(Spider):
             self.site_url, keyword, page)
         self.log("search: %s" % url)
         html = self._fetch_guarded(url)
-        videos = self._extract_videos(html, filter_intro=True)
+        videos = self._extract_videos(html)
         self.log("  %d 条" % len(videos))
         pagecount = self._page_count(html)
         return {
@@ -707,11 +491,6 @@ class Spider(Spider):
             if m:
                 name = self._clean(m.group(1))
         name = name or vod_id
-
-        # ===== 伦理片拦截: 详情页也必须拦 (防止历史/收藏/直链点进去看到) =====
-        if self._is_ethics(name):
-            self.log("伦理片详情已拦截: %s" % name[:40])
-            return {"list": []}
 
         # ===== 元信息 =====
         cat_name = ""
@@ -764,11 +543,14 @@ class Spider(Spider):
             if m:
                 content = self._clean(m.group(1))
 
-        # 简介 = 前缀 + 网站剧情介绍 (不附加任何自制元信息)
+        meta_line = " / ".join(
+            x for x in [cat_name, area, year, ("评分" + score if score else "")] if x)
         if content:
             content = INTRO_PREFIX + "\n" + content
         else:
             content = INTRO_PREFIX
+        if meta_line:
+            content = content + "\n\n【" + meta_line + "】"
 
         # ===== 线路 + 剧集 (按 tab 顺序, 剧集正序) =====
         blocks = {}
@@ -821,11 +603,6 @@ class Spider(Spider):
         self.log("player: %s" % play_page)
 
         html = self._fetch(play_page, headers={"Referer": self.site_url + "/"})
-        # 伦理片拦截: 播放页 title 含片名, 直链绕过也拦住
-        mt = _RE_TITLE_TAG.search(html)
-        if mt and self._is_ethics(self._clean(mt.group(1))):
-            self.log("伦理片播放已拦截")
-            return {"parse": 1, "playUrl": "", "url": "", "header": {}}
         m3u8 = ""
         m = _RE_NOW.search(html)
         if m:
