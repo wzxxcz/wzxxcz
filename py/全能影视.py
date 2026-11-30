@@ -66,7 +66,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 # 版本标记: 空结果自检条会带上它, 用于确认壳子是否加载了本版本
-PYVER = "v3-guard"
+PYVER = "v4-MULTI"
 
 # 一级分类 (短剧独立一级, 不放电视剧)
 CLASSES = [
