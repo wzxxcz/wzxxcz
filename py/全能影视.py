@@ -194,6 +194,14 @@ _ETHICS_KEYWORDS = (
     "艳母", "艳妇", "欲妇", "骚货", "骚母", "密穴", "高潮床", "糜烂",
 )
 
+# 正常作品白名单: 命中黑名单但属于知名正常影片, 放行 (避免误伤)
+# 例: 《情色漫画老师》是知名日本动漫 エロマンガ先生; "偷情报"非"偷情"
+_ETHICS_WHITELIST = (
+    "情色漫画老师",   # 日本动漫 エロマンガ先生
+    "情色小说家",     # 正经日本剧情剧
+    "偷情报",         # "偷情报"不是"偷情"
+)
+
 # 简介中的伦理特征词 (搜索结果卡片带简介, 二次过滤)
 _ETHICS_INTRO_KEYWORDS = (
     "伦理", "情色", "肉欲", "欲望纠葛", "肌肤之亲", "床笫", "肉体关系",
@@ -325,9 +333,12 @@ class Spider(Spider):
         return s.strip()
 
     def _is_ethics(self, name):
-        """过滤所有伦理片/成人向标题"""
+        """过滤所有伦理片/成人向标题 (白名单例外: 知名正常作品放行)"""
         if not name:
             return False
+        for w in _ETHICS_WHITELIST:
+            if w in name:
+                return False
         for kw in _ETHICS_KEYWORDS:
             if kw in name:
                 return True
