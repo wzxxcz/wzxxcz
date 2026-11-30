@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-全能影视 www.jspottery.com | TVBox Python 爬虫
+全能影视 www.jspottery.com | TVBox Python 爬虫 
 关键:
   - 破解 idc_search_browser JS Cookie 盾 (搜索/筛选接口专用, 列表/详情不设防)
   - 搜索限频 10 秒一次, 自动等待重试
