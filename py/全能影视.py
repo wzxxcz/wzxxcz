@@ -66,7 +66,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 # 版本标记: 空结果自检条会带上它, 用于确认壳子是否加载了本版本
-PYVER = "v6"
+PYVER = "v7"
 
 # 一级分类 (短剧独立一级, 不放电视剧)
 CLASSES = [
@@ -259,32 +259,112 @@ class Spider(Spider):
         except Exception as e:
             self.log("预热失败: %s" % e)
 
-    def _fetch(self, url, timeout=20, headers=None, cookies=None):
-        """标准 fetch 调用 (用户壳子修改前电视剧正常, 此写法已验证可用).
-        同时记录最后一次请求状态供诊断, 但绝不改变请求语义."""
+    def _resp_text(self, rsp):
+        if rsp is None:
+            return ""
+        if hasattr(rsp, "text"):
+            return rsp.text or ""
+        if hasattr(rsp, "content"):
+            try:
+                return rsp.content.decode("utf-8", "ignore")
+            except Exception:
+                return str(rsp)
+        return str(rsp)
+
+    def _fetch(self, url, timeout=15, headers=None, cookies=None):
+        """重写连接层: 多路径尝试, 任一成功即返回.
+        壳子报 ConnectionError(DNS污染/线路不通), 依次尝试:
+          1) 标准 fetch  2) 精简 fetch  3) verify=False
+          4) requests 直连  5) 解析IP直连(绕过DNS)  6) 强制官方域名重写
+        同时把每种尝试的结果记录到诊断信息."""
         self._last_url = url
         self._last_html = ""
+        h = dict(getattr(self, "headers", {}) or {})
+        if headers:
+            h.update(headers)
+        errs = []
+
+        # 1) 标准 fetch (修改前可用写法)
         try:
-            h = dict(self.headers)
-            if headers:
-                h.update(headers)
             if cookies:
                 rsp = self.fetch(url, headers=h, cookies=cookies, timeout=timeout)
             else:
                 rsp = self.fetch(url, headers=h, timeout=timeout)
-            if hasattr(rsp, "text"):
-                text = rsp.text or ""
-            elif hasattr(rsp, "content"):
-                text = rsp.content.decode("utf-8", "ignore")
-            else:
-                text = str(rsp)
-            self._last_html = text
-            return text
+            t = self._resp_text(rsp)
+            if t:
+                self._last_html = t
+                return t
         except Exception as e:
-            detail = "%s:%s" % (type(e).__name__, e)
-            self.log("fetch FAIL %s -> %s" % (url, detail))
-            self._last_html = "FETCH_EXCEPTION:" + detail
-            return ""
+            errs.append("std:" + type(e).__name__)
+
+        # 2) 精简签名 (只传 url)
+        try:
+            t = self._resp_text(self.fetch(url))
+            if t:
+                self._last_html = t
+                return t
+        except Exception as e:
+            errs.append("min:" + type(e).__name__)
+
+        # 3) verify=False
+        try:
+            t = self._resp_text(self.fetch(url, headers=h, timeout=timeout, verify=False))
+            if t:
+                self._last_html = t
+                return t
+        except Exception as e:
+            errs.append("nv:" + type(e).__name__)
+
+        # 4) requests 直连 (绕开壳子 fetch 实现)
+        try:
+            import requests as _rq
+            if cookies:
+                rsp = _rq.get(url, headers=h, cookies=cookies, timeout=timeout, verify=False)
+            else:
+                rsp = _rq.get(url, headers=h, timeout=timeout, verify=False)
+            t = self._resp_text(rsp)
+            if t:
+                self._last_html = t
+                return t
+        except Exception as e:
+            errs.append("req:" + type(e).__name__)
+
+        # 5) 解析 IP 直连 (绕过 DNS 污染)
+        try:
+            import socket
+            import requests as _rq
+            parts = urllib.parse.urlparse(url)
+            dom = parts.netloc.split(":")[0]
+            ip = socket.gethostbyname(dom)
+            ipurl = url.replace(dom, ip, 1)
+            hh = dict(h)
+            hh["Host"] = parts.netloc
+            rsp = _rq.get(ipurl, headers=hh, timeout=timeout, verify=False)
+            t = self._resp_text(rsp)
+            if t:
+                self._last_html = t
+                return t
+        except Exception as e:
+            errs.append("ip:" + type(e).__name__)
+
+        # 6) 强制官方域名重写 (site 配错时)
+        try:
+            if HOST not in url:
+                parts = urllib.parse.urlparse(url)
+                newurl = HOST + parts.path + (("?" + parts.query) if parts.query else "")
+                import requests as _rq
+                rsp = _rq.get(newurl, headers=h, timeout=timeout, verify=False)
+                t = self._resp_text(rsp)
+                if t:
+                    self._last_html = t
+                    return t
+        except Exception as e:
+            errs.append("host:" + type(e).__name__)
+
+        detail = "|".join(errs) or "all-failed"
+        self.log("fetch FAIL %s -> %s" % (url, detail))
+        self._last_html = "FETCH_EXCEPTION:" + detail
+        return ""
 
     def _diag_video(self, ctx=""):
         """空结果自检条: 把失败原因/URL/响应长度写进片名, 让壳子里一眼可见."""
@@ -310,7 +390,7 @@ class Spider(Spider):
             "vod_id": "/list/2.html",
             "vod_name": "【自检%s】%s" % (PYVER, why[:60]),
             "vod_pic": "",
-            "vod_remarks": "%s | len=%d | %s" % (ctx, ln, why[:40]),
+            "vod_remarks": "%s | len=%d | %s" % (ctx, ln, url),
         }
 
     # ---- idc_search_browser 盾 (仅 search.php 接口) ----
