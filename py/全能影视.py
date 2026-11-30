@@ -563,6 +563,11 @@ class Spider(Spider):
                 name = self._clean(m.group(1))
         name = name or vod_id
 
+        # ===== 伦理片拦截: 详情页也必须拦 (防止历史/收藏/直链点进去看到) =====
+        if self._is_ethics(name):
+            self.log("伦理片详情已拦截: %s" % name[:40])
+            return {"list": []}
+
         # ===== 元信息 =====
         cat_name = ""
         m = _RE_CAT.search(html)
@@ -614,14 +619,11 @@ class Spider(Spider):
             if m:
                 content = self._clean(m.group(1))
 
-        meta_line = " / ".join(
-            x for x in [cat_name, area, year, ("评分" + score if score else "")] if x)
+        # 简介 = 前缀 + 网站剧情介绍 (不附加任何自制元信息)
         if content:
             content = INTRO_PREFIX + "\n" + content
         else:
             content = INTRO_PREFIX
-        if meta_line:
-            content = content + "\n\n【" + meta_line + "】"
 
         # ===== 线路 + 剧集 (按 tab 顺序, 剧集正序) =====
         blocks = {}
@@ -674,6 +676,11 @@ class Spider(Spider):
         self.log("player: %s" % play_page)
 
         html = self._fetch(play_page, headers={"Referer": self.site_url + "/"})
+        # 伦理片拦截: 播放页 title 含片名, 直链绕过也拦住
+        mt = _RE_TITLE_TAG.search(html)
+        if mt and self._is_ethics(self._clean(mt.group(1))):
+            self.log("伦理片播放已拦截")
+            return {"parse": 1, "playUrl": "", "url": "", "header": {}}
         m3u8 = ""
         m = _RE_NOW.search(html)
         if m:
