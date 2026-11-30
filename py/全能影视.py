@@ -66,7 +66,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 # 版本标记: 空结果自检条会带上它, 用于确认壳子是否加载了本版本
-PYVER = "v4-MULTI"
+PYVER = "v6"
 
 # 一级分类 (短剧独立一级, 不放电视剧)
 CLASSES = [
@@ -259,63 +259,32 @@ class Spider(Spider):
         except Exception as e:
             self.log("预热失败: %s" % e)
 
-    def _fetch(self, url, timeout=20, headers=None):
-        """多重降级取数: 兼容不同壳子的 fetch 实现差异.
-        沙箱标准调用可用, 但 Chaquopy/Android 壳子可能出现:
-          - verify=True 缺 CA 证书 -> SSLError
-          - fetch 签名只接受 url -> TypeError
-        依次尝试多种方式, 任一成功即返回. 同时记录诊断信息."""
+    def _fetch(self, url, timeout=20, headers=None, cookies=None):
+        """标准 fetch 调用 (用户壳子修改前电视剧正常, 此写法已验证可用).
+        同时记录最后一次请求状态供诊断, 但绝不改变请求语义."""
         self._last_url = url
         self._last_html = ""
-        h = dict(getattr(self, "headers", {}))
-        if headers:
-            h.update(headers)
-
-        attempts = []
-
-        def _std():
-            return self.fetch(url, headers=h, timeout=timeout)
-
-        def _noverify():
-            return self.fetch(url, headers=h, timeout=timeout, verify=False)
-
-        def _minimal():
-            return self.fetch(url)
-
-        attempts.append(("std", _std))
-        attempts.append(("noverify", _noverify))
-        attempts.append(("minimal", _minimal))
-
-        # 终极兜底: 直接用 requests 模块, 完全绕开壳子 fetch
         try:
-            import requests as _rq2
-
-            def _direct():
-                return _rq2.get(url, headers=h, timeout=timeout, verify=False)
-            attempts.append(("direct", _direct))
-        except Exception:
-            pass
-
-        errs = []
-        for tag, fn in attempts:
-            try:
-                rsp = fn()
-                if hasattr(rsp, "text"):
-                    text = rsp.text or ""
-                elif hasattr(rsp, "content"):
-                    text = rsp.content.decode("utf-8", "ignore")
-                else:
-                    text = str(rsp)
-                if text:
-                    self._last_html = text
-                    return text
-            except Exception as e:
-                errs.append("[%s]%s" % (tag, e))
-                continue
-        detail = " | ".join(errs)[:240]
-        self.log("fetch FAIL %s -> %s" % (url, detail))
-        self._last_html = "FETCH_EXCEPTION:" + detail
-        return ""
+            h = dict(self.headers)
+            if headers:
+                h.update(headers)
+            if cookies:
+                rsp = self.fetch(url, headers=h, cookies=cookies, timeout=timeout)
+            else:
+                rsp = self.fetch(url, headers=h, timeout=timeout)
+            if hasattr(rsp, "text"):
+                text = rsp.text or ""
+            elif hasattr(rsp, "content"):
+                text = rsp.content.decode("utf-8", "ignore")
+            else:
+                text = str(rsp)
+            self._last_html = text
+            return text
+        except Exception as e:
+            detail = "%s:%s" % (type(e).__name__, e)
+            self.log("fetch FAIL %s -> %s" % (url, detail))
+            self._last_html = "FETCH_EXCEPTION:" + detail
+            return ""
 
     def _diag_video(self, ctx=""):
         """空结果自检条: 把失败原因/URL/响应长度写进片名, 让壳子里一眼可见."""
@@ -325,7 +294,10 @@ class Spider(Spider):
         if not html:
             why = "请求失败或空响应"
         elif html.startswith("FETCH_EXCEPTION:"):
-            why = "异常:" + html[16:]
+            detail = html[16:]
+            tm = re.search(r'\[std\]([A-Za-z]+)', detail)
+            etype = tm.group(1) if tm else "Err"
+            why = "%s|%s" % (etype, detail[:50])
         elif ("请稍候" in html) or ("正在验证" in html):
             why = "Cookie盾未通过"
         elif "搜索限制" in html:
@@ -359,7 +331,7 @@ class Spider(Spider):
             if not _is_blocked(text):
                 return text
 
-            # 盾页: 提取 token, 用显式 Cookie 头 + _idc_pass 重放
+            # 盾页: 提取 token, 用【基类原生 cookies 参数 + Cookie 请求头】双保险重放
             m = _RE_GUARD_TOKEN.search(text)
             token = m.group(1) if m else ""
             pass_val = _b36(int(time.time() * 1000)) + \
@@ -367,10 +339,12 @@ class Spider(Spider):
             sep = "&" if "?" in url else "?"
             replay_url = url + sep + "_idc_pass=" + pass_val
             extra = {}
+            ck = None
             if token:
                 extra["Cookie"] = "idc_search_browser=" + token
-                self.log("盾 token=%s..., 显式Cookie重放" % token[:8])
-            text = self._fetch(replay_url, timeout=timeout, headers=extra)
+                ck = {"idc_search_browser": token}
+                self.log("盾 token=%s..., cookies+header双保险重放" % token[:8])
+            text = self._fetch(replay_url, timeout=timeout, headers=extra, cookies=ck)
             if not _is_blocked(text):
                 return text
 
