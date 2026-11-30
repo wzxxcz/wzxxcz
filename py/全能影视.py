@@ -257,6 +257,7 @@ class Spider(Spider):
             self.log("预热失败: %s" % e)
 
     def _fetch(self, url, timeout=20, headers=None):
+        """与历史八站一致的标准 fetch 调用 (已在用户壳子实测通关)."""
         try:
             h = dict(self.headers)
             if headers:
@@ -285,13 +286,11 @@ class Spider(Spider):
         host_only = self.site_url.split("://")[-1]      # www.jspottery.com
         root_dom = ".".join(host_only.split(".")[-2:])  # jspottery.com
 
-        for attempt in range(6):
-            # 每轮都显式带上已拿到的 token (兼容无状态 fetch)
-            hdr = {}
-            if token:
-                hdr["Cookie"] = "idc_search_browser=" + token
+        # 适配不同壳子的 session 属性名 (标准 fallback=_sess, TVBox 壳子=_s)
+        sess = getattr(self, "_sess", None) or getattr(self, "_s", None)
 
-            text = self._fetch(url, timeout=timeout, headers=hdr if hdr else None)
+        for attempt in range(6):
+            text = self._fetch(url, timeout=timeout)
             if not _is_blocked(text):
                 return text
 
@@ -299,25 +298,24 @@ class Spider(Spider):
             if m:
                 token = m.group(1)
                 self.log("盾: 取得 token=%s..." % token[:8])
-                # 同时写进 session jar (若 shell 保留连接则更快)
-                for dom in (host_only, root_dom, None):
-                    try:
-                        if dom:
-                            self._sess.cookies.set(
-                                "idc_search_browser", token, domain=dom, path="/")
-                        else:
-                            self._sess.cookies.set("idc_search_browser", token)
-                    except Exception:
-                        pass
+                # 写进 session jar (TVBox 壳子 fetch 通常复用同一 session)
+                if sess is not None:
+                    for dom in (host_only, root_dom, None):
+                        try:
+                            if dom:
+                                sess.cookies.set(
+                                    "idc_search_browser", token, domain=dom, path="/")
+                            else:
+                                sess.cookies.set("idc_search_browser", token)
+                        except Exception:
+                            pass
 
-            # 模拟 JS 跳转: 带 _idc_pass 重放, 显式带 Cookie 头
+            # 模拟 JS 跳转: 带 _idc_pass 重放 (cookie 已在 jar 中自动携带)
             pass_val = _b36(int(time.time() * 1000)) + \
                 "".join(random.choices("0123456789abcdefghijklmnopqrstuvwxyz", k=6))
             sep = "&" if "?" in url else "?"
             replay_url = url + sep + "_idc_pass=" + pass_val
-            hdr2 = {"Cookie": "idc_search_browser=" + token} if token else {}
-            text = self._fetch(replay_url, timeout=timeout,
-                               headers=hdr2 if hdr2 else None)
+            text = self._fetch(replay_url, timeout=timeout)
             if not _is_blocked(text):
                 return text
 
