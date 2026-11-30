@@ -195,6 +195,61 @@ def _is_blocked(text):
     return ("请稍候" in text) or ("搜索限制" in text) or ("正在验证" in text)
 
 
+# 网站真实有效的 tid: 一级 1/2/3/4/29 + 子分类 5-16,25-38
+_VALID_TIDS = set(["1", "2", "3", "4", "29"])
+_VALID_TIDS |= set(str(i) for i in list(range(5, 17)) + list(range(25, 39)))
+
+# 一级 → 子分类 (用于拆组合 tid)
+_PARENT_SUBS = {
+    "1": ["5", "6", "7", "8", "9", "10", "11", "12"],
+    "2": ["13", "14", "15", "16", "25", "26", "27", "28"],
+    "3": ["30", "31", "32", "33"],
+    "4": ["34", "35", "36", "37", "38"],
+    "29": [],
+}
+
+
+def _normalize_tid(tid, cls=None):
+    """壳子常把一级+子分类拼接成组合 tid (电视剧2+国产剧13 -> '213').
+    网站不认组合 tid, 会返回空页. 拆回真实子分类 tid.
+
+    返回 (真实tid, 一级tid)."""
+    t = str(tid or "").strip()
+    c = str(cls or "").strip()
+
+    # extend.class 优先 (壳子点子分类时通常也带这个)
+    if c and c in _VALID_TIDS:
+        parent = t if t in ("1", "2", "3", "4", "29") else ""
+        if not parent:
+            for p, subs in _PARENT_SUBS.items():
+                if c in subs:
+                    parent = p
+                    break
+        return c, parent or "2"
+
+    if t in _VALID_TIDS:
+        parent = t if t in ("1", "2", "3", "4", "29") else ""
+        if not parent:
+            for p, subs in _PARENT_SUBS.items():
+                if t in subs:
+                    parent = p
+                    break
+        return t, parent or "2"
+
+    # 组合串: 逐位尝试切分成 (一级, 子分类)
+    for p in ("2", "1", "3", "4", "29"):
+        if t.startswith(p) and len(t) > len(p):
+            sub = t[len(p):]
+            if sub in _VALID_TIDS and sub in _PARENT_SUBS.get(p, []):
+                return sub, p
+
+    # 无法明确拆解: 回退到前缀一级分类 (保证列表与网站一致, 不瞎猜子分类)
+    head = t[0] if t else ""
+    if head in ("1", "2", "3", "4"):
+        return head, head
+    return t, "2"
+
+
 class Spider(Spider):
 
     def getName(self):
@@ -409,6 +464,26 @@ class Spider(Spider):
         self.log("home: %d 条" % len(videos))
         return {"list": videos}
 
+    def _request_list(self, real_tid, page, cond):
+        """根据 tid + 筛选条件请求列表页, 返回 html.
+        cond 为空 -> 走 /list/{tid}.html (无盾);
+        否则 -> 走 /search.php?searchtype=5 (有盾)."""
+        if not cond:
+            if page <= 1:
+                url = "%s/list/%s.html" % (self.site_url, real_tid)
+            else:
+                url = "%s/list/%s-%d.html" % (self.site_url, real_tid, page)
+            self.log("category: %s" % url)
+            return self._fetch(url)
+        params = {"page": page, "searchtype": "5", "tid": real_tid}
+        for k in ("area", "year", "yuyan", "order", "state", "by"):
+            v = cond.get(k)
+            if v:
+                params[k] = v
+        url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
+        self.log("filter: %s" % url)
+        return self._fetch_guarded(url)
+
     def categoryContent(self, tid, pg, filter, extend):
         self._warm_up()
         page = int(pg) if pg else 1
@@ -425,39 +500,47 @@ class Spider(Spider):
             if extend[k] in ("", None, "全部"):
                 del extend[k]
 
-        # 类型子分类 → 替换 tid
-        real_tid = tid
-        if extend.get("class"):
-            real_tid = str(extend["class"])
+        # ★ 归一化 tid: 壳子会把一级+子分类拼成组合串 (2+13 -> "213")
+        cls_val = str(extend.get("class") or "")
+        real_tid, parent_tid = _normalize_tid(tid, cls_val)
+        if "class" in extend:
             del extend["class"]
+        if real_tid != str(tid):
+            self.log("tid归一化: %s -> %s (parent=%s)" % (tid, real_tid, parent_tid))
 
-        area = extend.get("area", "")
-        year = extend.get("year", "")
-        yuyan = extend.get("yuyan", "")
-        order = extend.get("order", "")
+        cond = {}
+        for k in ("area", "year", "yuyan", "order", "state", "by"):
+            if extend.get(k):
+                cond[k] = extend[k]
 
-        if not (area or year or yuyan or order):
-            # 纯分类/子分类列表
-            url = "%s/list/%s.html" % (self.site_url, real_tid) if page <= 1 \
-                else "%s/list/%s-%d.html" % (self.site_url, real_tid, page)
-            self.log("category: %s" % url)
-            html = self._fetch(url)
-        else:
-            # 组合筛选
-            params = {"page": page, "searchtype": "5", "tid": real_tid}
-            if area:
-                params["area"] = area
-            if year:
-                params["year"] = year
-            if yuyan:
-                params["yuyan"] = yuyan
-            if order:
-                params["order"] = order
-            url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
-            self.log("filter: %s" % url)
-            html = self._fetch_guarded(url)
-
+        html = self._request_list(real_tid, page, cond)
         videos = self._extract_videos(html)
+
+        # ★ 空结果逐层降级 (组合 tid / 无效筛选 → 必有片)
+        if not videos:
+            # 1) 逐个剥离筛选条件
+            drop_order = ["state", "by", "order", "yuyan", "area", "year"]
+            c2 = dict(cond)
+            for k in drop_order:
+                if k not in c2:
+                    continue
+                c2.pop(k)
+                html = self._request_list(real_tid, page, c2)
+                videos = self._extract_videos(html)
+                if videos:
+                    self.log("空结果降级: 去掉 %s -> %d 条" % (k, len(videos)))
+                    break
+            # 2) 回退纯分类列表 (子分类 / 一级分类)
+            if not videos:
+                for t2 in (real_tid, parent_tid):
+                    if not t2 or t2 not in _VALID_TIDS:
+                        continue
+                    html = self._request_list(t2, page, {})
+                    videos = self._extract_videos(html)
+                    if videos:
+                        self.log("空结果降级: 纯列表 tid=%s -> %d 条" % (t2, len(videos)))
+                        break
+
         pagecount = self._page_count(html)
         self.log("  %d 条, 总页数: %s" % (len(videos), pagecount))
         # 空结果诊断条: 显示四层取数各自的失败类型 (正常出片时不出现)
@@ -465,9 +548,9 @@ class Spider(Spider):
             errs = "|".join(getattr(self, "_fetch_errs", []) or ["L?:无记录"])[:80]
             videos = [{
                 "vod_id": "/list/2.html",
-                "vod_name": "【诊断v9】%s" % errs[:34],
+                "vod_name": "【诊断v10】%s" % errs[:34],
                 "vod_pic": "",
-                "vod_remarks": errs,
+                "vod_remarks": "tid=%s->%s | %s" % (tid, real_tid, errs),
             }]
         return {
             "list": videos, "page": page, "pagecount": pagecount,
