@@ -9,7 +9,6 @@
   - 播放页 var now= 明文 m3u8 直链 (yzzy 资源), parse=0 直接播
   - 短剧独立一级分类 (tid=29), 不放进电视剧
   - 过滤所有伦理片
-  - 简介添加指定前缀
 """
 import re
 import sys
