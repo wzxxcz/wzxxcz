@@ -106,6 +106,11 @@ _ORDERS = [{"n": "全部", "v": ""},
            {"n": "人气", "v": "hit"},
            {"n": "评分", "v": "commend"}]
 
+# 状态 (网站筛选页: 全部/完结/连载中 → state w/l)
+_STATES = [{"n": "全部", "v": ""},
+           {"n": "完结", "v": "w"},
+           {"n": "连载中", "v": "l"}]
+
 FILTERS = {}
 for c in CLASSES:
     tid = c["type_id"]
@@ -116,6 +121,7 @@ for c in CLASSES:
         {"key": "area", "name": "地区", "value": _AREAS},
         {"key": "year", "name": "年份", "value": _YEARS},
         {"key": "yuyan", "name": "语言", "value": _LANGS},
+        {"key": "state", "name": "状态", "value": _STATES},
         {"key": "order", "name": "排序", "value": _ORDERS},
     ]
 
@@ -412,17 +418,38 @@ class Spider(Spider):
                 del extend[k]
 
         # 类型子分类 → 替换 tid
-        real_tid = tid
+        real_tid = str(tid)
         if extend.get("class"):
             real_tid = str(extend["class"])
             del extend["class"]
 
+        # 兼容壳子传来的组合 tid (如 138 = 电视剧2 + 国产剧13):
+        # 未知 tid 归一化为网站认识的类型 id
+        _VALID_TIDS = set("1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 "
+                          "25 26 27 28 29 30 31 32 33 34 35 36 37 38".split())
+        if real_tid not in _VALID_TIDS:
+            # 尝试拆解组合 tid (如 138 = 国产剧13 + 后缀8):
+            # 优先取前导两位/前导位, 再试后两位/去首位
+            fixed = ""
+            for cand in (real_tid[:2], real_tid[:-1], real_tid[-2:], real_tid[1:]):
+                if cand in _VALID_TIDS:
+                    fixed = cand
+                    break
+            if not fixed:
+                # 从 class 值或一级分类推断
+                fixed = str(extend.get("class") or tid)
+            self.log("未知tid=%s → 归一化=%s" % (real_tid, fixed))
+            real_tid = fixed
+            if fixed not in _VALID_TIDS:
+                real_tid = "2"  # 兜底电视剧
+
         area = extend.get("area", "")
         year = extend.get("year", "")
         yuyan = extend.get("yuyan", "")
+        state = extend.get("state", "")
         order = extend.get("order", "")
 
-        if not (area or year or yuyan or order):
+        if not (area or year or yuyan or state or order):
             # 纯分类/子分类列表
             url = "%s/list/%s.html" % (self.site_url, real_tid) if page <= 1 \
                 else "%s/list/%s-%d.html" % (self.site_url, real_tid, page)
@@ -437,6 +464,8 @@ class Spider(Spider):
                 params["year"] = year
             if yuyan:
                 params["yuyan"] = yuyan
+            if state:
+                params["state"] = state
             if order:
                 params["order"] = order
             url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
@@ -445,6 +474,35 @@ class Spider(Spider):
 
         videos = self._extract_videos(html)
         pagecount = self._page_count(html)
+
+        # 空结果兜底: 去掉筛选条件逐层降级重试 (壳子参数偶发不兼容时保底出片)
+        ext_map = {"area": area, "year": year, "yuyan": yuyan,
+                   "state": state, "order": order}
+        if not videos and any(ext_map.values()):
+            self.log("筛选空结果, 降级重试...")
+            for drop_key in ("state", "order", "yuyan", "area", "year"):
+                if not ext_map.get(drop_key):
+                    continue
+                p2 = {"page": page, "searchtype": "5", "tid": real_tid}
+                for k, v in ext_map.items():
+                    if v and k != drop_key:
+                        p2[k] = v
+                u2 = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(p2))
+                h2 = self._fetch_guarded(u2)
+                v2 = self._extract_videos(h2)
+                if v2:
+                    self.log("  降级[去%s]成功: %d条" % (drop_key, len(v2)))
+                    videos, pagecount = v2, self._page_count(h2)
+                    break
+            # 仍空则回退到该 tid 的纯列表页
+            if not videos:
+                u3 = "%s/list/%s.html" % (self.site_url, real_tid)
+                h3 = self._fetch(u3)
+                videos = self._extract_videos(h3)
+                if videos:
+                    pagecount = self._page_count(h3)
+                    self.log("  回退列表页成功: %d条" % len(videos))
+
         self.log("  %d 条, 总页数: %s" % (len(videos), pagecount))
         return {
             "list": videos, "page": page, "pagecount": pagecount,
