@@ -65,6 +65,9 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
+# 版本标记: 空结果自检条会带上它, 用于确认壳子是否加载了本版本
+PYVER = "v3-guard"
+
 # 一级分类 (短剧独立一级, 不放电视剧)
 CLASSES = [
     {"type_id": "1",  "type_name": "电影"},
@@ -90,10 +93,12 @@ _AREAS = [{"n": "全部", "v": ""}] + \
          [{"n": x, "v": x} for x in
           ["大陆", "香港", "台湾", "日本", "韩国", "欧美", "泰国", "其他"]]
 
-# 年份: 网站筛选行默认展示 2026-2012 + 2010, 末尾 more 为 JS 展开
-# 这里直接把 more 展开成完整区间 2026-1950, 避免选中 more 传空
+# 年份与网站筛选行一致: 2026-2012 + 2010 + more (跳过2011, 网站原样)
 _YEARS = [{"n": "全部", "v": ""}] + \
-         [{"n": str(y), "v": str(y)} for y in range(2026, 1949, -1)]
+         [{"n": str(y), "v": str(y)} for y in
+          [2026, 2025, 2024, 2023, 2022, 2021, 2020, 2019, 2018, 2017,
+           2016, 2015, 2014, 2013, 2012, 2010]] + \
+         [{"n": "more", "v": "more"}]
 
 _LANGS = [{"n": "全部", "v": ""}] + \
          [{"n": x, "v": x} for x in
@@ -103,6 +108,11 @@ _ORDERS = [{"n": "全部", "v": ""},
            {"n": "时间", "v": "time"},
            {"n": "人气", "v": "hit"},
            {"n": "评分", "v": "commend"}]
+
+# 状态 (网站筛选页: 全部/完结/连载中 → state w/l)
+_STATES = [{"n": "全部", "v": ""},
+           {"n": "完结", "v": "w"},
+           {"n": "连载中", "v": "l"}]
 
 FILTERS = {}
 for c in CLASSES:
@@ -114,6 +124,7 @@ for c in CLASSES:
         {"key": "area", "name": "地区", "value": _AREAS},
         {"key": "year", "name": "年份", "value": _YEARS},
         {"key": "yuyan", "name": "语言", "value": _LANGS},
+        {"key": "state", "name": "状态", "value": _STATES},
         {"key": "order", "name": "排序", "value": _ORDERS},
     ]
 
@@ -213,10 +224,6 @@ def _b36(n):
 def _is_blocked(text):
     if not text:
         return True
-    if "idc_search_browser" in text and len(text) < 4000:
-        return True
-    if "_idc_pass" in text and len(text) < 4000:
-        return True
     return ("请稍候" in text) or ("搜索限制" in text) or ("正在验证" in text)
 
 
@@ -253,75 +260,82 @@ class Spider(Spider):
             self.log("预热失败: %s" % e)
 
     def _fetch(self, url, timeout=20, headers=None):
-        """与历史八站一致的标准 fetch 调用 (已在用户壳子实测通关)."""
+        """与历史八站一致的标准 fetch 调用 (已在用户壳子实测通关).
+        同时记录最后一次请求状态, 供空结果自检诊断使用."""
+        self._last_url = url
+        self._last_html = ""
         try:
             h = dict(self.headers)
             if headers:
                 h.update(headers)
             rsp = self.fetch(url, headers=h, timeout=timeout)
-            # 盾页/小页面常无 charset, requests 会误判成 ISO-8859-1 导致中文全乱码
-            try:
-                enc = (getattr(rsp, "encoding", "") or "").lower()
-                if not enc or enc in ("iso-8859-1", "ascii", "latin-1"):
-                    rsp.encoding = "utf-8"
-            except Exception:
-                pass
             if hasattr(rsp, "text"):
-                return rsp.text or ""
-            if hasattr(rsp, "content"):
-                return rsp.content.decode("utf-8", "ignore")
-            return str(rsp)
+                text = rsp.text or ""
+            elif hasattr(rsp, "content"):
+                text = rsp.content.decode("utf-8", "ignore")
+            else:
+                text = str(rsp)
+            self._last_html = text
+            return text
         except Exception as e:
             self.log("fetch FAIL %s -> %s" % (url, e))
+            self._last_html = "FETCH_EXCEPTION:" + str(e)
             return ""
+
+    def _diag_video(self, ctx=""):
+        """空结果自检条: 把失败原因/URL/响应长度写进片名, 让壳子里一眼可见."""
+        url = getattr(self, "_last_url", "")
+        html = getattr(self, "_last_html", "")
+        ln = len(html) if html else 0
+        if not html:
+            why = "请求失败或空响应"
+        elif html.startswith("FETCH_EXCEPTION:"):
+            why = "异常:" + html[16:60]
+        elif ("请稍候" in html) or ("正在验证" in html):
+            why = "Cookie盾未通过"
+        elif "搜索限制" in html:
+            why = "搜索限频"
+        elif len(html) < 500:
+            why = "响应过短(疑似拦截)"
+        else:
+            why = "页面无卡片(结构变化?)"
+        return {
+            "vod_id": "/list/2.html",
+            "vod_name": "【自检%s】%s" % (PYVER, why),
+            "vod_pic": "",
+            "vod_remarks": "%s | len=%d | %s" % (ctx, ln, url[-100:]),
+        }
 
     # ---- idc_search_browser 盾 (仅 search.php 接口) ----
     def _fetch_guarded(self, url, timeout=20):
         """搜索/筛选接口: JS Cookie 盾 + 10秒限频, 自动重试.
 
-        盾页 JS: document.cookie="idc_search_browser=<hex>; Max-Age=1800"
-                 然后带 _idc_pass=<base36时间戳+6位随机> 重定向.
-        关键: 必须通过【显式 Cookie 请求头】携带 token —— 不能只靠
-        session cookie jar, 因为 TVBox 壳子的 fetch 常每次新建连接,
-        cookie jar 不持久, 盾会反复触发导致搜索/筛选空列表.
+        盾页 JS: document.cookie="idc_search_browser=<hex>; Max-Age=1800; Path=/; SameSite=Lax"...
+                 然后带 _idc_pass=<base36时间戳+6位随机> 跳转回原地址.
+        关键: 本壳子(Chaquo/FongMi)的基类 fetch 是 requests.get 直连,
+        【没有 session、没有 cookie jar】(已核对 fish2018webhtv 源码:
+        base/spider.py 的 fetch 直接 requests.get(...), 无 Session)。
+        因此 token 必须通过【显式 Cookie 请求头】携带, 不能依赖任何
+        self._sess / self._s 之类的 session 属性 —— 那些属性在本壳子里
+        根本不存在, 会导致盾反复触发、筛选永远空列表。
         """
-        token = ""
-
-        def _hdrs():
-            if token:
-                return {"Cookie": "idc_search_browser=" + token}
-            return None
-
         for attempt in range(6):
-            text = self._fetch(url, timeout=timeout, headers=_hdrs())
+            text = self._fetch(url, timeout=timeout)
             if not _is_blocked(text):
                 return text
 
+            # 盾页: 提取 token, 用显式 Cookie 头 + _idc_pass 重放
             m = _RE_GUARD_TOKEN.search(text)
-            if m:
-                token = m.group(1)
-                self.log("盾: 取得 token=%s..." % token[:8])
-                # 顺带写 session jar, 兼容复用连接的壳子
-                sess = getattr(self, "_sess", None) or getattr(self, "_s", None)
-                if sess is not None:
-                    host_only = self.site_url.split("://")[-1]
-                    root_dom = ".".join(host_only.split(".")[-2:])
-                    for dom in (host_only, root_dom, None):
-                        try:
-                            if dom:
-                                sess.cookies.set(
-                                    "idc_search_browser", token, domain=dom, path="/")
-                            else:
-                                sess.cookies.set("idc_search_browser", token)
-                        except Exception:
-                            pass
-
-            # 模拟 JS 跳转: 带 _idc_pass 重放 (cookie 用显式请求头携带)
+            token = m.group(1) if m else ""
             pass_val = _b36(int(time.time() * 1000)) + \
                 "".join(random.choices("0123456789abcdefghijklmnopqrstuvwxyz", k=6))
             sep = "&" if "?" in url else "?"
             replay_url = url + sep + "_idc_pass=" + pass_val
-            text = self._fetch(replay_url, timeout=timeout, headers=_hdrs())
+            extra = {}
+            if token:
+                extra["Cookie"] = "idc_search_browser=" + token
+                self.log("盾 token=%s..., 显式Cookie重放" % token[:8])
+            text = self._fetch(replay_url, timeout=timeout, headers=extra)
             if not _is_blocked(text):
                 return text
 
@@ -482,12 +496,10 @@ class Spider(Spider):
         area = extend.get("area", "")
         year = extend.get("year", "")
         yuyan = extend.get("yuyan", "")
+        state = extend.get("state", "")
         order = extend.get("order", "")
-        # 老版本 filters 残留的 more 值: 网站里 more 只是 JS 展开按钮, 不是筛选项
-        if year == "more":
-            year = ""
 
-        if not (area or year or yuyan or order):
+        if not (area or year or yuyan or state or order):
             # 纯分类/子分类列表
             url = "%s/list/%s.html" % (self.site_url, real_tid) if page <= 1 \
                 else "%s/list/%s-%d.html" % (self.site_url, real_tid, page)
@@ -502,6 +514,8 @@ class Spider(Spider):
                 params["year"] = year
             if yuyan:
                 params["yuyan"] = yuyan
+            if state:
+                params["state"] = state
             if order:
                 params["order"] = order
             url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
@@ -510,6 +524,40 @@ class Spider(Spider):
 
         videos = self._extract_videos(html)
         pagecount = self._page_count(html)
+
+        # 空结果兜底: 去掉筛选条件逐层降级重试 (壳子参数偶发不兼容时保底出片)
+        ext_map = {"area": area, "year": year, "yuyan": yuyan,
+                   "state": state, "order": order}
+        if not videos and any(ext_map.values()):
+            self.log("筛选空结果, 降级重试...")
+            for drop_key in ("state", "order", "yuyan", "area", "year"):
+                if not ext_map.get(drop_key):
+                    continue
+                p2 = {"page": page, "searchtype": "5", "tid": real_tid}
+                for k, v in ext_map.items():
+                    if v and k != drop_key:
+                        p2[k] = v
+                u2 = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(p2))
+                h2 = self._fetch_guarded(u2)
+                v2 = self._extract_videos(h2)
+                if v2:
+                    self.log("  降级[去%s]成功: %d条" % (drop_key, len(v2)))
+                    videos, pagecount = v2, self._page_count(h2)
+                    break
+            # 仍空则回退到该 tid 的纯列表页
+            if not videos:
+                u3 = "%s/list/%s.html" % (self.site_url, real_tid)
+                h3 = self._fetch(u3)
+                videos = self._extract_videos(h3)
+                if videos:
+                    pagecount = self._page_count(h3)
+                    self.log("  回退列表页成功: %d条" % len(videos))
+
+        # 空结果自检: 返回一条带诊断信息的影片, 便于在壳子里确认版本与失败原因
+        if not videos:
+            videos = [self._diag_video("tid=%s" % real_tid)]
+            pagecount = 1
+            self.log("空结果, 已插入自检条")
 
         self.log("  %d 条, 总页数: %s" % (len(videos), pagecount))
         return {
@@ -536,12 +584,9 @@ class Spider(Spider):
         videos = self._extract_videos(html, filter_intro=True)
         self.log("  %d 条" % len(videos))
         pagecount = self._page_count(html)
-        # 超出末页时网站会重复返回最后一页, 这里置空避免翻页看到重复内容
-        if page > pagecount:
-            videos = []
         return {
             "list": videos, "page": page, "pagecount": pagecount,
-            "limit": 10, "total": pagecount * 10,
+            "limit": 15, "total": pagecount * 15,
         }
 
     def searchContentPage(self, key, quick, pg="1"):
