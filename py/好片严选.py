@@ -126,7 +126,7 @@ _RE_H1 = re.compile(r'<h1[^>]*>([\s\S]*?)</h1>', re.I)
 _RE_LDJSON = re.compile(r'<script type="application/ld\+json">([\s\S]*?)</script>', re.S | re.I)
 _RE_ARCHIVE = re.compile(r'hp-archive-digest[^>]*>([\s\S]*?)</div>', re.S | re.I)
 _RE_SUMMARY = re.compile(r'hp-summary-text[^>]*>([\s\S]*?)</p>', re.S | re.I)
-_RE_DETAIL_TAGS = re.compile(r'class="hp-detail-tag"[^>]*>([^<]+)</a>', re.I)
+_RE_DETAIL_TAGS = re.compile(r'class="hp-detail-tag"[^>]*>([^<]+)</(?:a|span)>', re.I)
 _RE_SOURCE_TAB = re.compile(r'data-line-raw-name="([^"]+)"', re.I)
 _RE_PLAYER_CFG = re.compile(r'window\.HP_PLAYER_CONFIG\s*=\s*(\{[\s\S]*?\});', re.S)
 _RE_IFRAME = re.compile(r'<iframe[^>]*src="([^"]+)"', re.I)
@@ -135,6 +135,11 @@ _RE_DESC_META = re.compile(
 _RE_OG_IMAGE = re.compile(
     r'<meta[^>]*property="og:image"[^>]*content="([^"]*)"', re.I)
 _RE_MAIN_IMG = re.compile(r'fetchpriority="high"[^>]*?src="([^"]*)"', re.I)
+# 正文元信息行：导演/主演在 .hp-detail-lines 的 data-hp-person-links span 里，
+# 比 ld+json 更全（ld+json 常只列前5位）；网站 JS 对主演 split→去重→取前10位显示。
+_RE_PERSON_LINE = re.compile(
+    r'<strong>\s*(导演|主演|導演)\s*[：:]\s*</strong>\s*'
+    r'<span[^>]*data-hp-person-links[^>]*>([\s\S]*?)</span>', re.I)
 
 
 # ============ 硬编码兜底：清缓存+网络未就绪时保证首页永不空 ============
@@ -589,8 +594,26 @@ class Spider(Spider):
                 desc = self._clean(md.group(1))
         content = (INTRO_PREFIX + "\n" + desc) if desc else INTRO_PREFIX
 
-        actor = self._join_names(movie.get("actor"))
-        director = self._join_names(movie.get("director"))
+        # 演员/导演：正文 data-hp-person-links 比 ld+json 全（后者常只列5位）。
+        # 复刻网站 app.bundle.js 的 Nt()：split(/[,，、/／\s]+/) → 去重 → slice(0,10)。
+        actor = director = ""
+        for label, raw in _RE_PERSON_LINE.findall(html):
+            names = [x for x in re.split(r"[,，、/／\s]+", self._clean(raw))
+                     if x and x not in ("内详", "未知", "群星", "暂无", "佚名")]
+            seen_n, uniq = set(), []
+            for x in names:
+                if x not in seen_n:
+                    seen_n.add(x)
+                    uniq.append(x)
+            ten = ", ".join(uniq[:10])
+            if "导演" in label or "導演" in label:
+                director = ten
+            else:
+                actor = ten
+        if not actor:
+            actor = self._join_names(movie.get("actor"))
+        if not director:
+            director = self._join_names(movie.get("director"))
         year = self._clean(str(movie.get("datePublished") or ""))
         cls = self._join_names(movie.get("genre"))
 
