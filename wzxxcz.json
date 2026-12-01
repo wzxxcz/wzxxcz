@@ -35600,6 +35600,20 @@
             "api": "./py/哔哩直播.py"
         },
         {
+            "key": "ACFun",
+            "name": "🍊ACFun合集",
+            "type": 3,
+            "api": "csp_ACFun",
+            "searchable": 1,
+            "quickSearch": 0,
+            "filterable": 0,
+            "changeable": 0,
+            "style": {
+                "type": "rect",
+                "ratio": 1.433
+            }
+        },
+        {
             "key": "哔哩合集",
             "name": "🍊哔哩合集",
             "type": 3,
