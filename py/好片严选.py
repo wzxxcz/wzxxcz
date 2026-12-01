@@ -154,6 +154,25 @@ def _sub_clean(s):
     return re.sub(r"\s+", " ", s).strip()
 
 
+def _abs_pic(raw):
+    """相对图链补绝对域名。
+
+    站点卡片 img 是 /img-proxy/?url=... 相对路径，壳子不认相对路径，
+    会渲染成「片名首字 + 色块」占位图。预热线程/硬编码兜底必须走这里
+    拼成 https://haopianwang.com/img-proxy/... 才能出真实海报。
+    """
+    if not raw:
+        return DEFAULT_PIC
+    raw = str(raw).replace("&amp;", "&").strip()
+    if raw.startswith("//"):
+        return "https:" + raw
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+    if raw.startswith("/"):
+        return HOST + raw
+    return HOST + "/" + raw
+
+
 _FALLBACK_VIDEOS = [
     ("/voddetail/10751.html", "欢迎来龙餐馆", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260816-1%2F3dd9adf989c500c656ca0781087f7c4f.webp&w=460&output=webp&q=85", "2026 · 战争犯罪 / 大陆"),
     ("/voddetail/17025.html", "八仙！", "/img-proxy/?url=https%3A%2F%2Fp.lztutu.com%2Fupload%2Fvod%2F20260723-1%2F52561388fd77d838834d1ff5300b1bb9.webp&w=460&output=webp&q=85", "2026 · 国产动漫 / 大陆"),
@@ -202,7 +221,7 @@ def _warm_worker():
                     seen.add(href)
                     vids.append({"vod_id": href,
                                  "vod_name": _sub_clean(title)[:100] or href,
-                                 "vod_pic": (img or "").replace("&amp;", "&"),
+                                 "vod_pic": _abs_pic(img),
                                  "vod_remarks": _sub_clean(sub)})
                 if vids:
                     _WARM_DATA["videos"] = vids[:60]
@@ -228,7 +247,7 @@ _start_warm()  # 仅启动线程，零等待立即返回——exec 零阻塞
 
 
 def _fallback_videos():
-    return [{"vod_id": h, "vod_name": n, "vod_pic": p, "vod_remarks": _sub_clean(sub)}
+    return [{"vod_id": h, "vod_name": n, "vod_pic": _abs_pic(p), "vod_remarks": _sub_clean(sub)}
             for h, n, p, sub in _FALLBACK_VIDEOS]
 
 
@@ -275,7 +294,8 @@ class Spider(Spider):
                 self.log("session init fail", e)
 
     # ---------- 持久缓存（冷启动保险，宁旧勿空）----------
-    _HOME_CACHE_KEY = "haopian_home"
+    # v2：旧 key 缓存的是相对路径图链（壳子渲染成首字色块），换 key 令其自然失效
+    _HOME_CACHE_KEY = "haopian_home_v2"
     _HOME_CACHE_TTL = 1800
 
     def _home_cache_get(self, ignore_ttl=False):
