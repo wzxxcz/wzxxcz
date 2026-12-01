@@ -448,17 +448,59 @@ class Spider(Spider):
                     content = meta
         content = (INTRO_PREFIX + "\n" + content) if content else INTRO_PREFIX
 
-        # 元信息
-        def _first(pat):
-            mm = pat.search(html)
-            v = self._clean(mm.group(1)) if mm else ""
-            return "" if v in ("未知", "0.0分", "0") else v
-        actor = _first(_RE_ACTOR)
-        director = _first(_RE_DIRECTOR)
-        cat = _first(_RE_CAT)
-        year = _first(_RE_YEAR)
-        area = _first(_RE_AREA)
-        lang = _first(_RE_LANG)
+        # 元信息 (网站 ul.desc: 主演/类型/导演/状态/年份/地区/语言/豆瓣/热度/更新)
+        def _li_seg(label):
+            idx = html.find(label + "：")
+            if idx < 0:
+                idx = html.find(label + ":")
+            if idx < 0:
+                return ""
+            end = html.find("</li>", idx)
+            return html[idx:end if end > idx else idx + 400]
+
+        def _li_text(label):
+            """取 <li> 中 label： 后的可见文本(去标签)"""
+            idx = html.find(label + "：")
+            if idx < 0:
+                idx = html.find(label + ":")
+            if idx < 0:
+                return ""
+            start = idx + len(label) + 1
+            end = html.find("</li>", start)
+            seg = html[start:end if end > start else start + 200]
+            return self._clean(re.sub(r"<[^>]+>", "", seg))
+
+        def _li_links(label):
+            """取 <li> 中 label： 后所有 <a> 文本, 空格连接(演员是多个并列<a>)"""
+            seg = _li_seg(label)
+            if not seg:
+                return ""
+            names = [self._clean(x) for x in re.findall(r"<a[^>]*>([^<]+)</a>", seg)]
+            return " ".join(n for n in names if n)
+
+        def _valid(v):
+            return "" if v in ("未知", "0.0分", "0", "暂无") else v
+
+        actor = _valid(_li_links("主演"))       # 完整演员表(原正则只取第一个a)
+        director = _valid(_li_text("导演"))
+        cat = _valid(_li_text("类型"))
+        year = _valid(_li_text("年份"))
+        area = _valid(_li_text("地区"))
+        lang = _valid(_li_text("语言"))
+        status = _valid(_li_text("状态"))
+        score = _valid(_li_text("豆瓣"))
+        updated = _valid(_li_text("更新"))
+        hits = _valid(_li_text("热度"))
+
+        # 详情海报 (原代码固定返回loading占位图)
+        pic = DEFAULT_PIC
+        mp = re.search(r'class="detail-cover[^"]*"[^>]*data-original="([^"]+)"', html)
+        if not mp:
+            mp = re.search(r'class="detail-img"[^>]*>[\s\S]{0,300}?data-original="([^"]+)"', html)
+        if not mp:
+            mp = re.search(r'data-original="([^"]+\.(?:jpg|png|webp))"', html)
+        if mp:
+            pic = self._fix_url(mp.group(1))
 
         # 线路 + 剧集 (按tab顺序, 剧集正序)
         blocks = {}
@@ -480,10 +522,21 @@ class Spider(Spider):
         if not play_from:
             return {"list": []}
 
+        # 备注行带上网站有的状态/更新/热度, 让壳子详情页能展示更多信息
+        remark_bits = []
+        if status:
+            remark_bits.append(status)
+        if updated:
+            remark_bits.append("更新" + updated)
+        if hits:
+            remark_bits.append("热度" + hits)
+        remark_bits.append("%d条线路" % len(play_from))
+        remarks = " · ".join(remark_bits)
+
         return {"list": [{
             "vod_id": vod_id,
             "vod_name": name,
-            "vod_pic": DEFAULT_PIC,
+            "vod_pic": pic,
             "vod_content": content,
             "vod_actor": actor,
             "vod_director": director,
@@ -491,7 +544,11 @@ class Spider(Spider):
             "vod_year": year,
             "vod_area": area,
             "vod_lang": lang,
-            "vod_remarks": "%d条线路" % len(play_from),
+            "vod_score": score,
+            "vod_status": status,
+            "vod_updated": updated,
+            "vod_hits": hits,
+            "vod_remarks": remarks,
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url),
         }]}
