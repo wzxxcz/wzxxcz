@@ -117,7 +117,8 @@ for _c in CLASSES:
 # ---- 正则 ----
 _RE_CARD = re.compile(
     r'<a class="hp-card-poster" href="(/voddetail/\d+\.html)"[^>]*title="([^"]*)"[^>]*>'
-    r'[\s\S]{0,600}?<img[^>]*?(?:src|data-src|data-fallback)="([^"]*)"',
+    r'[\s\S]{0,900}?<img[^>]*?(?:src|data-src|data-fallback)="([^"]*)"'
+    r'[\s\S]{0,400}?<div class="hp-card-sub"[^>]*>([^<]*)</div>',
     re.S | re.I)
 _RE_PAGE_INFO = re.compile(
     r'hp-page-info[^>]*>\s*共\s*(\d+)\s*部影片\s*·\s*当前第\s*(\d+)\s*/\s*(\d+)\s*页')
@@ -138,19 +139,29 @@ _RE_MAIN_IMG = re.compile(r'fetchpriority="high"[^>]*?src="([^"]*)"', re.I)
 
 # ============ 硬编码兜底：清缓存+网络未就绪时保证首页永不空 ============
 # 真实影片(id/名/站点img-proxy图)，点进去时网络通常已恢复，详情/播放照常解析。
+def _sub_clean(s):
+    """副标题清理（模块级，预热线程与卡片解析共用）"""
+    if not s:
+        return ""
+    s = str(s).replace("&middot;", "·").replace("&nbsp;", " ")
+    s = (s.replace("&amp;", "&").replace("&quot;", '"')
+          .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
+    return re.sub(r"\s+", " ", s).strip()
+
+
 _FALLBACK_VIDEOS = [
-    ("/voddetail/10751.html", "欢迎来龙餐馆", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260816-1%2F3dd9adf989c500c656ca0781087f7c4f.webp&w=460&output=webp&q=85"),
-    ("/voddetail/17025.html", "八仙！", "/img-proxy/?url=https%3A%2F%2Fp.lztutu.com%2Fupload%2Fvod%2F20260723-1%2F52561388fd77d838834d1ff5300b1bb9.webp&w=460&output=webp&q=85"),
-    ("/voddetail/196.html", "我的有罪之人", "/img-proxy/?url=https%3A%2F%2Fhhmage.com%2Fcover%2F43c591d089f04b624e39290f8b7fb645.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/58763.html", "两京十五日", "/img-proxy/?url=https%3A%2F%2Fp.lzp261118.com%2Fupload%2Fvod%2F20261120-1%2F45874c560d10548f37825aeb717fee7e.webp&w=460&output=webp&q=85"),
-    ("/voddetail/1302.html", "学生会也有洞！", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261004-1%2Ff295ad26eaeeb29ea6b360aa2f126a0a.webp&w=460&output=webp&q=85"),
-    ("/voddetail/59147.html", "奔跑吧大湾区篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261121-1%2Fcaa5f5d634f3e2600e65d13ff01868a6.webp&w=460&output=webp&q=85"),
-    ("/voddetail/51088.html", "新闻女王2粤语", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20251105-1%2F46ec07d7f56d5a929e4ae29902ab32df.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/55817.html", "我们与恶的距离2", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20250608-1%2Fb40c389ca367fd2dd4367e09a22aa5b0.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/1730.html", "FX战士久留美", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20260927-1%2F316e2de3ec3ab9d799df6ebc8cff6833.webp&w=460&output=webp&q=85"),
-    ("/voddetail/48789.html", "罗小黑战记学前篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261106-1%2Fa87a6349860da1ec2b957c2311d4c7a4.jpg&w=460&output=webp&q=85"),
-    ("/voddetail/6428.html", "功夫女足", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260712-1%2F2f9451ce29b8d5e495162b928a0ec349.webp&w=460&output=webp&q=85"),
-    ("/voddetail/49988.html", "成何体统2026", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20260206-1%2F87878b8b76d7339fefad8077868531c1.webp&w=460&output=webp&q=85"),
+    ("/voddetail/10751.html", "欢迎来龙餐馆", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260816-1%2F3dd9adf989c500c656ca0781087f7c4f.webp&w=460&output=webp&q=85", "2026 · 战争犯罪 / 大陆"),
+    ("/voddetail/17025.html", "八仙！", "/img-proxy/?url=https%3A%2F%2Fp.lztutu.com%2Fupload%2Fvod%2F20260723-1%2F52561388fd77d838834d1ff5300b1bb9.webp&w=460&output=webp&q=85", "2026 · 国产动漫 / 大陆"),
+    ("/voddetail/196.html", "我的有罪之人", "/img-proxy/?url=https%3A%2F%2Fhhmage.com%2Fcover%2F43c591d089f04b624e39290f8b7fb645.jpg&w=460&output=webp&q=85", "2026 · 日韩剧 / 韩国"),
+    ("/voddetail/58763.html", "两京十五日", "/img-proxy/?url=https%3A%2F%2Fp.lzp261118.com%2Fupload%2Fvod%2F20261120-1%2F45874c560d10548f37825aeb717fee7e.webp&w=460&output=webp&q=85", "2026 · 大陆剧 / 大陆"),
+    ("/voddetail/1302.html", "学生会也有洞！", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261004-1%2Ff295ad26eaeeb29ea6b360aa2f126a0a.webp&w=460&output=webp&q=85", "2026 · 日本动漫 / 日本"),
+    ("/voddetail/59147.html", "奔跑吧大湾区篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261121-1%2Fcaa5f5d634f3e2600e65d13ff01868a6.webp&w=460&output=webp&q=85", "2026 · 大陆综艺 / 大陆"),
+    ("/voddetail/51088.html", "新闻女王2粤语", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20251105-1%2F46ec07d7f56d5a929e4ae29902ab32df.jpg&w=460&output=webp&q=85", "2025 · 港台剧 / 香港"),
+    ("/voddetail/55817.html", "我们与恶的距离2", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20250608-1%2Fb40c389ca367fd2dd4367e09a22aa5b0.jpg&w=460&output=webp&q=85", "2025 · 港台剧 / 台湾"),
+    ("/voddetail/1730.html", "FX战士久留美", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20260927-1%2F316e2de3ec3ab9d799df6ebc8cff6833.webp&w=460&output=webp&q=85", "2026 · 日本动漫 / 日本"),
+    ("/voddetail/48789.html", "罗小黑战记学前篇", "/img-proxy/?url=https%3A%2F%2Fp.bfp261112.com%2Fupload%2Fvod%2F20261106-1%2Fa87a6349860da1ec2b957c2311d4c7a4.jpg&w=460&output=webp&q=85", "2026 · 国产动漫 / 大陆"),
+    ("/voddetail/6428.html", "功夫女足", "/img-proxy/?url=https%3A%2F%2Fwww.mdzypic.com%2Fupload%2Fvod%2F20260712-1%2F2f9451ce29b8d5e495162b928a0ec349.webp&w=460&output=webp&q=85", "2026 · 喜剧片 / 香港"),
+    ("/voddetail/49988.html", "成何体统2026", "/img-proxy/?url=https%3A%2F%2Fynztctv.com%2Fupload%2Fvod%2F20260206-1%2F87878b8b76d7339fefad8077868531c1.webp&w=460&output=webp&q=85", "2026 · 大陆剧 / 大陆"),
 ]
 
 # 后台预热：exec 阶段只起 daemon 线程、零等待立即返回（绝不阻塞 exec 被壳子判死）。
@@ -179,15 +190,15 @@ def _warm_worker():
             if html:
                 vids = []
                 seen = set()
-                for href, title, img in _RE_CARD.findall(html):
+                for href, title, img, sub in _RE_CARD.findall(html):
                     href = href.replace("&amp;", "&")
                     if href in seen:
                         continue
                     seen.add(href)
                     vids.append({"vod_id": href,
-                                 "vod_name": (title or href)[:100],
+                                 "vod_name": _sub_clean(title)[:100] or href,
                                  "vod_pic": (img or "").replace("&amp;", "&"),
-                                 "vod_remarks": ""})
+                                 "vod_remarks": _sub_clean(sub)})
                 if vids:
                     _WARM_DATA["videos"] = vids[:60]
                     return
@@ -212,8 +223,8 @@ _start_warm()  # 仅启动线程，零等待立即返回——exec 零阻塞
 
 
 def _fallback_videos():
-    return [{"vod_id": h, "vod_name": n, "vod_pic": p, "vod_remarks": ""}
-            for h, n, p in _FALLBACK_VIDEOS]
+    return [{"vod_id": h, "vod_name": n, "vod_pic": p, "vod_remarks": _sub_clean(sub)}
+            for h, n, p, sub in _FALLBACK_VIDEOS]
 
 
 class Spider(Spider):
@@ -388,7 +399,7 @@ class Spider(Spider):
         seen = set()
         if not html:
             return videos
-        for href, title, img in _RE_CARD.findall(html):
+        for href, title, img, sub in _RE_CARD.findall(html):
             href = href.replace("&amp;", "&")
             if href in seen:
                 continue
@@ -397,7 +408,7 @@ class Spider(Spider):
                 "vod_id": href,
                 "vod_name": self._clean(title)[:100] or href,
                 "vod_pic": self._pic(img) or DEFAULT_PIC,
-                "vod_remarks": "",
+                "vod_remarks": self._clean(sub),
             })
         return videos
 
