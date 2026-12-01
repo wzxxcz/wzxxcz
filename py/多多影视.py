@@ -147,6 +147,7 @@ API = {
     "search": "/api.php/web/search/index",
     "detail": "/api.php/web/vod/get_detail",
     "decode": "/api.php/web/decode/url",
+    "aggregate": "/api.php/web/internal/search_aggregate",
 }
 
 # ---- 播放解码签名常量(从 wasm 提取, 已验证 SHA256 命中) ----
@@ -178,6 +179,9 @@ class Spider(Spider):
         }
         self._show2from = dict(SHOW_TO_FROM)  # 显示名->原始线路名(可由详情动态补充)
         self._decode_cache = {}  # ticket -> 真链(短期缓存)
+        # 线路元数据: 显示名 -> {from, decode, external, site_key}
+        # decode=0 明文直链; decode=1 需签名解码; external 站外聚合
+        self._route_meta = {}
         # 自建 session: 完全不依赖基类私有属性(真机 Spider 无 _sess/fetch 差异)
         self._session = None
         if _requests is not None:
@@ -350,24 +354,68 @@ class Spider(Spider):
         froms = [x for x in (v.get("vod_play_from") or "").split("$$$") if x]
         urls = [x for x in (v.get("vod_play_url") or "").split("$$$") if x]
 
-        play_from, play_url = [], []
-        pairs = []
-        for f, u in zip(froms, urls):
-            if not f or not u:
-                continue
-            eps = []
-            for seg in u.split("#"):
+        def _eps(u):
+            out = []
+            for seg in (u or "").split("#"):
                 if "$" not in seg:
                     continue
                 name, val = seg.split("$", 1)
-                if name and val:
-                    eps.append((name.strip(), val.strip()))
-            if eps:
-                info = pinfo.get(f, {})
-                pairs.append((info.get("sort", _LINE_SORT.get(f, 9999)), f,
-                              info.get("show", _LINE_SHOW.get(f, f)), eps))
+                if name.strip() and val.strip():
+                    out.append((name.strip(), val.strip()))
+            return out
+
+        # ---- 站内线路(5条) ----
+        pairs = []  # (sort, show, from, decode, external, site_key, eps)
+        for f, u in zip(froms, urls):
+            eps = _eps(u)
+            if not eps:
+                continue
+            info = pinfo.get(f, {})
+            show = info.get("show") or _LINE_SHOW.get(f, f) or f
+            dec = str(info.get("decode", 1))
+            pairs.append((float(info.get("sort", _LINE_SORT.get(f, 9999))),
+                          show, f, dec, False, "", eps))
+            self._route_meta[show] = {"from": f, "decode": dec,
+                                      "external": False, "site_key": ""}
+
+        # ---- 站外聚合线路(按片名查, 与网站一致) ----
+        name = (v.get("vod_name") or "").strip()
+        if name:
+            try:
+                agg = self._api(API["aggregate"], {"name": name}) or {}
+                adata = agg.get("data") or []
+                if isinstance(adata, list):
+                    for i, x in enumerate(adata):
+                        eps = _eps(x.get("vod_play_url") or "")
+                        if not eps:
+                            continue
+                        site_key = (x.get("site_key") or "").strip()
+                        show = (x.get("site_name") or "").strip()
+                        if not show:
+                            show = (x.get("vod_play_from") or site_key
+                                    or ("external_%d" % i)).strip()
+                        dec = str(x.get("decode_status", 1))
+                        frm = (x.get("vod_play_from") or site_key or show).strip()
+                        srt = x.get("sort")
+                        try:
+                            srt = float(srt)
+                        except Exception:
+                            srt = 1000.0 + i
+                        pairs.append((srt, show, frm, dec, True, site_key, eps))
+                        self._route_meta[show] = {
+                            "from": frm, "decode": dec,
+                            "external": True, "site_key": site_key}
+            except Exception as e:
+                self.log("aggregate fail", e)
+
+        # 同名线路去重(站内优先), 然后按 sort 升序——与网站 It()/聚合排序一致
         pairs.sort(key=lambda x: x[0])
-        for _, f, show, eps in pairs:
+        play_from, play_url = [], []
+        seen = set()
+        for srt, show, frm, dec, ext, skey, eps in pairs:
+            if show in seen:
+                continue
+            seen.add(show)
             play_from.append(show)
             play_url.append("#".join("%s$%s" % (n, u) for n, u in eps))
 
@@ -498,20 +546,34 @@ class Spider(Spider):
         return None
 
     def playerContent(self, flag, id, vipFlags):
-        """flag=线路显示名, id=加密票. 纯 Python 签名解码换真链."""
+        """flag=线路显示名, id=票. 明文直出 / 加密签名解码 / 第三方网页嗅探."""
         header = {"User-Agent": UA, "Referer": self.site + "/"}
         try:
             ticket = str(id or "").strip()
-            # flag 反查原始线路名(显示名->from); 若本身就是 from 也兼容
-            line_from = self._show2from.get(str(flag), str(flag))
+            meta = self._route_meta.get(str(flag), {}) if hasattr(self, "_route_meta") else {}
+            line_from = meta.get("from") or self._show2from.get(str(flag), str(flag))
+
+            # 1) 第三方视频网页(iqiyi/qq/youku...) -> 交壳子嗅探(不是直链!)
+            if re.search(r"(iqiyi\.com|v\.qq\.com|youku\.com|mgtv\.com|bilibili\.com)", ticket):
+                return {"parse": 1, "playUrl": "", "url": ticket, "header": header}
+
+            # 2) 明文直链(m3u8/mp4) -> 直接播(站外 decode=0 及部分站内)
             if ticket.startswith("http"):
                 return {"parse": 0, "playUrl": "", "url": ticket, "header": header}
+
+            # 3) 本站加密票 -> 纯 Python 签名解码换真链
+            if ticket.startswith(("PAN1-", "zijian_", "NBY-", "jjkk-", "CO4K_", "co_")):
+                real = self._decode_ticket(ticket, line_from)
+                if real:
+                    return {"parse": 0, "playUrl": "", "url": real, "header": header}
+                return {"parse": 1, "playUrl": "", "url": "", "header": header}
+
+            # 4) 未知票型: 先尝试解码, 失败则嗅探
             real = self._decode_ticket(ticket, line_from)
             if real:
                 return {"parse": 0, "playUrl": "", "url": real, "header": header}
         except Exception as e:
             self.log("playerContent err", e)
-        # 兜底: 解码失败交壳子嗅探
         return {"parse": 1, "playUrl": "", "url": "", "header": header}
 
     def isVideoFormat(self, url):
