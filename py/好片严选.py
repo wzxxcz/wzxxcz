@@ -54,12 +54,6 @@ except ImportError:
 try:
     from base.spider import Spider
 except ImportError:
-    import requests as _rq
-    try:
-        import urllib3
-        urllib3.disable_warnings()
-    except Exception:
-        pass
     class _BaseSpider:
         def __init__(self):
             self._session = None
@@ -146,6 +140,9 @@ _RE_PLAYER_CFG = re.compile(r'window\.HP_PLAYER_CONFIG\s*=\s*(\{[\s\S]*?\});', r
 _RE_IFRAME = re.compile(r'<iframe[^>]*src="([^"]+)"', re.I)
 _RE_DESC_META = re.compile(
     r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
+_RE_OG_IMG = re.compile(
+    r'<meta[^>]*property="og:image"[^>]*content="([^"]*)"', re.I)
+_RE_DETAIL_IMG = re.compile(r'fetchpriority="high"[^>]*?src="([^"]+)"', re.I)
 
 
 class Spider(Spider):
@@ -195,14 +192,15 @@ class Spider(Spider):
         h = dict(self.headers)
         if headers:
             h.update(headers)
-        # 1) 自建 session
+        # 1) 自建 session（含一次重试，抗真机网络抖动）
         if self._session is not None:
-            try:
-                r = self._session.get(url, headers=h, timeout=timeout, verify=False)
-                r.encoding = "utf-8"
-                return r
-            except Exception as e:
-                self.log("session get fail", url[:60], e)
+            for _attempt in range(2):
+                try:
+                    r = self._session.get(url, headers=h, timeout=timeout, verify=False)
+                    r.encoding = "utf-8"
+                    return r
+                except Exception as e:
+                    self.log("session get fail", url[:60], e)
         # 2) 回退基类 fetch（params 由调用方拼进 URL）
         try:
             try:
@@ -215,24 +213,25 @@ class Spider(Spider):
                 return r
         except Exception as e:
             self.log("fetch fail", url[:60], e)
-        # 3) urllib 原生兜底
-        try:
-            import urllib.request
-            import ssl
-            ctx = ssl._create_unverified_context()
-            req = urllib.request.Request(url, headers=h)
-            data = urllib.request.urlopen(req, timeout=timeout, context=ctx).read()
-            class _R:
-                pass
-            r = _R()
-            r.text = data.decode("utf-8", "ignore")
-            r.content = data
-            r.headers = {}
-            r.encoding = "utf-8"
-            return r
-        except Exception as e:
-            self.log("urllib fail", url[:60], e)
-            return None
+        # 3) urllib 原生兜底（含一次重试）
+        import urllib.request
+        import ssl
+        ctx = ssl._create_unverified_context()
+        for _attempt in range(2):
+            try:
+                req = urllib.request.Request(url, headers=h)
+                data = urllib.request.urlopen(req, timeout=timeout, context=ctx).read()
+                class _R:
+                    pass
+                r = _R()
+                r.text = data.decode("utf-8", "ignore")
+                r.content = data
+                r.headers = {}
+                r.encoding = "utf-8"
+                return r
+            except Exception as e:
+                self.log("urllib fail", url[:60], e)
+        return None
 
     def _get(self, url, timeout=25):
         rsp = self._http(url, timeout=timeout)
@@ -273,12 +272,20 @@ class Spider(Spider):
     def _pic(self, raw):
         if not raw:
             return DEFAULT_PIC
-        # img-proxy 的 url 参数里含真实图链，解出来直连（避免代理失效）
+        raw = raw.replace("&amp;", "&")
+        # 站点 img-proxy 是服务端图片代理：把真实图链(mdzypic/lztutu/hhmage 等
+        # 真机裸请求会防盗链裂图)统一转成同源 webp。真机必须走代理，绝不拆包直连。
         if "/img-proxy/" in raw:
-            q = urllib.parse.parse_qs(urllib.parse.urlparse(raw).query)
-            if q.get("url"):
-                return q["url"][0]
-        return self._fix_url(raw)
+            return self._fix_url(raw)
+        # 非代理的真实图链：能整除兜底以 img-proxy 包一层走站点代理
+        url = self._fix_url(raw)
+        if url.startswith("http") and not url.startswith(self.site):
+            try:
+                return (self.site + "/img-proxy/?url=" +
+                        urllib.parse.quote(url, safe="") + "&w=460&output=webp&q=85")
+            except Exception:
+                pass
+        return url
 
     # ---------- 首页 ----------
     def homeContent(self, filter=False):
@@ -455,6 +462,16 @@ class Spider(Spider):
                     year = t
                     break
 
+        # 详情主图：og:image / fetchpriority=high 主图，均走站点 img-proxy
+        pic = ""
+        mo = _RE_OG_IMG.search(html)
+        if mo:
+            pic = self._pic(mo.group(1))
+        if not pic:
+            mp = _RE_DETAIL_IMG.search(html)
+            if mp:
+                pic = self._pic(mp.group(1))
+
         # 线路与选集：tab 顺序 = 网站顺序，每条线路独立 ep-group
         lines = _RE_SOURCE_TAB.findall(html)
         groups = re.findall(r'<div class="hp-ep-group[^"]*"[^>]*>([\s\S]*?)</div>\s*</div>', html, re.S)
@@ -486,7 +503,7 @@ class Spider(Spider):
         return {"list": [{
             "vod_id": vod_id,
             "vod_name": name[:100],
-            "vod_pic": DEFAULT_PIC,
+            "vod_pic": pic or DEFAULT_PIC,
             "vod_content": content,
             "vod_subtitle": sub,
             "vod_actor": actor,
@@ -501,7 +518,14 @@ class Spider(Spider):
 
     # ---------- 播放 ----------
     def _resolve_player(self, play_url):
-        """vodplay 页 -> iframe -> HP_PLAYER_CONFIG.url 的 u(base64) -> 明文 m3u8"""
+        """vodplay -> iframe -> HP_PLAYER_CONFIG -> 真机可播 m3u8（全站稳链优先）
+        优先级：
+          1) hls_m3u8 代理：ts 分片被站点重写成 /api_hp.php?action=hls_seg 同源链，
+             绕开源站非标端口(:65/:999/:9999)、跨域、防盗链——真机必播；
+          2) hls_clean 代理 cfg.url：站点清洗代理（浏览器前端实际所用），ts 仍走源站；
+          3) backupUrls 明文裸链；
+          4) cfg.url 解 base64 裸链（最后的兜底，部分源站 504/非标端口会失败）。
+        """
         html = self._get(play_url)
         if not html:
             return ""
@@ -519,8 +543,25 @@ class Spider(Spider):
             cfg = json.loads(m.group(1))
         except Exception:
             return ""
-        # 优先从 url 的 u 参数解 base64
-        u = re.search(r"[?&]u=([^&]+)", cfg.get("url") or "")
+
+        def full(u):
+            u = (u or "").replace("&amp;", "&")
+            return self._fix_url(u)
+
+        # 1) hls_m3u8 稳链：分片走站点同源 hls_seg（真机穿透所有网络差异）
+        for b in cfg.get("backupUrls") or []:
+            if "action=hls_m3u8" in b:
+                return full(b)
+        # 2) hls_clean 代理（前端 ArtPlayer 实际加载的 cfg.url）
+        cu = cfg.get("url") or ""
+        if "action=hls_clean" in cu or "/api_hp.php" in cu:
+            return full(cu)
+        # 3) backupUrls 明文裸链
+        for b in cfg.get("backupUrls") or []:
+            if str(b).startswith("http") and (".m3u8" in b or ".mp4" in b):
+                return full(b)
+        # 4) cfg.url 解 base64 裸链
+        u = re.search(r"[?&]u=([^&]+)", cu)
         if u:
             try:
                 raw = u.group(1)
@@ -530,10 +571,8 @@ class Spider(Spider):
                     return real
             except Exception:
                 pass
-        # 兜底 backupUrls（跳过 /api_hp.php 代理项）
-        for b in cfg.get("backupUrls") or []:
-            if b.startswith("http") and (".m3u8" in b or ".mp4" in b):
-                return b
+        if str(cu).startswith("http"):
+            return full(cu)
         return ""
 
     def playerContent(self, flag, id, vipFlags):
