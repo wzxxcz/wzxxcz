@@ -24,6 +24,7 @@ import json
 import time
 import base64
 import socket
+import threading
 import urllib.parse
 
 sys.path.append('..')
@@ -56,6 +57,7 @@ try:
 except ImportError:
     # 设备端只有标准库，禁止任何 import requests（陷阱9），否则模块加载即全灭
     class _BaseSpider:
+        _CACHE = {}
         def __init__(self):
             self._session = None
         def log(self, *a, **kw):
@@ -63,6 +65,17 @@ except ImportError:
                 print("[haopian]", *a)
             except Exception:
                 pass
+        def getCache(self, key):
+            try:
+                return self._CACHE.get(key)
+            except Exception:
+                return None
+        def setCache(self, key, value):
+            try:
+                self._CACHE[key] = value
+                return "ok"
+            except Exception:
+                return None
     Spider = _BaseSpider
 
 
@@ -143,6 +156,109 @@ _RE_DESC_META = re.compile(
     r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
 
 
+# ===================== exec 抢跑（冷启动决胜 · 陷阱3/11） =====================
+# 壳子清缓存/重启后首调耗时 > 超时 → UI 连分类栏一起全空；等后台重试网络就绪
+# 才恢复（"重启/过一会就好"）。把首页抓取挪到 py exec 加载阶段，数据存入模块级
+# _MODULE_DATA，让 homeVideoContent 接口阶段零网络秒回，打破这个循环。
+# ⚠️ 抢跑全程纯标准库（陷阱9/31）：设备端无 requests，一句 import requests
+#    就让抢跑静默全灭、冷启动必空白——这是上一版翻车的真凶，绝不再犯。
+_MODULE_DATA = {"videos": None}
+_WARM_EVENT = threading.Event()
+
+
+def _std_get(url, timeout=8):
+    """纯标准库 GET（抢跑专用），返回 str，失败返回 ''。"""
+    try:
+        import urllib.request
+        import ssl
+        ctx = ssl._create_unverified_context()
+        req = urllib.request.Request(url, headers={
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": HOST + "/",
+        })
+        data = urllib.request.urlopen(req, timeout=timeout, context=ctx).read()
+        return data.decode("utf-8", "ignore")
+    except Exception:
+        return ""
+
+
+def _module_clean(s):
+    if not s:
+        return ""
+    s = re.sub(r"<[^>]+>", "", str(s))
+    return (s.replace("&nbsp;", " ").replace("\xa0", " ")
+             .replace("&amp;", "&").replace("&quot;", '"')
+             .replace("&#39;", "'")).strip()
+
+
+def _module_fix_url(url):
+    if not url:
+        return ""
+    url = url.strip().replace("&amp;", "&")
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("http"):
+        return url
+    if url.startswith("/"):
+        return HOST + url
+    return url
+
+
+def _module_parse_cards(html):
+    """模块级卡片解析（与 Spider._cards 同构，图片保留 img-proxy 代理）。"""
+    videos = []
+    seen = set()
+    if not html:
+        return videos
+    for href, title, img in _RE_CARD.findall(html):
+        href = href.replace("&amp;", "&")
+        if href in seen:
+            continue
+        seen.add(href)
+        videos.append({
+            "vod_id": href,
+            "vod_name": _module_clean(title)[:100] or href,
+            "vod_pic": _module_fix_url(img) or DEFAULT_PIC,
+            "vod_remarks": "",
+        })
+    return videos
+
+
+def _warm_once():
+    html = _std_get(HOST + "/", timeout=8)
+    vids = _module_parse_cards(html)
+    if vids:
+        _MODULE_DATA["videos"] = vids
+        return True
+    return False
+
+
+def _warm_thread():
+    """后台自愈预热：网络晚就绪（开机/切网）也能补上数据，约 60s 窗口。"""
+    for _ in range(24):
+        if _warm_once():
+            break
+        try:
+            time.sleep(2.5)
+        except Exception:
+            break
+    _WARM_EVENT.set()
+
+
+def _module_warm():
+    """exec 阶段：起后台预热线程，主线程最多等 3s（防 exec 超时杀模块）。"""
+    try:
+        t = threading.Thread(target=_warm_thread)
+        t.daemon = True
+        t.start()
+    except Exception:
+        _WARM_EVENT.set()
+        return
+    _WARM_EVENT.wait(3.0)
+
+
 class Spider(Spider):
 
     # ---------- 日志 ----------
@@ -184,6 +300,31 @@ class Spider(Spider):
                 self._session = sess
             except Exception as e:
                 self.log("session init fail", e)
+
+    # ---------- 持久缓存（冷启动保险，宁旧勿空）----------
+    _HOME_CACHE_KEY = "haopian_home"
+    _HOME_CACHE_TTL = 1800
+
+    def _home_cache_get(self, ignore_ttl=False):
+        try:
+            data = self.getCache(self._HOME_CACHE_KEY)
+            if isinstance(data, dict):
+                videos = data.get("videos") or []
+                ts = int(data.get("t") or 0)
+                if videos and (ignore_ttl or int(time.time()) - ts < self._HOME_CACHE_TTL):
+                    return videos
+        except Exception:
+            pass
+        return None
+
+    def _home_cache_put(self, videos):
+        try:
+            if videos:
+                # 存全量，别截断——截断会导致网络恢复后永远刷不出新数据
+                self.setCache(self._HOME_CACHE_KEY,
+                              {"t": int(time.time()), "videos": videos})
+        except Exception:
+            pass
 
     # ---------- 请求（三层兜底，绝不依赖基类私有属性）----------
     def _http(self, url, timeout=25, headers=None):
@@ -277,11 +418,78 @@ class Spider(Spider):
 
     # ---------- 首页 ----------
     def homeContent(self, filter=False):
+        # 铁律：纯本地秒回，零网络零锁零线程（壳子对分类超时容忍度极低）
         return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
-        html = self._get(self.site + "/")
-        return {"list": self._cards(html)}
+        """冷启动多级降级（陷阱3/11）：持久缓存 → 抢跑数据 → 现场两轮 →
+        分类合并 → 陈旧兜底，任何情况下绝不返回空列表拖垮整页。"""
+        try:
+            # 0) 持久缓存：上次会话数据秒回（宁旧勿空）
+            cached = self._home_cache_get()
+            if cached:
+                self.log("home 命中持久缓存 %d 条" % len(cached))
+                return {"list": cached}
+
+            # 0.5) exec 抢跑数据；不在场则短等预热线程（最多 5s，数据一到立即放行）
+            mv = _MODULE_DATA.get("videos")
+            if not mv:
+                for _ in range(25):
+                    if _WARM_EVENT.wait(0.2):
+                        break
+                    mv = _MODULE_DATA.get("videos")
+                    if mv:
+                        break
+                mv = _MODULE_DATA.get("videos")
+            if mv:
+                self.log("home 使用抢跑数据 %d 条" % len(mv))
+                self._home_cache_put(mv)
+                return {"list": mv}
+
+            # 1) 现场抓取两轮（单轮异常不逃逸）
+            videos = []
+            for _round in range(2):
+                try:
+                    videos = self._cards(self._get(self.site + "/"))
+                except Exception:
+                    videos = []
+                if videos:
+                    self.log("home 现场抓取 %d 条(第%d轮)" % (len(videos), _round + 1))
+                    break
+            if videos:
+                _MODULE_DATA["videos"] = videos  # 回写：下次清缓存 exec 数据在场
+                self._home_cache_put(videos)
+                return {"list": videos}
+
+            # 2) 兜底：各分类第一页合并去重（单类异常不逃逸）
+            seen, merged = set(), []
+            for tid in ("1", "2", "3", "4"):
+                try:
+                    th = self._get("%s/vodshow/%s.html" % (self.site, tid))
+                    for v in self._cards(th):
+                        if v["vod_id"] not in seen:
+                            seen.add(v["vod_id"])
+                            merged.append(v)
+                except Exception:
+                    pass
+                if len(merged) >= 40:
+                    break
+            merged = merged[:60]
+            self.log("home 分类合并 %d 条" % len(merged))
+            if merged:
+                _MODULE_DATA["videos"] = merged
+                self._home_cache_put(merged)
+                return {"list": merged}
+
+            # 3) 末级陈旧缓存兜底（ignore_ttl），绝不空
+            stale = self._home_cache_get(ignore_ttl=True)
+            return {"list": stale or []}
+        except Exception as e:
+            self.log("homeVideoContent 异常", e)
+            try:
+                return {"list": self._home_cache_get(ignore_ttl=True) or []}
+            except Exception:
+                return {"list": []}
 
     def _cards(self, html):
         videos = []
@@ -332,8 +540,15 @@ class Spider(Spider):
         url = self.site + "".join(segs) + ".html"
         self.log("category:", url)
 
-        html = self._get(url)
-        videos = self._cards(html)
+        html, videos = "", []
+        for _round in range(2):
+            try:
+                html = self._get(url)
+                videos = self._cards(html)
+            except Exception:
+                videos = []
+            if videos:
+                break
         m = _RE_PAGE_INFO.search(html or "")
         pagecount = int(m.group(3)) if m else (9999 if videos else 1)
         total = int(m.group(1)) if m else (pagecount * PAGE_SIZE)
@@ -600,3 +815,11 @@ class Spider(Spider):
 
     def close(self):
         self.destroy()
+
+
+# exec 加载阶段抢跑（冷启动决胜）：数据就绪后接口阶段零网络秒回。
+# 全 try 兜底 + 纯标准库，绝不让抢跑异常击穿模块加载（陷阱9/31）。
+try:
+    _module_warm()
+except Exception:
+    _WARM_EVENT.set()
