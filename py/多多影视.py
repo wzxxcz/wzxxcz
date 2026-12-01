@@ -8,7 +8,7 @@
   - 首页/分类/筛选/搜索/详情/副标题/线路顺序/数量核对
   - 关键坑: filter/vod 的 type_id 参数无效，必须用 type_name 中文名!
 
-播放层(2026-12-01 已完全攻破, 纯 Python 无 WASM):
+播放层(已完全攻破, 纯 Python 无 WASM):
   - 所有线路 play_url 是加密串, 真链须 POST /api.php/web/decode/url (protobuf) 解码.
   - 请求 protobuf: 1=加密串 2=原始线路名(from) 3=毫秒time 4=nonce(16字节hex)
       5=sign(大写64hex) 6=com.web.player 7=1
@@ -25,6 +25,16 @@ import json
 import time
 import hashlib
 import urllib.parse
+
+try:
+    import requests as _requests
+    try:
+        import urllib3
+        urllib3.disable_warnings()
+    except Exception:
+        pass
+except ImportError:
+    _requests = None
 
 try:
     from base.spider import Spider
@@ -168,17 +178,95 @@ class Spider(Spider):
         }
         self._show2from = dict(SHOW_TO_FROM)  # 显示名->原始线路名(可由详情动态补充)
         self._decode_cache = {}  # ticket -> 真链(短期缓存)
+        # 自建 session: 完全不依赖基类私有属性(真机 Spider 无 _sess/fetch 差异)
+        self._session = None
+        if _requests is not None:
+            try:
+                s = _requests.Session()
+                s.verify = False
+                try:
+                    ad = _requests.adapters.HTTPAdapter(
+                        pool_connections=8, pool_maxsize=8, max_retries=0)
+                    s.mount("https://", ad)
+                    s.mount("http://", ad)
+                except Exception:
+                    pass
+                self._session = s
+            except Exception:
+                self._session = None
 
     # ---------- 通用请求 ----------
+    def _http(self, method, url, headers=None, params=None, data=None, timeout=20):
+        """统一 HTTP: 优先自建 session, 回退基类 self.fetch/self.post(兼容各壳子)."""
+        if self._session is not None:
+            try:
+                if method == "POST":
+                    return self._session.post(url, data=data, headers=headers,
+                                              timeout=timeout, verify=False)
+                return self._session.get(url, params=params, headers=headers,
+                                         timeout=timeout, verify=False)
+            except Exception:
+                pass
+        # 回退基类方法(不同壳子签名不一, 逐个尝试)
+        # 注意: 基类 fetch 通常不支持 params, 必须手动拼进 URL, 否则筛选/搜索/详情全空
+        try:
+            if method == "POST":
+                try:
+                    return self.post(url, data=data, headers=headers, timeout=timeout)
+                except TypeError:
+                    return self.post(url, data=data, headers=headers)
+            else:
+                if params:
+                    try:
+                        from urllib.parse import urlencode
+                        sep = "&" if "?" in url else "?"
+                        url = url + sep + urlencode(params)
+                    except Exception:
+                        pass
+                try:
+                    rsp = self.fetch(url, headers=headers, timeout=timeout)
+                except TypeError:
+                    rsp = self.fetch(url, headers=headers)
+                if rsp is not None:
+                    return rsp
+        except Exception:
+            pass
+        # 最后兜底: urllib 原生(关闭 SSL 校验), 真机无 requests/基类 fetch 异常时仍可用
+        try:
+            import ssl
+            import urllib.request as _ur
+            ctx = ssl._create_unverified_context()
+            final_url = url
+            if params:
+                from urllib.parse import urlencode
+                final_url += ("&" if "?" in url else "?") + urlencode(params)
+            payload = data if isinstance(data, bytes) else (data.encode() if data else None)
+            req = _ur.Request(final_url, data=payload, headers=headers or {},
+                              method=method)
+            resp = _ur.urlopen(req, timeout=timeout, context=ctx)
+            class _R:
+                def __init__(self, b, h):
+                    self.content = b
+                    self.headers = h
+                    self.text = b.decode("utf-8", "ignore")
+            return _R(resp.read(), resp.headers)
+        except Exception:
+            return None
+
     def _api(self, path, params=None):
         url = self.site + path
         try:
-            if params:
-                rsp = self._sess.get(url, params=params, headers=self.headers, timeout=20)
-            else:
-                rsp = self._sess.get(url, headers=self.headers, timeout=20)
-            rsp.encoding = "utf-8"
-            return rsp.json()
+            rsp = self._http("GET", url, headers=self.headers, params=params)
+            if rsp is None:
+                return {}
+            text = rsp.text or ""
+            if not text and hasattr(rsp, "content"):
+                text = rsp.content.decode("utf-8", "ignore")
+            try:
+                return json.loads(text)
+            except Exception:
+                self.log("api 非JSON", path, text[:100])
+                return {}
         except Exception as e:
             self.log("api fail", path, e)
             return {}
@@ -199,7 +287,7 @@ class Spider(Spider):
         return out
 
     # ---------- 首页 ----------
-    def homeContent(self, filter):
+    def homeContent(self, filter=False):
         return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
@@ -394,10 +482,9 @@ class Spider(Spider):
         hdr["Content-Type"] = "application/x-protobuf"
         try:
             url = self.site + API["decode"]
-            try:
-                rsp = self._sess.post(url, data=body, headers=hdr, timeout=20, verify=False)
-            except Exception:
-                rsp = self.post(url, data=body, headers=hdr, timeout=20, verify=False)
+            rsp = self._http("POST", url, headers=hdr, data=body)
+            if rsp is None:
+                return None
             raw = rsp.content
             f = self._parse_decode_resp(raw)
             code = f.get(1)
