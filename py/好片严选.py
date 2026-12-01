@@ -54,6 +54,7 @@ except ImportError:
 try:
     from base.spider import Spider
 except ImportError:
+    # 设备端只有标准库，禁止任何 import requests（陷阱9），否则模块加载即全灭
     class _BaseSpider:
         def __init__(self):
             self._session = None
@@ -62,10 +63,6 @@ except ImportError:
                 print("[haopian]", *a)
             except Exception:
                 pass
-        def getCache(self, key):
-            return None
-        def setCache(self, key, value):
-            return "failed"
     Spider = _BaseSpider
 
 
@@ -144,9 +141,6 @@ _RE_PLAYER_CFG = re.compile(r'window\.HP_PLAYER_CONFIG\s*=\s*(\{[\s\S]*?\});', r
 _RE_IFRAME = re.compile(r'<iframe[^>]*src="([^"]+)"', re.I)
 _RE_DESC_META = re.compile(
     r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
-_RE_OG_IMG = re.compile(
-    r'<meta[^>]*property="og:image"[^>]*content="([^"]*)"', re.I)
-_RE_DETAIL_IMG = re.compile(r'fetchpriority="high"[^>]*?src="([^"]+)"', re.I)
 
 
 class Spider(Spider):
@@ -192,11 +186,11 @@ class Spider(Spider):
                 self.log("session init fail", e)
 
     # ---------- 请求（三层兜底，绝不依赖基类私有属性）----------
-    def _http(self, url, timeout=12, headers=None):
+    def _http(self, url, timeout=25, headers=None):
         h = dict(self.headers)
         if headers:
             h.update(headers)
-        # 1) 自建 session（单次，快速失败交下一层；重试留给外层降级，避免首屏超时）
+        # 1) 自建 session
         if self._session is not None:
             try:
                 r = self._session.get(url, headers=h, timeout=timeout, verify=False)
@@ -204,46 +198,36 @@ class Spider(Spider):
                 return r
             except Exception as e:
                 self.log("session get fail", url[:60], e)
-        # 2) 回退基类 fetch（真机基类返回 str，不是 Response——见陷阱4/26）
+        # 2) 回退基类 fetch（params 由调用方拼进 URL）
         try:
             try:
                 r = self.fetch(url, headers=h, timeout=timeout)
             except TypeError:
                 r = self.fetch(url, headers=h)
-            if isinstance(r, str) and r:
-                class _R:
-                    pass
-                rr = _R()
-                rr.text = r
-                rr.content = r.encode("utf-8", "ignore")
-                rr.headers = {}
-                rr.encoding = "utf-8"
-                return rr
             if hasattr(r, "text") and r.text:
                 if hasattr(r, "encoding"):
                     r.encoding = "utf-8"
                 return r
         except Exception as e:
             self.log("fetch fail", url[:60], e)
-        # 3) urllib 原生兜底（含一次重试）
-        import urllib.request
-        import ssl
-        ctx = ssl._create_unverified_context()
-        for _attempt in range(2):
-            try:
-                req = urllib.request.Request(url, headers=h)
-                data = urllib.request.urlopen(req, timeout=timeout, context=ctx).read()
-                class _R:
-                    pass
-                r = _R()
-                r.text = data.decode("utf-8", "ignore")
-                r.content = data
-                r.headers = {}
-                r.encoding = "utf-8"
-                return r
-            except Exception as e:
-                self.log("urllib fail", url[:60], e)
-        return None
+        # 3) urllib 原生兜底
+        try:
+            import urllib.request
+            import ssl
+            ctx = ssl._create_unverified_context()
+            req = urllib.request.Request(url, headers=h)
+            data = urllib.request.urlopen(req, timeout=timeout, context=ctx).read()
+            class _R:
+                pass
+            r = _R()
+            r.text = data.decode("utf-8", "ignore")
+            r.content = data
+            r.headers = {}
+            r.encoding = "utf-8"
+            return r
+        except Exception as e:
+            self.log("urllib fail", url[:60], e)
+            return None
 
     def _get(self, url, timeout=25):
         rsp = self._http(url, timeout=timeout)
@@ -285,94 +269,19 @@ class Spider(Spider):
         if not raw:
             return DEFAULT_PIC
         raw = raw.replace("&amp;", "&")
-        # 站点 img-proxy 是服务端图片代理：把真实图链(mdzypic/lztutu/hhmage 等
-        # 真机裸请求会防盗链裂图)统一转成同源 webp。真机必须走代理，绝不拆包直连。
+        # 站点 img-proxy 是服务端图片代理：真实图链(mdzypic/lztutu/hhmage 等)
+        # 真机裸请求会防盗链裂图，必须保留代理走同源 webp，绝不拆包直连。
         if "/img-proxy/" in raw:
             return self._fix_url(raw)
-        # 非代理的真实图链：能整除兜底以 img-proxy 包一层走站点代理
-        url = self._fix_url(raw)
-        if url.startswith("http") and not url.startswith(self.site):
-            try:
-                return (self.site + "/img-proxy/?url=" +
-                        urllib.parse.quote(url, safe="") + "&w=460&output=webp&q=85")
-            except Exception:
-                pass
-        return url
+        return self._fix_url(raw)
 
     # ---------- 首页 ----------
-    _HOME_CACHE_KEY = "haopianwang_home"
-    _HOME_CACHE_TTL = 1800
-
-    def _home_cache_get(self, ignore_ttl=False):
-        """持久缓存兜底（宁旧勿空）——清缓存重入时首屏救命（陷阱3/11）"""
-        try:
-            data = self.getCache(self._HOME_CACHE_KEY)
-            if isinstance(data, dict):
-                videos = data.get("videos") or []
-                ts = int(data.get("t") or 0)
-                if videos and (ignore_ttl or int(time.time()) - ts < self._HOME_CACHE_TTL):
-                    return videos
-        except Exception:
-            pass
-        return None
-
-    def _home_cache_put(self, videos):
-        try:
-            # 存全量（不截断），TTL 到期后会重新现场抓取，保证首页能刷新
-            self.setCache(self._HOME_CACHE_KEY,
-                          {"t": int(time.time()), "videos": videos})
-        except Exception:
-            pass
-
     def homeContent(self, filter=False):
-        # 铁律：纯本地秒回，绝不碰网络，否则连分类栏一起被壳子拖空
         return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
-        try:
-            # 0) 持久缓存秒回（上次会话数据，宁旧勿空）
-            cached = self._home_cache_get()
-            if cached:
-                self.log("home 命中持久缓存 %d 条" % len(cached))
-                return {"list": cached}
-            # 1) 现场抓首页：两轮，首轮失败立即重拉（真机网络抖动自愈）
-            videos = []
-            for _round in range(2):
-                try:
-                    html = self._get(self.site + "/", timeout=10)
-                    videos = self._cards(html)
-                except Exception:
-                    videos = []
-                if videos:
-                    self.log("home 现场抓取 %d 条(第%d轮)" % (len(videos), _round + 1))
-                    break
-            if videos:
-                self._home_cache_put(videos)
-                return {"list": videos}
-            # 2) 兜底：电影/剧集/综艺/动漫各第一页合并去重（单类异常不逃逸）
-            seen, merged = set(), []
-            for tid in ("1", "2", "3", "4"):
-                try:
-                    th = self._get("%s/vodshow/%s.html" % (self.site, tid), timeout=10)
-                    for v in self._cards(th):
-                        if v["vod_id"] not in seen:
-                            seen.add(v["vod_id"])
-                            merged.append(v)
-                except Exception:
-                    pass
-                if len(merged) >= 40:
-                    break
-            videos = merged[:60]
-            self.log("home 分类合并兜底 %d 条" % len(videos))
-            if videos:
-                self._home_cache_put(videos)
-                return {"list": videos}
-            # 3) 末级：无视 TTL 的陈旧缓存，绝不给壳子返回空导致整页空白
-            stale = self._home_cache_get(ignore_ttl=True)
-            return {"list": stale or []}
-        except Exception as e:
-            self.log("homeVideoContent 异常", e)
-            return {"list": self._home_cache_get(ignore_ttl=True) or []}
+        html = self._get(self.site + "/")
+        return {"list": self._cards(html)}
 
     def _cards(self, html):
         videos = []
@@ -423,16 +332,8 @@ class Spider(Spider):
         url = self.site + "".join(segs) + ".html"
         self.log("category:", url)
 
-        html = ""
-        videos = []
-        for _round in range(2):
-            try:
-                html = self._get(url, timeout=10)
-                videos = self._cards(html)
-            except Exception:
-                videos = []
-            if videos:
-                break
+        html = self._get(url)
+        videos = self._cards(html)
         m = _RE_PAGE_INFO.search(html or "")
         pagecount = int(m.group(3)) if m else (9999 if videos else 1)
         total = int(m.group(1)) if m else (pagecount * PAGE_SIZE)
@@ -549,16 +450,6 @@ class Spider(Spider):
                     year = t
                     break
 
-        # 详情主图：og:image / fetchpriority=high 主图，均走站点 img-proxy
-        pic = ""
-        mo = _RE_OG_IMG.search(html)
-        if mo:
-            pic = self._pic(mo.group(1))
-        if not pic:
-            mp = _RE_DETAIL_IMG.search(html)
-            if mp:
-                pic = self._pic(mp.group(1))
-
         # 线路与选集：tab 顺序 = 网站顺序，每条线路独立 ep-group
         lines = _RE_SOURCE_TAB.findall(html)
         groups = re.findall(r'<div class="hp-ep-group[^"]*"[^>]*>([\s\S]*?)</div>\s*</div>', html, re.S)
@@ -590,7 +481,7 @@ class Spider(Spider):
         return {"list": [{
             "vod_id": vod_id,
             "vod_name": name[:100],
-            "vod_pic": pic or DEFAULT_PIC,
+            "vod_pic": DEFAULT_PIC,
             "vod_content": content,
             "vod_subtitle": sub,
             "vod_actor": actor,
@@ -605,14 +496,7 @@ class Spider(Spider):
 
     # ---------- 播放 ----------
     def _resolve_player(self, play_url):
-        """vodplay -> iframe -> HP_PLAYER_CONFIG -> 真机可播 m3u8（全站稳链优先）
-        优先级：
-          1) hls_m3u8 代理：ts 分片被站点重写成 /api_hp.php?action=hls_seg 同源链，
-             绕开源站非标端口(:65/:999/:9999)、跨域、防盗链——真机必播；
-          2) hls_clean 代理 cfg.url：站点清洗代理（浏览器前端实际所用），ts 仍走源站；
-          3) backupUrls 明文裸链；
-          4) cfg.url 解 base64 裸链（最后的兜底，部分源站 504/非标端口会失败）。
-        """
+        """vodplay 页 -> iframe -> HP_PLAYER_CONFIG.url 的 u(base64) -> 明文 m3u8"""
         html = self._get(play_url)
         if not html:
             return ""
@@ -630,24 +514,20 @@ class Spider(Spider):
             cfg = json.loads(m.group(1))
         except Exception:
             return ""
-
-        def full(u):
-            u = (u or "").replace("&amp;", "&")
-            return self._fix_url(u)
-
-        # 1) hls_m3u8 稳链：分片走站点同源 hls_seg（真机穿透所有网络差异）
+        # 真机王牌：hls_m3u8 静态代理把每个 ts 分片重写成同源 hls_seg，
+        # 绕开源站非标端口(:65/:999/:9999)/跨域/防盗链——真机必播。
         for b in cfg.get("backupUrls") or []:
             if "action=hls_m3u8" in b:
-                return full(b)
-        # 2) hls_clean 代理（前端 ArtPlayer 实际加载的 cfg.url）
+                return self._fix_url(str(b).replace("&amp;", "&"))
+        # 其次 hls_clean 代理（前端 ArtPlayer 实际加载的 cfg.url）
         cu = cfg.get("url") or ""
-        if "action=hls_clean" in cu or "/api_hp.php" in cu:
-            return full(cu)
-        # 3) backupUrls 明文裸链
+        if "/api_hp.php" in cu:
+            return self._fix_url(str(cu).replace("&amp;", "&"))
+        # 兜底 backupUrls 明文裸链
         for b in cfg.get("backupUrls") or []:
             if str(b).startswith("http") and (".m3u8" in b or ".mp4" in b):
-                return full(b)
-        # 4) cfg.url 解 base64 裸链
+                return self._fix_url(b)
+        # 最后解 base64 裸链
         u = re.search(r"[?&]u=([^&]+)", cu)
         if u:
             try:
@@ -658,8 +538,6 @@ class Spider(Spider):
                     return real
             except Exception:
                 pass
-        if str(cu).startswith("http"):
-            return full(cu)
         return ""
 
     def playerContent(self, flag, id, vipFlags):
