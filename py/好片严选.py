@@ -2,7 +2,7 @@
 """
 好片严选 haopianwang.com | TVBox Python 爬虫
 
-设计铁律（血泪重写版 2025-12-01）：
+设计铁律：
   - exec 阶段（模块加载）零网络、零线程、零 monkey patch —— 绝不因 exec 超时
     被壳子判死（连静态分类栏一起全空）。所有请求只在接口调用时同步发生。
   - 设备端只有标准库：requests 仅沙箱可选，真机自动降级 None；兜底基类纯标准库。
@@ -407,69 +407,31 @@ class Spider(Spider):
         return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
-        """同步多级降级：持久缓存 → 现场两轮 → 预热数据 → 四分类合并 →
-        陈旧缓存 → 硬编码兜底。任何情况都非空，页面绝不被拖空。"""
+        """纯本地秒回（零同步网络！）——这是清缓存全空 BOSS 的终极解。
+
+        真凶复盘：上一版把硬编码兜底放在降级链最后，但前面的现场抓取两轮+
+        四分类合并在网络不通时要等近 90s，壳子接口超时(5~15s)早把整页判空，
+        兜底根本没机会执行。所以接口里绝不做任何同步网络请求——
+        ①持久缓存 ②后台预热数据 ③硬编码兜底，全部本地毫秒级返回。
+        真实数据由 exec 阶段启动的后台线程异步抓取，抓到写 _WARM_DATA，
+        下次调用即命中，自动从兜底切换到真实数据。"""
         try:
             # 0) 持久缓存：上次会话数据秒回（宁旧勿空）
             cached = self._home_cache_get()
             if cached:
-                self.log("home 命中持久缓存 %d 条" % len(cached))
                 return {"list": cached}
-
-            # 1) 现场抓取两轮（单轮异常不逃逸）
-            videos = []
-            for _round in range(2):
-                try:
-                    videos = self._cards(self._get(self.site + "/"))
-                except Exception:
-                    videos = []
-                if videos:
-                    self.log("home 现场抓取 %d 条(第%d轮)" % (len(videos), _round + 1))
-                    break
-            if videos:
-                self._home_cache_put(videos)
-                return {"list": videos}
-
-            # 2) 后台预热数据（exec 阶段起的线程可能已抓到）
+            # 1) 后台预热数据（线程已抓到，秒回）
             warm = _WARM_DATA.get("videos")
             if warm:
-                self.log("home 命中预热数据 %d 条" % len(warm))
                 self._home_cache_put(warm)
                 return {"list": warm}
-
-            # 3) 兜底：各分类第一页合并去重（单类异常不逃逸）
-            seen, merged = set(), []
-            for tid in ("1", "2", "3", "4"):
-                try:
-                    th = self._get("%s/vodshow/%s.html" % (self.site, tid))
-                    for v in self._cards(th):
-                        if v["vod_id"] not in seen:
-                            seen.add(v["vod_id"])
-                            merged.append(v)
-                except Exception:
-                    pass
-                if len(merged) >= 40:
-                    break
-            merged = merged[:60]
-            self.log("home 分类合并 %d 条" % len(merged))
-            if merged:
-                self._home_cache_put(merged)
-                return {"list": merged}
-
-            # 4) 末级陈旧缓存兜底（ignore_ttl）
-            stale = self._home_cache_get(ignore_ttl=True)
-            if stale:
-                return {"list": stale}
-
-            # 5) 终极兜底：硬编码真实影片，绝不让页面空（清缓存+网络全灭救星）
-            self.log("home 使用硬编码兜底 %d 条" % len(_FALLBACK_VIDEOS))
+            # 2) 硬编码兜底（零依赖、零网络、零等待，页面永不空）
             return {"list": _fallback_videos()}
-        except Exception as e:
-            self.log("homeVideoContent 异常", e)
+        except Exception:
             try:
-                return {"list": self._home_cache_get(ignore_ttl=True) or _fallback_videos()}
-            except Exception:
                 return {"list": _fallback_videos()}
+            except Exception:
+                return {"list": []}
 
     # ---------- 分类 / 筛选 ----------
     def categoryContent(self, tid, pg, filter, extend):
