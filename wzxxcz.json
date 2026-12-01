@@ -1656,15 +1656,6 @@
             "api": "./py/剧下饭4K.py"
         },
         {
-            "key": "云播",
-            "name": "☁️云播影视",
-            "type": 3,
-            "api": "csp_AppYB",
-            "searchable": 1,
-            "quickSearch": 1,
-            "filterable": 1
-        },
-        {
             "key": "未来",
             "name": "💵未来影视",
             "type": 3,
@@ -2321,20 +2312,18 @@
             }
         },
         {
-            "key": "茉莉",
+            "key": "茉莉Get",
             "name": "🌸茉莉影视",
             "type": 3,
-            "api": "csp_HDmoli",
+            "api": "csp_AppGet",
             "searchable": 1,
-            "quickSearch": 1,
-            "filterable": 1,
+            "changeable": 1,
             "ext": {
-                "site": [
-                    "https://www.hdmoli.me",
-                    "https://www.hdmoli.org"
-                ]
-            },
-            "timeout": 60
+                "site": "https://allinadmin.oss-cn-hangzhou.aliyuncs.com/bk/9.txt",
+                "dataKey": "88689667dce61725",
+                "dataIv": "88689667dce61725",
+                "ua": "ExoPlayerLib/2.18.1"
+            }
         },
         {
             "key": "华数",
