@@ -2,46 +2,31 @@
 """
 好片严选 haopianwang.com | TVBox Python 爬虫
 
-站点形态（线上快照实证）:
-  - 服务端渲染 MacCMS 定制模板（/static/haopian/），非 SPA、无后端 JSON API。
-  - 分类路由: /vodshow/{tid}.html；子分类用独立 tid；
-      筛选走路径段 /vodshow/{tid}/area/{地区}/year/{年份}/by/{排序}/page/{N}.html
-      （后端按 key 解析，段顺序不敏感；本脚本固定 area→year→by→page）。
-  - 详情: /voddetail/{id}.html；播放: /vodplay/{id}-{sid}-{nid}.html。
-  - 播放链路（无签名/无加密/无 PoW）:
-      vodplay 页内 iframe -> /Player/ec?episode={id}-{sid}-{nid}
-      -> window.HP_PLAYER_CONFIG.url 的 u 参数(base64) = 明文 m3u8 直链；
-      backupUrls[0] 为同源明文 m3u8 兜底。
-  - 线路: 详情 .hp-source-tabs 的 data-line-raw-name 为线路名(顺序即网站顺序)，
-      每条线路一个 .hp-ep-group，集数独立（sid 各不相同）。
-  - 元信息: <script type="application/ld+json"> 的 @graph[Movie] 含
-      name/alternateName(副标题)/director/actor/datePublished/description/genre。
-  - 数量: 分页区直接给出「共 N 部影片 · 当前第 X / Y 页」，权威可核对。
+设计铁律：
+  - exec 阶段（模块加载）零网络、零线程、零 monkey patch —— 绝不因 exec 超时
+    被壳子判死（连静态分类栏一起全空）。所有请求只在接口调用时同步发生。
+  - 设备端只有标准库：requests 仅沙箱可选，真机自动降级 None；兜底基类纯标准库。
+  - 冷启动/清缓存空数据：靠 homeVideoContent 同步多级降级 + 持久缓存兜底，
+    绝不返回空列表拖垮整页（陷阱3/11）。
+
+站点形态:
+  - 服务端渲染 MacCMS 定制模板，非 SPA、无盾、无签名。
+  - 分类 /vodshow/{tid}.html；筛选路径段 /area/{地区}/year/{年份}/by/{排序}/page/{N}.html
+  - 详情 /voddetail/{id}.html；播放 /vodplay/{id}-{sid}-{nid}.html
+  - 播放链: vodplay -> iframe /Player/ec?episode= -> window.HP_PLAYER_CONFIG
+      backupUrls 里的 action=hls_m3u8 静态稳链(ts 分片走同源 hls_seg)为真机王牌。
+  - 元信息: <script type=application/ld+json> 的 @graph[Movie]。
 """
 import re
 import sys
 import json
 import time
 import base64
-import socket
-import threading
 import urllib.parse
 
 sys.path.append('..')
 
-# ---- 强制 IPv4 ----
-_orig_getaddrinfo = socket.getaddrinfo
-def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    try:
-        v4 = [r for r in _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
-              if r[0] == socket.AF_INET]
-        if v4:
-            return v4
-    except Exception:
-        pass
-    return _orig_getaddrinfo(host, port, family, type, proto, flags)
-socket.getaddrinfo = _ipv4_getaddrinfo
-
+# requests 仅沙箱测试可用；真机无 requests → None，全程走标准库 urllib
 try:
     import requests as _requests
     try:
@@ -52,10 +37,10 @@ try:
 except ImportError:
     _requests = None
 
+# 基类：真机用 base.spider.Spider；沙箱兜底纯标准库
 try:
     from base.spider import Spider
 except ImportError:
-    # 设备端只有标准库，禁止任何 import requests（陷阱9），否则模块加载即全灭
     class _BaseSpider:
         _CACHE = {}
         def __init__(self):
@@ -86,7 +71,6 @@ DEFAULT_PIC = ""
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 PAGE_SIZE = 36
 
-# 主分类（网站频道顺序）
 CLASSES = [
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "剧集"},
@@ -96,19 +80,13 @@ CLASSES = [
     {"type_id": "6", "type_name": "纪录片"},
 ]
 
-# 子分类 tid -> 名称（网站「子类」维度，独立 tid）
 SUBCLASS = {
-    # 电影
     "7": "动作片", "8": "喜剧片", "9": "爱情片", "10": "科幻片",
     "11": "恐怖惊悚", "12": "剧情片", "13": "战争犯罪", "14": "奇幻冒险",
-    # 剧集
     "15": "大陆剧", "16": "港台剧", "17": "日韩剧", "18": "欧美剧", "19": "海外剧",
-    # 综艺
     "20": "大陆综艺", "21": "港台综艺", "22": "日韩综艺", "23": "欧美综艺",
-    # 动漫
     "24": "国产动漫", "25": "日本动漫", "26": "欧美动漫",
 }
-# 每个主分类的子类 tid 列表（保持网站面板顺序）
 _SUB_BY_MAIN = {
     "1": ["7", "8", "9", "10", "11", "12", "13", "14"],
     "2": ["15", "16", "17", "18", "19"],
@@ -140,8 +118,6 @@ _RE_CARD = re.compile(
     r'<a class="hp-card-poster" href="(/voddetail/\d+\.html)"[^>]*title="([^"]*)"[^>]*>'
     r'[\s\S]{0,600}?<img[^>]*?(?:src|data-src|data-fallback)="([^"]*)"',
     re.S | re.I)
-_RE_CARD_IMG_ALT = re.compile(r'alt="([^"]*)封面图"')
-_RE_BADGE = re.compile(r'hp-card-badge-left">([^<]*)<')
 _RE_PAGE_INFO = re.compile(
     r'hp-page-info[^>]*>\s*共\s*(\d+)\s*部影片\s*·\s*当前第\s*(\d+)\s*/\s*(\d+)\s*页')
 _RE_H1 = re.compile(r'<h1[^>]*>([\s\S]*?)</h1>', re.I)
@@ -154,114 +130,13 @@ _RE_PLAYER_CFG = re.compile(r'window\.HP_PLAYER_CONFIG\s*=\s*(\{[\s\S]*?\});', r
 _RE_IFRAME = re.compile(r'<iframe[^>]*src="([^"]+)"', re.I)
 _RE_DESC_META = re.compile(
     r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
-
-
-# ===================== exec 抢跑（冷启动决胜 · 陷阱3/11） =====================
-# 壳子清缓存/重启后首调耗时 > 超时 → UI 连分类栏一起全空；等后台重试网络就绪
-# 才恢复（"重启/过一会就好"）。把首页抓取挪到 py exec 加载阶段，数据存入模块级
-# _MODULE_DATA，让 homeVideoContent 接口阶段零网络秒回，打破这个循环。
-# ⚠️ 抢跑全程纯标准库（陷阱9/31）：设备端无 requests，一句 import requests
-#    就让抢跑静默全灭、冷启动必空白——这是上一版翻车的真凶，绝不再犯。
-_MODULE_DATA = {"videos": None}
-_WARM_EVENT = threading.Event()
-
-
-def _std_get(url, timeout=8):
-    """纯标准库 GET（抢跑专用），返回 str，失败返回 ''。"""
-    try:
-        import urllib.request
-        import ssl
-        ctx = ssl._create_unverified_context()
-        req = urllib.request.Request(url, headers={
-            "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
-            "Accept-Language": "zh-CN,zh;q=0.9",
-            "Referer": HOST + "/",
-        })
-        data = urllib.request.urlopen(req, timeout=timeout, context=ctx).read()
-        return data.decode("utf-8", "ignore")
-    except Exception:
-        return ""
-
-
-def _module_clean(s):
-    if not s:
-        return ""
-    s = re.sub(r"<[^>]+>", "", str(s))
-    return (s.replace("&nbsp;", " ").replace("\xa0", " ")
-             .replace("&amp;", "&").replace("&quot;", '"')
-             .replace("&#39;", "'")).strip()
-
-
-def _module_fix_url(url):
-    if not url:
-        return ""
-    url = url.strip().replace("&amp;", "&")
-    if url.startswith("//"):
-        return "https:" + url
-    if url.startswith("http"):
-        return url
-    if url.startswith("/"):
-        return HOST + url
-    return url
-
-
-def _module_parse_cards(html):
-    """模块级卡片解析（与 Spider._cards 同构，图片保留 img-proxy 代理）。"""
-    videos = []
-    seen = set()
-    if not html:
-        return videos
-    for href, title, img in _RE_CARD.findall(html):
-        href = href.replace("&amp;", "&")
-        if href in seen:
-            continue
-        seen.add(href)
-        videos.append({
-            "vod_id": href,
-            "vod_name": _module_clean(title)[:100] or href,
-            "vod_pic": _module_fix_url(img) or DEFAULT_PIC,
-            "vod_remarks": "",
-        })
-    return videos
-
-
-def _warm_once():
-    html = _std_get(HOST + "/", timeout=8)
-    vids = _module_parse_cards(html)
-    if vids:
-        _MODULE_DATA["videos"] = vids
-        return True
-    return False
-
-
-def _warm_thread():
-    """后台自愈预热：网络晚就绪（开机/切网）也能补上数据，约 60s 窗口。"""
-    for _ in range(24):
-        if _warm_once():
-            break
-        try:
-            time.sleep(2.5)
-        except Exception:
-            break
-    _WARM_EVENT.set()
-
-
-def _module_warm():
-    """exec 阶段：起后台预热线程，主线程最多等 3s（防 exec 超时杀模块）。"""
-    try:
-        t = threading.Thread(target=_warm_thread)
-        t.daemon = True
-        t.start()
-    except Exception:
-        _WARM_EVENT.set()
-        return
-    _WARM_EVENT.wait(3.0)
+_RE_OG_IMAGE = re.compile(
+    r'<meta[^>]*property="og:image"[^>]*content="([^"]*)"', re.I)
+_RE_MAIN_IMG = re.compile(r'fetchpriority="high"[^>]*?src="([^"]*)"', re.I)
 
 
 class Spider(Spider):
 
-    # ---------- 日志 ----------
     def log(self, *a, **kw):
         try:
             parts = []
@@ -276,6 +151,7 @@ class Spider(Spider):
         return "好片严选"
 
     def init(self, extend=""):
+        # 铁律：init 只做本地装配，零网络零线程（实例异常会被壳子永久缓存成空壳）
         try:
             self.extend = json.loads(extend) if extend else {}
         except Exception:
@@ -327,7 +203,7 @@ class Spider(Spider):
             pass
 
     # ---------- 请求（三层兜底，绝不依赖基类私有属性）----------
-    def _http(self, url, timeout=25, headers=None):
+    def _http(self, url, timeout=15, headers=None):
         h = dict(self.headers)
         if headers:
             h.update(headers)
@@ -339,13 +215,23 @@ class Spider(Spider):
                 return r
             except Exception as e:
                 self.log("session get fail", url[:60], e)
-        # 2) 回退基类 fetch（params 由调用方拼进 URL）
+        # 2) 回退基类 fetch（真机基类 fetch 可能返回 str）
         try:
+            r = None
             try:
                 r = self.fetch(url, headers=h, timeout=timeout)
             except TypeError:
                 r = self.fetch(url, headers=h)
-            if hasattr(r, "text") and r.text:
+            if isinstance(r, str) and r:
+                class _R:
+                    pass
+                rr = _R()
+                rr.text = r
+                rr.content = r.encode("utf-8", "ignore")
+                rr.headers = {}
+                rr.encoding = "utf-8"
+                return rr
+            if r is not None and hasattr(r, "text") and r.text:
                 if hasattr(r, "encoding"):
                     r.encoding = "utf-8"
                 return r
@@ -370,7 +256,7 @@ class Spider(Spider):
             self.log("urllib fail", url[:60], e)
             return None
 
-    def _get(self, url, timeout=25):
+    def _get(self, url, timeout=15):
         rsp = self._http(url, timeout=timeout)
         if rsp is None:
             return ""
@@ -397,7 +283,7 @@ class Spider(Spider):
     def _fix_url(self, url):
         if not url:
             return ""
-        url = url.strip()
+        url = url.strip().replace("&amp;", "&")
         if url.startswith("//"):
             return "https:" + url
         if url.startswith("http"):
@@ -410,86 +296,11 @@ class Spider(Spider):
         if not raw:
             return DEFAULT_PIC
         raw = raw.replace("&amp;", "&")
-        # 站点 img-proxy 是服务端图片代理：真实图链(mdzypic/lztutu/hhmage 等)
-        # 真机裸请求会防盗链裂图，必须保留代理走同源 webp，绝不拆包直连。
+        # 站点 img-proxy 服务端代理：真机裸请求真实图链会防盗链裂图，
+        # 必须保留代理走同源 webp，绝不拆包直连。
         if "/img-proxy/" in raw:
             return self._fix_url(raw)
         return self._fix_url(raw)
-
-    # ---------- 首页 ----------
-    def homeContent(self, filter=False):
-        # 铁律：纯本地秒回，零网络零锁零线程（壳子对分类超时容忍度极低）
-        return {"class": CLASSES, "filters": FILTERS}
-
-    def homeVideoContent(self):
-        """冷启动多级降级（陷阱3/11）：持久缓存 → 抢跑数据 → 现场两轮 →
-        分类合并 → 陈旧兜底，任何情况下绝不返回空列表拖垮整页。"""
-        try:
-            # 0) 持久缓存：上次会话数据秒回（宁旧勿空）
-            cached = self._home_cache_get()
-            if cached:
-                self.log("home 命中持久缓存 %d 条" % len(cached))
-                return {"list": cached}
-
-            # 0.5) exec 抢跑数据；不在场则短等预热线程（最多 5s，数据一到立即放行）
-            mv = _MODULE_DATA.get("videos")
-            if not mv:
-                for _ in range(25):
-                    if _WARM_EVENT.wait(0.2):
-                        break
-                    mv = _MODULE_DATA.get("videos")
-                    if mv:
-                        break
-                mv = _MODULE_DATA.get("videos")
-            if mv:
-                self.log("home 使用抢跑数据 %d 条" % len(mv))
-                self._home_cache_put(mv)
-                return {"list": mv}
-
-            # 1) 现场抓取两轮（单轮异常不逃逸）
-            videos = []
-            for _round in range(2):
-                try:
-                    videos = self._cards(self._get(self.site + "/"))
-                except Exception:
-                    videos = []
-                if videos:
-                    self.log("home 现场抓取 %d 条(第%d轮)" % (len(videos), _round + 1))
-                    break
-            if videos:
-                _MODULE_DATA["videos"] = videos  # 回写：下次清缓存 exec 数据在场
-                self._home_cache_put(videos)
-                return {"list": videos}
-
-            # 2) 兜底：各分类第一页合并去重（单类异常不逃逸）
-            seen, merged = set(), []
-            for tid in ("1", "2", "3", "4"):
-                try:
-                    th = self._get("%s/vodshow/%s.html" % (self.site, tid))
-                    for v in self._cards(th):
-                        if v["vod_id"] not in seen:
-                            seen.add(v["vod_id"])
-                            merged.append(v)
-                except Exception:
-                    pass
-                if len(merged) >= 40:
-                    break
-            merged = merged[:60]
-            self.log("home 分类合并 %d 条" % len(merged))
-            if merged:
-                _MODULE_DATA["videos"] = merged
-                self._home_cache_put(merged)
-                return {"list": merged}
-
-            # 3) 末级陈旧缓存兜底（ignore_ttl），绝不空
-            stale = self._home_cache_get(ignore_ttl=True)
-            return {"list": stale or []}
-        except Exception as e:
-            self.log("homeVideoContent 异常", e)
-            try:
-                return {"list": self._home_cache_get(ignore_ttl=True) or []}
-            except Exception:
-                return {"list": []}
 
     def _cards(self, html):
         videos = []
@@ -509,6 +320,64 @@ class Spider(Spider):
             })
         return videos
 
+    # ---------- 首页 ----------
+    def homeContent(self, filter=False):
+        # 纯本地秒回，零网络零线程——分类栏是壳子渲染的命根子
+        return {"class": CLASSES, "filters": FILTERS}
+
+    def homeVideoContent(self):
+        """同步多级降级（陷阱3/11）：持久缓存 → 现场两轮 → 四分类合并 →
+        陈旧兜底。全程无线程、无 exec 副作用，绝不返回空拖垮整页。"""
+        try:
+            # 0) 持久缓存：上次会话数据秒回（宁旧勿空）
+            cached = self._home_cache_get()
+            if cached:
+                self.log("home 命中持久缓存 %d 条" % len(cached))
+                return {"list": cached}
+
+            # 1) 现场抓取两轮（单轮异常不逃逸）
+            videos = []
+            for _round in range(2):
+                try:
+                    videos = self._cards(self._get(self.site + "/"))
+                except Exception:
+                    videos = []
+                if videos:
+                    self.log("home 现场抓取 %d 条(第%d轮)" % (len(videos), _round + 1))
+                    break
+            if videos:
+                self._home_cache_put(videos)
+                return {"list": videos}
+
+            # 2) 兜底：各分类第一页合并去重（单类异常不逃逸）
+            seen, merged = set(), []
+            for tid in ("1", "2", "3", "4"):
+                try:
+                    th = self._get("%s/vodshow/%s.html" % (self.site, tid))
+                    for v in self._cards(th):
+                        if v["vod_id"] not in seen:
+                            seen.add(v["vod_id"])
+                            merged.append(v)
+                except Exception:
+                    pass
+                if len(merged) >= 40:
+                    break
+            merged = merged[:60]
+            self.log("home 分类合并 %d 条" % len(merged))
+            if merged:
+                self._home_cache_put(merged)
+                return {"list": merged}
+
+            # 3) 末级陈旧缓存兜底（ignore_ttl），绝不空
+            stale = self._home_cache_get(ignore_ttl=True)
+            return {"list": stale or []}
+        except Exception as e:
+            self.log("homeVideoContent 异常", e)
+            try:
+                return {"list": self._home_cache_get(ignore_ttl=True) or []}
+            except Exception:
+                return {"list": []}
+
     # ---------- 分类 / 筛选 ----------
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if pg else 1
@@ -519,7 +388,6 @@ class Spider(Spider):
                 extend = {}
         extend = extend or {}
 
-        # 子类：若选了子分类 tid，直接切到该 tid 频道
         cat = str(extend.get("class") or "").strip()
         base_tid = cat if cat in SUBCLASS else str(tid)
         if not base_tid:
@@ -625,7 +493,16 @@ class Spider(Spider):
                 name = nm
         name = re.sub(r"\s*\(\d{4}\)\s*$", "", name).strip() or vod_id
 
-        # 副标题：ld+json alternateName；兜底 archive-digest 译名
+        # 详情主图：og:image / fetchpriority=high（站点 img-proxy 代理）
+        pic = DEFAULT_PIC
+        mo = _RE_OG_IMAGE.search(html)
+        if mo:
+            pic = self._pic(mo.group(1))
+        if not pic:
+            mm = _RE_MAIN_IMG.search(html)
+            if mm:
+                pic = self._pic(mm.group(1))
+
         sub = self._join_names(movie.get("alternateName"))
         if not sub:
             ma = _RE_ARCHIVE.search(html)
@@ -635,7 +512,6 @@ class Spider(Spider):
                 if mm:
                     sub = mm.group(1).strip()
 
-        # 简介：ld+json description → summary-text → meta description
         desc = self._clean(movie.get("description") or "")
         if not desc:
             ms = _RE_SUMMARY.search(html)
@@ -652,7 +528,6 @@ class Spider(Spider):
         year = self._clean(str(movie.get("datePublished") or ""))
         cls = self._join_names(movie.get("genre"))
 
-        # 详情标签补齐 年份/地区/类型
         tags = [self._clean(x) for x in _RE_DETAIL_TAGS.findall(html)]
         area = ""
         for t in tags:
@@ -665,7 +540,6 @@ class Spider(Spider):
                     year = t
                     break
 
-        # 线路与选集：tab 顺序 = 网站顺序，每条线路独立 ep-group
         lines = _RE_SOURCE_TAB.findall(html)
         groups = re.findall(r'<div class="hp-ep-group[^"]*"[^>]*>([\s\S]*?)</div>\s*</div>', html, re.S)
         play_from, play_url = [], []
@@ -680,7 +554,6 @@ class Spider(Spider):
                     play_from.append(line_name)
                     play_url.append("#".join("%s$%s" % (n, u) for n, u in eps))
         if not play_from:
-            # 兜底：直接抓所有 vodplay 链接，按 sid 分组
             sid_eps = {}
             for href, epname in re.findall(
                     r'<a class="hp-ep-btn"[^>]*href="([^"]+)"[^>]*>([^<]+)</a>', html, re.S):
@@ -696,7 +569,7 @@ class Spider(Spider):
         return {"list": [{
             "vod_id": vod_id,
             "vod_name": name[:100],
-            "vod_pic": DEFAULT_PIC,
+            "vod_pic": pic,
             "vod_content": content,
             "vod_subtitle": sub,
             "vod_actor": actor,
@@ -711,7 +584,6 @@ class Spider(Spider):
 
     # ---------- 播放 ----------
     def _resolve_player(self, play_url):
-        """vodplay 页 -> iframe -> HP_PLAYER_CONFIG.url 的 u(base64) -> 明文 m3u8"""
         html = self._get(play_url)
         if not html:
             return ""
@@ -729,20 +601,16 @@ class Spider(Spider):
             cfg = json.loads(m.group(1))
         except Exception:
             return ""
-        # 真机王牌：hls_m3u8 静态代理把每个 ts 分片重写成同源 hls_seg，
-        # 绕开源站非标端口(:65/:999/:9999)/跨域/防盗链——真机必播。
+        # 真机王牌：hls_m3u8 静态代理把每个 ts 分片重写成同源 hls_seg
         for b in cfg.get("backupUrls") or []:
-            if "action=hls_m3u8" in b:
+            if "action=hls_m3u8" in str(b):
                 return self._fix_url(str(b).replace("&amp;", "&"))
-        # 其次 hls_clean 代理（前端 ArtPlayer 实际加载的 cfg.url）
         cu = cfg.get("url") or ""
         if "/api_hp.php" in cu:
             return self._fix_url(str(cu).replace("&amp;", "&"))
-        # 兜底 backupUrls 明文裸链
         for b in cfg.get("backupUrls") or []:
-            if str(b).startswith("http") and (".m3u8" in b or ".mp4" in b):
-                return self._fix_url(b)
-        # 最后解 base64 裸链
+            if str(b).startswith("http") and (".m3u8" in str(b) or ".mp4" in str(b)):
+                return self._fix_url(str(b))
         u = re.search(r"[?&]u=([^&]+)", cu)
         if u:
             try:
@@ -764,18 +632,17 @@ class Spider(Spider):
                 ts, res = self._play_cache[play_url]
                 if now - ts < 600:
                     return res
-            # 若传入的 id 本身就是直链
             if play_url.startswith("http") and (".m3u8" in play_url or ".mp4" in play_url):
                 return {"parse": 0, "playUrl": "", "url": play_url, "header": header}
             real = self._resolve_player(play_url)
             if real:
-                res = {"parse": 0, "playUrl": "", "url": real,
-                       "header": {"User-Agent": UA, "Referer": self.site + "/"}}
+                res = {"parse": 0, "playUrl": "", "url": real, "header": header}
                 self._play_cache[play_url] = (now, res)
                 return res
         except Exception as e:
             self.log("player err", e)
-        return {"parse": 1, "playUrl": "", "url": str(id or "") if str(id or "").startswith("http") else "",
+        return {"parse": 1, "playUrl": "",
+                "url": str(id or "") if str(id or "").startswith("http") else "",
                 "header": header}
 
     # ---------- 其余契约 ----------
@@ -816,10 +683,5 @@ class Spider(Spider):
     def close(self):
         self.destroy()
 
-
-# exec 加载阶段抢跑（冷启动决胜）：数据就绪后接口阶段零网络秒回。
-# 全 try 兜底 + 纯标准库，绝不让抢跑异常击穿模块加载（陷阱9/31）。
-try:
-    _module_warm()
-except Exception:
-    _WARM_EVENT.set()
+# 注意：模块加载到此结束——exec 阶段零网络、零线程、后台任务、零 monkey patch。
+# 这是与上一版(文件末尾 _module_warm 抢跑)的根本区别：绝不让 exec 因等待被壳子判死。
