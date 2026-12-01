@@ -62,6 +62,10 @@ except ImportError:
                 print("[haopian]", *a)
             except Exception:
                 pass
+        def getCache(self, key):
+            return None
+        def setCache(self, key, value):
+            return "failed"
     Spider = _BaseSpider
 
 
@@ -188,25 +192,33 @@ class Spider(Spider):
                 self.log("session init fail", e)
 
     # ---------- 请求（三层兜底，绝不依赖基类私有属性）----------
-    def _http(self, url, timeout=25, headers=None):
+    def _http(self, url, timeout=12, headers=None):
         h = dict(self.headers)
         if headers:
             h.update(headers)
-        # 1) 自建 session（含一次重试，抗真机网络抖动）
+        # 1) 自建 session（单次，快速失败交下一层；重试留给外层降级，避免首屏超时）
         if self._session is not None:
-            for _attempt in range(2):
-                try:
-                    r = self._session.get(url, headers=h, timeout=timeout, verify=False)
-                    r.encoding = "utf-8"
-                    return r
-                except Exception as e:
-                    self.log("session get fail", url[:60], e)
-        # 2) 回退基类 fetch（params 由调用方拼进 URL）
+            try:
+                r = self._session.get(url, headers=h, timeout=timeout, verify=False)
+                r.encoding = "utf-8"
+                return r
+            except Exception as e:
+                self.log("session get fail", url[:60], e)
+        # 2) 回退基类 fetch（真机基类返回 str，不是 Response——见陷阱4/26）
         try:
             try:
                 r = self.fetch(url, headers=h, timeout=timeout)
             except TypeError:
                 r = self.fetch(url, headers=h)
+            if isinstance(r, str) and r:
+                class _R:
+                    pass
+                rr = _R()
+                rr.text = r
+                rr.content = r.encode("utf-8", "ignore")
+                rr.headers = {}
+                rr.encoding = "utf-8"
+                return rr
             if hasattr(r, "text") and r.text:
                 if hasattr(r, "encoding"):
                     r.encoding = "utf-8"
@@ -288,12 +300,79 @@ class Spider(Spider):
         return url
 
     # ---------- 首页 ----------
+    _HOME_CACHE_KEY = "haopianwang_home"
+    _HOME_CACHE_TTL = 1800
+
+    def _home_cache_get(self, ignore_ttl=False):
+        """持久缓存兜底（宁旧勿空）——清缓存重入时首屏救命（陷阱3/11）"""
+        try:
+            data = self.getCache(self._HOME_CACHE_KEY)
+            if isinstance(data, dict):
+                videos = data.get("videos") or []
+                ts = int(data.get("t") or 0)
+                if videos and (ignore_ttl or int(time.time()) - ts < self._HOME_CACHE_TTL):
+                    return videos
+        except Exception:
+            pass
+        return None
+
+    def _home_cache_put(self, videos):
+        try:
+            # 存全量（不截断），TTL 到期后会重新现场抓取，保证首页能刷新
+            self.setCache(self._HOME_CACHE_KEY,
+                          {"t": int(time.time()), "videos": videos})
+        except Exception:
+            pass
+
     def homeContent(self, filter=False):
+        # 铁律：纯本地秒回，绝不碰网络，否则连分类栏一起被壳子拖空
         return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
-        html = self._get(self.site + "/")
-        return {"list": self._cards(html)}
+        try:
+            # 0) 持久缓存秒回（上次会话数据，宁旧勿空）
+            cached = self._home_cache_get()
+            if cached:
+                self.log("home 命中持久缓存 %d 条" % len(cached))
+                return {"list": cached}
+            # 1) 现场抓首页：两轮，首轮失败立即重拉（真机网络抖动自愈）
+            videos = []
+            for _round in range(2):
+                try:
+                    html = self._get(self.site + "/", timeout=10)
+                    videos = self._cards(html)
+                except Exception:
+                    videos = []
+                if videos:
+                    self.log("home 现场抓取 %d 条(第%d轮)" % (len(videos), _round + 1))
+                    break
+            if videos:
+                self._home_cache_put(videos)
+                return {"list": videos}
+            # 2) 兜底：电影/剧集/综艺/动漫各第一页合并去重（单类异常不逃逸）
+            seen, merged = set(), []
+            for tid in ("1", "2", "3", "4"):
+                try:
+                    th = self._get("%s/vodshow/%s.html" % (self.site, tid), timeout=10)
+                    for v in self._cards(th):
+                        if v["vod_id"] not in seen:
+                            seen.add(v["vod_id"])
+                            merged.append(v)
+                except Exception:
+                    pass
+                if len(merged) >= 40:
+                    break
+            videos = merged[:60]
+            self.log("home 分类合并兜底 %d 条" % len(videos))
+            if videos:
+                self._home_cache_put(videos)
+                return {"list": videos}
+            # 3) 末级：无视 TTL 的陈旧缓存，绝不给壳子返回空导致整页空白
+            stale = self._home_cache_get(ignore_ttl=True)
+            return {"list": stale or []}
+        except Exception as e:
+            self.log("homeVideoContent 异常", e)
+            return {"list": self._home_cache_get(ignore_ttl=True) or []}
 
     def _cards(self, html):
         videos = []
@@ -344,8 +423,16 @@ class Spider(Spider):
         url = self.site + "".join(segs) + ".html"
         self.log("category:", url)
 
-        html = self._get(url)
-        videos = self._cards(html)
+        html = ""
+        videos = []
+        for _round in range(2):
+            try:
+                html = self._get(url, timeout=10)
+                videos = self._cards(html)
+            except Exception:
+                videos = []
+            if videos:
+                break
         m = _RE_PAGE_INFO.search(html or "")
         pagecount = int(m.group(3)) if m else (9999 if videos else 1)
         total = int(m.group(1)) if m else (pagecount * PAGE_SIZE)
