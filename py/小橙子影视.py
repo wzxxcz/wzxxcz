@@ -238,10 +238,14 @@ t5lYKfpe8k83ZA==
             resp_key = key_info['key']
             resp_iv = key_info['iv']
             decrypted_data = self.aes_decrypt(encrypted_response, resp_key, resp_iv)
-            return json.loads(decrypted_data)
+            _result = json.loads(decrypted_data)
+            # ===== 诊断日志：仅对播放接口打印服务端原始返回，方便真机定位 =====
+            if 'showOne' in path:
+                print("[GZ-DBG] showOne 解密返回: %s" % str(_result)[:1000])
+            return _result
 
         except Exception as e:
-            print(f"请求失败 [{path}]: {e}")
+            print(f"[GZ-DBG] 请求失败 [{path}]: {e}")
             return None
 
     def get_data(self, data, path, use_cache=True):
@@ -423,18 +427,28 @@ t5lYKfpe8k83ZA==
             # 用最后一个 param + 所有档位 key 拼成 "param||档1@档2@档3"，
             # 线路块之间用 # 连接；播放时取最大数字档位请求 showOne。
             play_list = []
+            print("[GZ-DBG] Vurl/show 原始返回: %s" % str(jdata)[:800])
             if jdata and 'list' in jdata:
                 for index, item in enumerate(jdata['list']):
                     if 'play' in item:
                         n, p = [], []
                         for key, value in item['play'].items():
-                            if 'param' in value and value['param']:
+                            # param 字段兼容：param / url / vurl / link，且 value 可能直接是字符串
+                            if isinstance(value, str):
+                                pv = value
+                            elif isinstance(value, dict):
+                                pv = (value.get('param') or value.get('url')
+                                      or value.get('vurl') or value.get('link') or '')
+                            else:
+                                pv = ''
+                            if pv:
                                 n.append(key)
-                                p.append(value['param'])
+                                p.append(pv)
                         if p:
                             play_name = str(index + 1) if len(jdata['list']) != 1 else vod.get('vod_name', '')
                             play_url = f"{p[-1]}||{'@'.join(n)}"
                             play_list.append(f"{play_name}${play_url}")
+            print("[GZ-DBG] 组装线路数: %d, play_url=%s" % (len(play_list), str(play_list)[:400]))
             video_detail["vod_play_url"] = "#".join(play_list)
             return {'list': [video_detail]}
         except Exception as e:
@@ -511,10 +525,12 @@ t5lYKfpe8k83ZA==
                 _add(r)
 
             header = json.dumps({"User-Agent": "Lavf/57.83.100", "Referer": "http://WJiZxLXA2.com/"})
+            print("[GZ-DBG] playerContent flag=%s id=%s res_cands=%s" % (flag, param_str, res_cands[:12]))
             for res in res_cands[:12]:
                 p = dict(params)
                 p['resolution'] = res
                 data = self.get_data(p, '/App/Resource/VurlDetail/showOne', use_cache=False)
+                print("[GZ-DBG]   res=%s -> data=%s" % (res, str(data)[:200]))
                 if not data:
                     continue
                 # url 字段名兼容（老接口 url / 新接口可能改名）
