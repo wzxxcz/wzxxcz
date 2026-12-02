@@ -419,32 +419,23 @@ t5lYKfpe8k83ZA==
                 "vod_play_from": "",
                 "vod_play_url": ""
             }
-            # 线路组装：与 qist/tvbox GZYS.py 同源——把真实分辨率档位(key，如 1080/4k)
-            # 通过 "param||res1@res2" 塞进线路，播放时优先用真实档位请求 showOne。
-            # 保留 $$$ 多线路结构（本版特色），每条线路内多个剧集用 # 分隔。
+            # 线路组装（回退到真机盖章版的精确对应逻辑）：
+            # play 字典的 key 就是分辨率档位(1080/720/4k...)，线路名=档位，
+            # 播放时 resolution=flag=档位，与 param 精确对应。
+            # 上轮错误地把所有档位(param||1080@720@4k)塞给每条线路，
+            # 导致用错档位请求 showOne → 全部播放失败，故回退。
             play_from_list = []
             play_url_list = []
             if jdata and 'list' in jdata:
                 play_map = {}
                 for item in jdata['list']:
                     if 'play' in item:
-                        keys = []
                         for line_name, play_info in item['play'].items():
                             if play_info.get('param'):
-                                keys.append(line_name)
                                 play_map.setdefault(line_name, []).append(play_info['param'])
-                        # 同一 item 的真实分辨率档位集合，供每条线路 url 附带
-                        res_pool = [k for k in keys if re.fullmatch(r'\d+[kK]?|\d+p', str(k))]
-                        for k in keys:
-                            _res = '@'.join(res_pool) if res_pool else k
-                            play_map['__res__' + k] = _res
                 for line_name, episodes in play_map.items():
-                    if line_name.startswith('__res__'):
-                        continue
-                    res_attach = play_map.get('__res__' + line_name, line_name)
-                    eps = [('%s||%s' % (p, res_attach)) for p in episodes]
                     play_from_list.append(line_name)
-                    play_url_list.append('#'.join(eps))
+                    play_url_list.append('#'.join(episodes))
             video_detail['vod_play_from'] = '$$$'.join(play_from_list)
             video_detail['vod_play_url'] = '$$$'.join(play_url_list)
             return {'list': [video_detail]}
@@ -506,13 +497,15 @@ t5lYKfpe8k83ZA==
                 if r and r not in res_cands:
                     res_cands.append(r)
 
-            # 候选优先级：显式传入 > 线路名flag > flag里的数字档 > param自带 > 常见档(高→低)
+            # 候选优先级对齐原始盖章版：
+            #   param 自带 resolution（原始版 if 'resolution' not in params 才用 flag）
+            #   > flag(线路名本身就是分辨率档位) > flag里的数字档 > 常见档(高→低)
+            _add(params.get('resolution'))
             _add(flag)
             m = re.search(r'(\d+)\s*[kK]?', str(flag or ''))
             if m:
                 _add(m.group(1) + 'k')
                 _add(m.group(1))
-            _add(params.get('resolution'))
             for r in ('2160', '4k', '1080', '2k', '720', '1080p', '720p', '480'):
                 _add(r)
 
