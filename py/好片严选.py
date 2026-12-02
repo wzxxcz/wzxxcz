@@ -2,7 +2,7 @@
 """
 好片严选 haopianwang.com | TVBox Python 爬虫
 
-设计铁律：
+设计铁律（血泪重写版 2025-12-01）：
   - exec 阶段（模块加载）零网络、零线程、零 monkey patch —— 绝不因 exec 超时
     被壳子判死（连静态分类栏一起全空）。所有请求只在接口调用时同步发生。
   - 设备端只有标准库：requests 仅沙箱可选，真机自动降级 None；兜底基类纯标准库。
@@ -21,6 +21,7 @@ import re
 import sys
 import json
 import time
+import html as _html
 import base64
 import threading
 import urllib.parse
@@ -393,6 +394,11 @@ class Spider(Spider):
         s = (s.replace("&nbsp;", " ").replace("\xa0", " ")
               .replace("&amp;", "&").replace("&quot;", '"')
               .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
+        # 正文简介含 &ldquo;/&rdquo;/&hellip; 等命名实体，必须全量解码才与网站逐字一致
+        try:
+            s = _html.unescape(s)
+        except Exception:
+            pass
         s = re.sub(r"[ \t\r\f\v]+", " ", s)
         s = re.sub(r"\n{2,}", "\n", s)
         return s.strip()
@@ -603,11 +609,15 @@ class Spider(Spider):
                 if mm:
                     sub = mm.group(1).strip()
 
-        desc = self._clean(movie.get("description") or "")
+        # 简介铁律：正文 hp-summary-text 才是网站显示的完整版。
+        # ld+json 的 description 常被站点截断在半句（实测《蒸蒸日上》断在"与"字），
+        # 若优先取它，壳里简介就比网站短一截——必须正文优先、ld+json 仅兜底。
+        desc = ""
+        ms = _RE_SUMMARY.search(html)
+        if ms:
+            desc = self._clean(ms.group(1))
         if not desc:
-            ms = _RE_SUMMARY.search(html)
-            if ms:
-                desc = self._clean(ms.group(1))
+            desc = self._clean(movie.get("description") or "")
         if not desc:
             md = _RE_DESC_META.search(html)
             if md:
