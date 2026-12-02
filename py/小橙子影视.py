@@ -401,18 +401,32 @@ t5lYKfpe8k83ZA==
                 "vod_play_from": "",
                 "vod_play_url": ""
             }
+            # 线路组装：与 qist/tvbox GZYS.py 同源——把真实分辨率档位(key，如 1080/4k)
+            # 通过 "param||res1@res2" 塞进线路，播放时优先用真实档位请求 showOne。
+            # 保留 $$$ 多线路结构（本版特色），每条线路内多个剧集用 # 分隔。
             play_from_list = []
             play_url_list = []
             if jdata and 'list' in jdata:
                 play_map = {}
                 for item in jdata['list']:
                     if 'play' in item:
+                        keys = []
                         for line_name, play_info in item['play'].items():
                             if play_info.get('param'):
+                                keys.append(line_name)
                                 play_map.setdefault(line_name, []).append(play_info['param'])
+                        # 同一 item 的真实分辨率档位集合，供每条线路 url 附带
+                        res_pool = [k for k in keys if re.fullmatch(r'\d+[kK]?|\d+p', str(k))]
+                        for k in keys:
+                            _res = '@'.join(res_pool) if res_pool else k
+                            play_map['__res__' + k] = _res
                 for line_name, episodes in play_map.items():
+                    if line_name.startswith('__res__'):
+                        continue
+                    res_attach = play_map.get('__res__' + line_name, line_name)
+                    eps = [('%s||%s' % (p, res_attach)) for p in episodes]
                     play_from_list.append(line_name)
-                    play_url_list.append('#'.join(episodes))
+                    play_url_list.append('#'.join(eps))
             video_detail['vod_play_from'] = '$$$'.join(play_from_list)
             video_detail['vod_play_url'] = '$$$'.join(play_url_list)
             return {'list': [video_detail]}
@@ -440,39 +454,71 @@ t5lYKfpe8k83ZA==
         return {'list': videos, 'page': int(pg), 'pagecount': 9999, 'limit': 30, 'total': 999999}
 
     def playerContent(self, flag, id, vipFlags):
+        """解析播放真链（多分辨率自适应修复）。
+
+        病根：老版把「线路名(flag，如'高清4k')」直接当 resolution 传给 showOne，
+        服务端收紧校验后拿不到 url → 壳子自动跳源。开源同源实现(qist/tvbox
+        GZYS.py)是从线路里取真实分辨率档位(数字)去请求。这里改为逐个尝试
+        所有可能档位，取第一个返回 url 的；兼容 'param||res1@res2'(新) 和
+        纯 'param'(旧) 两种线路 id 格式，并放宽 url 字段名。
+        """
         try:
-            if '||' in id:
-                parts = id.split('||')
+            param_str = str(id or "")
+            res_cands = []
+
+            # 新版线路格式: param||res1@res2@res3
+            if '||' in param_str:
+                parts = param_str.split('||', 1)
                 param_str = parts[0]
-                resolutions = parts[1].split('@') if len(parts) > 1 else []
-                params = {}
-                for pair in param_str.split('&'):
-                    if '=' in pair:
-                        key, value = pair.split('=', 1)
-                        params[key] = value
-                if resolutions:
-                    params['resolution'] = resolutions[0]
-            else:
-                params = {}
-                for pair in id.split('&'):
-                    if '=' in pair:
-                        key, value = pair.split('=', 1)
-                        params[key] = value
+                res_cands += [x.strip() for x in parts[1].split('@') if x.strip()]
+
+            # 解析 param 键值（形如 a=1&b=2）
+            params = {}
+            for pair in param_str.split('&'):
+                if '=' in pair:
+                    k, v = pair.split('=', 1)
+                    params[k] = v
             if 'domain_type' not in params:
                 params['domain_type'] = '8'
             if 'type' not in params:
                 params['type'] = 'play'
-            if 'resolution' not in params:
-                params['resolution'] = flag  
-            data = self.get_data(params, '/App/Resource/VurlDetail/showOne', use_cache=False)
-            if data and 'url' in data:
-                return {
-                    "parse": 0,
-                    "playUrl": "",
-                    "url": data['url'],
-                    "header": json.dumps({"User-Agent": "Lavf/57.83.100", "Referer": "http://WJiZxLXA2.com/"}),
-                    'danmaku': 'http://127.0.0.1:9978/proxy?do=diydanmu'
-                }
+
+            def _add(r):
+                r = str(r or '').strip()
+                if r and r not in res_cands:
+                    res_cands.append(r)
+
+            # 候选优先级：显式传入 > 线路名flag > flag里的数字档 > param自带 > 常见档(高→低)
+            _add(flag)
+            m = re.search(r'(\d+)\s*[kK]?', str(flag or ''))
+            if m:
+                _add(m.group(1) + 'k')
+                _add(m.group(1))
+            _add(params.get('resolution'))
+            for r in ('2160', '4k', '1080', '2k', '720', '1080p', '720p', '480'):
+                _add(r)
+
+            header = json.dumps({"User-Agent": "Lavf/57.83.100", "Referer": "http://WJiZxLXA2.com/"})
+            for res in res_cands[:12]:
+                p = dict(params)
+                p['resolution'] = res
+                data = self.get_data(p, '/App/Resource/VurlDetail/showOne', use_cache=False)
+                if not data:
+                    continue
+                # url 字段名兼容（老接口 url / 新接口可能改名）
+                real = ''
+                for key in ('url', 'play_url', 'durl', 'link', 'video_url'):
+                    if data.get(key):
+                        real = data[key]
+                        break
+                if real:
+                    return {
+                        "parse": 0,
+                        "playUrl": "",
+                        "url": real,
+                        "header": header,
+                        'danmaku': 'http://127.0.0.1:9978/proxy?do=diydanmu'
+                    }
             return {"parse": 0, "playUrl": "", "url": ""}
         except Exception as e:
             print(f"播放解析失败: {e}")
