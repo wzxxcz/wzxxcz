@@ -416,28 +416,26 @@ t5lYKfpe8k83ZA==
                 "vod_actor": vod.get('vod_actor', ''),
                 "vod_director": vod.get('vod_director', ''),
                 "vod_content": INTRO_PREFIX + "\n" + vod.get('vod_use_content', '').strip(),
-                "vod_play_from": "",
-                "vod_play_url": ""
+                "vod_play_from": "瓜子影视"
             }
-            # 线路组装（回退到真机盖章版的精确对应逻辑）：
-            # play 字典的 key 就是分辨率档位(1080/720/4k...)，线路名=档位，
-            # 播放时 resolution=flag=档位，与 param 精确对应。
-            # 上轮错误地把所有档位(param||1080@720@4k)塞给每条线路，
-            # 导致用错档位请求 showOne → 全部播放失败，故回退。
-            play_from_list = []
-            play_url_list = []
+            # 线路组装：完全对齐开源同源实现 qist/tvbox GZYS.py 最新版（服务端变更后现行格式）。
+            # 每个 item(线路) 的 play 里 key=分辨率档位、value.param=加密播放参数，
+            # 用最后一个 param + 所有档位 key 拼成 "param||档1@档2@档3"，
+            # 线路块之间用 # 连接；播放时取最大数字档位请求 showOne。
+            play_list = []
             if jdata and 'list' in jdata:
-                play_map = {}
-                for item in jdata['list']:
+                for index, item in enumerate(jdata['list']):
                     if 'play' in item:
-                        for line_name, play_info in item['play'].items():
-                            if play_info.get('param'):
-                                play_map.setdefault(line_name, []).append(play_info['param'])
-                for line_name, episodes in play_map.items():
-                    play_from_list.append(line_name)
-                    play_url_list.append('#'.join(episodes))
-            video_detail['vod_play_from'] = '$$$'.join(play_from_list)
-            video_detail['vod_play_url'] = '$$$'.join(play_url_list)
+                        n, p = [], []
+                        for key, value in item['play'].items():
+                            if 'param' in value and value['param']:
+                                n.append(key)
+                                p.append(value['param'])
+                        if p:
+                            play_name = str(index + 1) if len(jdata['list']) != 1 else vod.get('vod_name', '')
+                            play_url = f"{p[-1]}||{'@'.join(n)}"
+                            play_list.append(f"{play_name}${play_url}")
+            video_detail["vod_play_url"] = "#".join(play_list)
             return {'list': [video_detail]}
         except Exception as e:
             print(f"获取详情失败: {e}")
@@ -476,10 +474,13 @@ t5lYKfpe8k83ZA==
             res_cands = []
 
             # 新版线路格式: param||res1@res2@res3
+            # 对齐同源最新版：档位按数字降序，最大档优先请求 showOne。
             if '||' in param_str:
                 parts = param_str.split('||', 1)
                 param_str = parts[0]
-                res_cands += [x.strip() for x in parts[1].split('@') if x.strip()]
+                inline_res = [x.strip() for x in parts[1].split('@') if x.strip()]
+                inline_res.sort(key=lambda x: int(x) if str(x).isdigit() else 0, reverse=True)
+                res_cands += inline_res
 
             # 解析 param 键值（形如 a=1&b=2）
             params = {}
