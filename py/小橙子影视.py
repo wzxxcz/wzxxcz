@@ -89,8 +89,9 @@ t5lYKfpe8k83ZA==
         self.cache = {}
         self.cache_timeout = 300
 
-        # 认证改为惰性：exec/init 阶段零网络（真机网络未就绪时同步注册会失败→全空），
-        # 首次业务请求走 get_data → ensure_token 自动注册/刷新，借多域名重试自愈。
+        # 同步完成设备认证（真机验证过的路径）：init 阶段就拿到 token，
+        # 业务请求直接用，避免首次请求串行「注册+刷新+列表」三连撞壳子超时→全空。
+        self.init_token()
 
     def getName(self):
         return self.name
@@ -100,8 +101,7 @@ t5lYKfpe8k83ZA==
 
     # ---------- 设备注册与认证 ----------
     def init_token(self):
-        """初始化token（保留供手动/兼容调用）：注册设备 -> 刷新。
-        __init__ 不再同步调用它——改由首次业务请求 ensure_token 惰性触发。"""
+        """初始化token：注册设备 -> 刷新。失败清空 token 让业务请求能自愈重试。"""
         print("===== 初始化设备认证 =====")
         try:
             if not self.registered:
@@ -207,9 +207,24 @@ t5lYKfpe8k83ZA==
                 raise Exception(f"HTTP {response.status_code}")
 
             resp_json = response.json()
-            if 'code' in resp_json and resp_json['code'] != 200:
-                print(f"业务错误码: {resp_json['code']}, 信息: {resp_json}")
-                raise Exception("业务错误")
+            code = resp_json.get('code')
+            if code is not None and code != 200:
+                msg = str(resp_json.get('msg') or resp_json.get('message') or '')
+                # 服务端收紧校验后，token 失效会返回 301/401/403 + "token不能为空/请重新打开App/登录" 等。
+                # 关键：必须清空 token 让 get_data 的重试能触发 ensure_token 重新注册，
+                # 否则失效 token 非空 → ensure_token 不注册 → 拿无效 token 反复请求 → 全空。
+                token_invalid = (code in (301, 401, 403)
+                                 or 'token' in msg.lower()
+                                 or '登录' in msg or '重新打开' in msg or '认证' in msg)
+                if token_invalid:
+                    print(f"token失效(code={code}, msg={msg})，清空以重新注册设备")
+                    self.token = ''
+                    self.registered = False
+                    # 换新设备身份，避免旧设备被服务端风控后反复注册仍失败
+                    self.deviceKey = ''.join(random.choices('0123456789ABCDEF', k=40))
+                    self.deviceId = str(864150060000000 + random.randint(0, 9999))
+                    self.header['deviceId'] = self.deviceId
+                raise Exception(f"业务错误码: {code}")
 
             data_section = resp_json.get('data')
             if not data_section:
