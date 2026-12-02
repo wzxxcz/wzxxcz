@@ -89,8 +89,8 @@ t5lYKfpe8k83ZA==
         self.cache = {}
         self.cache_timeout = 300
 
-        # 初始化token
-        self.init_token()
+        # 认证改为惰性：exec/init 阶段零网络（真机网络未就绪时同步注册会失败→全空），
+        # 首次业务请求走 get_data → ensure_token 自动注册/刷新，借多域名重试自愈。
 
     def getName(self):
         return self.name
@@ -100,17 +100,16 @@ t5lYKfpe8k83ZA==
 
     # ---------- 设备注册与认证 ----------
     def init_token(self):
-        """初始化token：注册设备 -> 刷新"""
+        """初始化token（保留供手动/兼容调用）：注册设备 -> 刷新。
+        __init__ 不再同步调用它——改由首次业务请求 ensure_token 惰性触发。"""
         print("===== 初始化设备认证 =====")
         try:
             if not self.registered:
                 self.sign_up()
-            # 刷新获取最终token
             self.refresh_token()
         except Exception as e:
             print(f"初始化token失败: {e}")
-            # 兜底使用原有硬编码（几乎没用）
-            self.token = '024212ef0975c5306a1434e113a46463.bc77313e11a248558a6ca244ca980944ec3421fa480c50e0229ad91f1cb15aea582603202cd71796885c9e5163e500f1b72f737059aff1ddb8beea47c5a331d6760540345b7f88b2302a0e6e09589f9dcf3ff9175d8c905f990203f5fc04748008ea7a366571cbf5b09509a873dcfba3cf1d5590385f5f7ef6e01d1850974aa220eb5178c89e61c24411af9b9a19435e.06fde789ece48d9b33c5dc857e04e9b5838f08264d928b87237d3476c4484b46'
+            self.token = ""
 
     def sign_up(self):
         """注册设备"""
@@ -153,12 +152,21 @@ t5lYKfpe8k83ZA==
         return self._send_encrypted_request(params, path, is_auth=True)
 
     def ensure_token(self):
-        if not self.token or not self.token_id:
-            if self.registered:
-                self.sign_in()
-            else:
-                self.sign_up()
-            self.refresh_token()
+        # 真机全空修复：签名串/请求体里的 token_id 恒为空('')，根本不参与鉴权。
+        # 旧逻辑 `not self.token or not self.token_id` 因服务端可能不再返回
+        # app_user_id，导致 token_id 永远空 → 每次请求都重新注册 → 被限流 → 全空。
+        # 只判断真正参与鉴权的 token 即可。
+        if not self.token:
+            try:
+                if self.registered:
+                    self.sign_in()
+                else:
+                    self.sign_up()
+                self.refresh_token()
+            except Exception as e:
+                print(f"ensure_token 认证失败: {e}")
+                # 认证失败清空 token，让下次请求能重新走注册，避免卡在无效 token
+                self.token = ""
 
     def _send_encrypted_request(self, data, path, is_auth=False):
        
@@ -306,18 +314,13 @@ t5lYKfpe8k83ZA==
         
     def homeContent(self, filter):
         result = {}
+        # 与网站/开源同源实现(qist/tvbox GZYS.py)完全一致的 5 个一级分类
         classes = [
             {"type_name": "电影", "type_id": "1"},
             {"type_name": "电视剧", "type_id": "2"},
             {"type_name": "动漫", "type_id": "4"},
             {"type_name": "综艺", "type_id": "3"},
-            {"type_name": "短剧", "type_id": "64"},
-            {"type_name": "海外剧", "type_id": "5"},
-            {"type_name": "AI漫剧", "type_id": "74"},
-            {"type_name": "音乐", "type_id": "72"},
-            {"type_name": "电影解说", "type_id": "73"},
-            {"type_name": "电竞解说", "type_id": "70"},
-            {"type_name": "体育解说", "type_id": "71"}
+            {"type_name": "短剧", "type_id": "64"}
         ]
         result['class'] = classes
         filters = {}
