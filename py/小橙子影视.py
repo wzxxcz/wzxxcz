@@ -147,15 +147,24 @@ class Spider(Spider):
     _TPL_B64 = {"0":["D/j/AfgDwA4AMADBAgwYMGDBBgwYMEHABwA8Afgf8f8=","D8H8A8AHABgAYAGDBB4AeAHBBwQcEABAAYAOAHwD+D8=","D+B/APgDwA4AODDhwwYMOGHDhg44cAHAD4A/AfwP/f8=","D+H/g/AHwA4AMBCAwgcAeAHgDgQAEADABwA+APwf+H8=","D/H/AfgHwA8AOADhxwYcOGHDhg4YMMHABwA+AfgP8D8=","CABgAIACABgwYMGDBgwQMEDBAwQMEHBDwQAEABAAYAE=","D8H/A/AHgAwAMDCBwg8AeAHgDgQAMAHABwA+Af4f+H8=","D8H8A+AHAAgAIEADgB4AfAHgB4AMCAAgAYAHAD4D/j8=","D/B/AfwHiAggAIACAAgAAAAAgQIGCBggQ4B+B/gf8/8=","D4D+AfAHwA4AMGDBwg8IOAHBDwQ4MODABwA+APgP8D8=","D+H/B/APwBwAcAHAxg8IPAPBDwQ4MEDAAwA+APwH8D8=","D/H/gfwD4A8GOBjAwwcIOGHBhgQwMcHHB4A+AfwP/f8="],"2":["D/B+APgDwA4AOGHDB3g/wf4P8H+CPADwA4AOAHAfx/8=","D/B/AfwD4A8AfGH/h/w/8f8H+D/B/g/4B8AeAHgDwA8=","D+B8AOACAAgQQMECBHh/w/8O8MOADgAgAYA8B/D/x/8=","D+fgDwAcCHBx48OfD/A8APAHw/8P/D74AeAHgA4D+f8=","D4fgDwAcGHBhw4OfD+A8APAfw/8Hzhg4AOADwB+H/v8=","D4H4A8AGABgAQcEHDBwwwf4P8EOADAAwAIAGAPg/5/8=","DgA4AMCD/g/4P+D/A4AIAGABgHwP8H/B/wP8ADAHwB8=","D/n/AfgDwA4IYOGHhjx/w/4P+GfCHgB4AYA+A/B/x/8="],"6":["D/H/AfAHgH4D8EOAAgAAAAAAAcAGADAAAIAOAHgD+D8=","D/3/gfwH4I8HODng4wGIAmGPBjwwecHGD5A/AfwP+P8=","D8H4A9wPDgA4AOABjAJwAMDAAwAMADAAwAADAD4B/h8=","D/3/AfgDwB4A8AeADgAYAEABAwQcEHBAAwAcAPAH4D8=","D8H8AeADAAwAMHCAPgA4AOABBwQcEADgA4AOAH4D/j8="],"4":["D/3/h/wf8H/B/gfwH4B+AbgAwgIICAAAAQAMAHDjx/8=","D/j/g/wP4D+A/APgD4A8MPHAiAAAAAAAAAAEABHwf8M=","D/H+B/gf4H8B/AfgH4A8APEAhAIAAAAAAAAEABh4b+M=","D/P/j/w/4P+D/A/wP4D+A/EPjD4wAAAAA/wf8D8APAE="],"3":["D+B/APgDwg8IPmD+B/h/wf8H/B44cAHADwB+AfgP/f8=","D8B+APADgA44eOP4H+B/gPwD/g/8P+DABwA8A/Af4f8=","D8/4B8IOGBjgQMGDB/z/wP8B/AP/b924cOHDhg4wfAE=","D/h/APgDwA4AMGHjB/AfwH4B+Af8HsDABwA8AfgP8f8=","DwH4A8AOADAAwMMOHCATgH4A/4M8AABAAQAGADgD+B8="],"8":["D+H/AfgHwA8IfCHgB4A+AfAHhh4YcAHADwA+AfgP+P8=","D8f4A8ADBgw4MGDAg4A+AfgDxAAIADgB4AeDAA4A/z8=","D4P8AeADgg4MOCDwA8AeAfAPgDwQcMHDBwwcMHgD+B8="],"9":["D4/4B8AMDAAwAMADAAwAMDEA5AOYAHBBwwcPA/wB/z8=","D4P4B8AOADAAQYEEBAAAAAAAAAICHBB/AfgPgH4D/D8=","D+H/AfADgAwAIMCDAAwAAAAAAAIADBA/gfgPwH4D+D8=","D/B/APgDwA4AMDDBgwQMADABwAeAPwD4BwA8AfAP4P8=","AAAAAAAAHgB4AeAAAAAAAAAA/4P+D/gB4AAAAAAAMAM=","D8/8H8B+APADwY+OHhg8APgB4MfPD+w+APgD4D/B/58=","D4P4A8AHABwAYMCDAgAYAGABwAeAEEDAAwAMAHgD8D8="],"7":["Dh/8D+IDGAxwMcH+B/A/gf4P8H+D/A/gfwP8H/B/8f8=","Dj/4AMADAA/g/4f+H/D/w/4f8P+H/h/w/wf8P/D/x/8=","D/gAAAAAABAA34P+D/g/4P+D+B/gf4H+B/gf4P4H+B8=","D/+/8P4D4A4AIAEADhh/wf8P/D/w/4P8D/A/wP8P/P8=","D/+8APAA/APgPwH8B/A/gf4H8B/A/wP8D/B/gf4P+D8=","D5/+H/IfyH8w+eD/B/A/gf4H8D+B/A/gfwf8H/D/9/8="],"5":["AADAAwAMADABx/8AHAAwYAPA/wOcDDAw5MOTBkwA+Ac=","D/n/B/AfADAB4B+DDgAYACAAgIIOCHgnAPAHADwB8B8=","D/g+APAHwB8AeH/gHwA8IPCDhg/4fMHADwB8AfAP4f8=","D/w/gOADABgD4AOAAgAAAAAABwA8A/B/g4AcAPAP4H8=","CA/gAIAGABh8w/8P/ADwAMABAAf8EPHDhwAcAHAB+Ac=","D5/+D/gDwA4AOADhB4CcAfAH5g/8MEDAAwAcAHgD+B8=","D8BgAYAGABgA4A+CDgAAAAAAA4B8D+A4AMAEABAD4D8=","D/w/APADwD4B+B/gB4AOACDgh4I+H/B4A8AcAPAH4P8="],"1":["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHwD8=","D85/CP4H/B/gfwf8H+D/g/4P8H/B8A/AP4D/A/8H/z8="]}
     _TPL = None
 
+    def getName(self):
+        return "瓜子影视"
+
     def __init__(self):
-        super().__init__()
-        self.name = "瓜子影视"
+        # 注意：真机 base.spider.Spider 构造签名不定，绝不调用 super().__init__()，
+        # 否则实例构造失败会被壳子缓存成空壳（全空）。全部用 getattr 兜底访问。
+        try:
+            self.name = "瓜子影视"
+        except Exception:
+            pass
         self._sess = None
         self._verify_ok = {}          # {type: True} 该类型验证码已通过
         self._home_cache = None
         self._rss_cache = None
         self._cache_time = 0
         self._filters_cache = None   # 动态筛选维度缓存
+        self._pagecount_cache = {}
+        self._extend = {}
 
     # ---------------- 基础网络 ----------------
     def _get_session(self):
@@ -180,31 +189,86 @@ class Spider(Spider):
             self._sess = _StdSession()
         return self._sess
 
-    def _get(self, url, referer=None, timeout=15):
-        s = self._get_session()
-        headers = {}
+    @staticmethod
+    def _mkheaders(referer=None, xhr=False):
+        h = {"User-Agent": UA,
+             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+             "Accept-Language": "zh-CN,zh;q=0.9"}
         if referer:
-            headers["Referer"] = referer
+            h["Referer"] = referer
+        if xhr:
+            h["X-Requested-With"] = "XMLHttpRequest"
+        return h
+
+    @staticmethod
+    def _sslctx():
         try:
-            r = s.get(url, headers=headers, timeout=timeout)
-            data = r.text if hasattr(r, "text") else r.read().decode("utf-8", "ignore")
-            return data
+            import ssl
+            return ssl._create_unverified_context()
+        except Exception:
+            return None
+
+    def _get(self, url, referer=None, timeout=15):
+        """三级降级：requests session -> 基类 fetch(真机网络栈) -> urllib+SSL豁免。
+        真机无 requests 时，self.fetch 是壳子网络栈的关键通道，绝不能只用裸 urllib。"""
+        h = self._mkheaders(referer)
+        # 1) requests session（沙箱/部分真机）
+        if _requests is not None:
+            try:
+                s = self._get_session()
+                r = s.get(url, headers=h, timeout=timeout)
+                data = r.text if hasattr(r, "text") else r.read().decode("utf-8", "ignore")
+                if data:
+                    return data
+            except Exception as e:
+                self.log("session GET失败", str(e)[:60])
+        # 2) 基类 fetch（真机基类网络栈，可能返回 str 或 response）
+        if hasattr(self, "fetch"):
+            try:
+                r = None
+                try:
+                    r = self.fetch(url, headers=h, timeout=timeout)
+                except TypeError:
+                    r = self.fetch(url, headers=h)
+                if isinstance(r, str) and r:
+                    return r
+                if r is not None and hasattr(r, "text") and r.text:
+                    return r.text
+            except Exception as e:
+                self.log("fetch失败", str(e)[:60])
+        # 3) urllib 原生 + SSL 豁免
+        try:
+            import urllib.request as _ur2
+            req = _ur2.Request(url, headers=h)
+            ctx = self._sslctx()
+            data = _ur2.urlopen(req, timeout=timeout, context=ctx).read()
+            return data.decode("utf-8", "ignore")
         except Exception as e:
-            self.log("GET失败", url, str(e)[:80])
+            self.log("urllib GET失败", str(e)[:60])
             return ""
 
     def _post(self, url, params=None, referer=None, timeout=12):
-        s = self._get_session()
-        headers = {"X-Requested-With": "XMLHttpRequest"}
-        if referer:
-            headers["Referer"] = referer
-        try:
-            if hasattr(s, "post"):
-                r = s.post(url, params=params, headers=headers, timeout=timeout)
+        """POST 提交验证码：requests session -> urllib+SSL豁免 POST。"""
+        h = self._mkheaders(referer, xhr=True)
+        if _requests is not None:
+            try:
+                s = self._get_session()
+                r = s.post(url, params=params, headers=h, timeout=timeout)
                 return r.text if hasattr(r, "text") else r.read().decode("utf-8", "ignore")
+            except Exception as e:
+                self.log("session POST失败", str(e)[:60])
+        # urllib 兜底（真机无 requests 时的验证码提交通道）
+        try:
+            import urllib.request as _ur2
+            import urllib.parse as _up2
+            data = _up2.urlencode(params or {}).encode("utf-8")
+            req = _ur2.Request(url, data=data, headers=h)
+            ctx = self._sslctx()
+            resp = _ur2.urlopen(req, timeout=timeout, context=ctx).read()
+            return resp.decode("utf-8", "ignore")
         except Exception as e:
-            self.log("POST失败", str(e)[:80])
-        return ""
+            self.log("urllib POST失败", str(e)[:60])
+            return ""
 
     def _abs(self, url):
         if not url:
@@ -237,16 +301,158 @@ class Spider(Spider):
         return t
 
     @staticmethod
+    def _png_decode_rgb(img_bytes):
+        """纯标准库解码 PNG 为 RGB 像素矩阵 [[(r,g,b),...],...]，支持调色板/真彩/灰度。真机无 PIL 时用。"""
+        import zlib as _zl
+        import struct as _st
+        if not img_bytes or img_bytes[:8] != b'\x89PNG\r\n\x1a\n':
+            return None
+        pos = 8
+        W = H = bd = ct = inter = None
+        plte = []
+        idat = b""
+        while pos + 12 <= len(img_bytes):
+            ln = _st.unpack(">I", img_bytes[pos:pos + 4])[0]
+            typ = img_bytes[pos + 4:pos + 8]
+            data = img_bytes[pos + 8:pos + 8 + ln]
+            if typ == b"IHDR":
+                W, H, bd, ct, comp, filt, inter = _st.unpack(">IIBBBBB", data)
+            elif typ == b"PLTE":
+                plte = [(data[i], data[i + 1], data[i + 2]) for i in range(0, len(data) - 2, 3)]
+            elif typ == b"IDAT":
+                idat += data
+            elif typ == b"IEND":
+                break
+            pos += 12 + ln
+        if not W or not H or inter != 0 or not idat:
+            return None
+        try:
+            raw = _zl.decompress(idat)
+        except Exception:
+            return None
+        # 通道数与每像素字节
+        if ct == 3:
+            channels = 1
+            bits = bd
+        elif ct == 2:
+            channels = 3
+            bits = bd
+        elif ct == 6:
+            channels = 4
+            bits = bd
+        elif ct == 0:
+            channels = 1
+            bits = bd
+        else:
+            return None
+        bpp = max(1, (bits * channels) // 8)
+        stride = (W * bits * channels + 7) // 8
+        # 反滤波
+        rows = []
+        prev = bytearray(stride)
+        off = 0
+        for y in range(H):
+            if off >= len(raw):
+                return None
+            ft = raw[off]
+            off += 1
+            line = bytearray(raw[off:off + stride])
+            off += stride
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                if ft == 1:
+                    line[i] = (line[i] + a) & 0xff
+                elif ft == 2:
+                    line[i] = (line[i] + b) & 0xff
+                elif ft == 3:
+                    line[i] = (line[i] + ((a + b) >> 1)) & 0xff
+                elif ft == 4:
+                    pa = abs(b - c); pb = abs(a - c); pc = abs(a + b - 2 * c)
+                    pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                    line[i] = (line[i] + pr) & 0xff
+            rows.append(bytes(line))
+            prev = line
+        # 解包为 RGB
+        img = []
+        if ct == 3 and bits == 4:
+            for y in range(H):
+                row = []
+                line = rows[y]
+                for x in range(W):
+                    idx = (line[x >> 1] >> (4 if (x & 1) == 0 else 0)) & 0x0f
+                    row.append(plte[idx] if idx < len(plte) else (255, 255, 255))
+                img.append(row)
+        elif ct == 3 and bits == 8:
+            for y in range(H):
+                img.append([plte[rows[y][x]] if rows[y][x] < len(plte) else (255, 255, 255) for x in range(W)])
+        elif ct in (2, 6) and bits == 8:
+            ch = channels
+            for y in range(H):
+                row = []
+                line = rows[y]
+                for x in range(W):
+                    o = x * ch
+                    row.append((line[o], line[o + 1], line[o + 2]))
+                img.append(row)
+        elif ct == 0 and bits == 8:
+            for y in range(H):
+                img.append([(rows[y][x],) * 3 for x in range(W)])
+        else:
+            return None
+        return img
+
+    @staticmethod
+    def _resize_bilinear(mask, ow, oh):
+        """纯 Python 双线性缩放：mask 是 0/1 矩阵，返回 ow*oh 的 0/1 串（与 PIL BILINEAR+阈值128 等价）。"""
+        h = len(mask)
+        w = len(mask[0]) if h else 0
+        if h == 0 or w == 0:
+            return ""
+        out = []
+        for oy in range(oh):
+            fy = (oy + 0.5) * h / oh - 0.5
+            y0 = int(fy // 1)
+            y1 = y0 + 1
+            wy = fy - y0
+            if y0 < 0: y0 = 0
+            if y1 >= h: y1 = h - 1
+            row = []
+            for ox in range(ow):
+                fx = (ox + 0.5) * w / ow - 0.5
+                x0 = int(fx // 1)
+                x1 = x0 + 1
+                wx = fx - x0
+                if x0 < 0: x0 = 0
+                if x1 >= w: x1 = w - 1
+                v = ((mask[y0][x0] * (1 - wx) + mask[y0][x1] * wx) * (1 - wy) +
+                     (mask[y1][x0] * (1 - wx) + mask[y1][x1] * wx) * wy)
+                # PIL: putdata(255 if c else 0) 后 resize，判据 '1' if v<128 else '0'
+                # 即前景(mask=1->255)判'0'、背景(mask=0->0)判'1'；此处 mask 前景=1，故取反
+                row.append("1" if v * 255 < 128 else "0")
+            out.append(row)
+        return "".join("".join(r) for r in out)
+
+    @staticmethod
     def _binarize_seg(img_bytes):
         """验证码预处理：通用亮度二值化 + 列投影切分，返回字符位图列表。"""
         w0, h0 = 128, 40
         px = [[0] * w0 for _ in range(h0)]
-        im = _Image.open(_io.BytesIO(img_bytes)).convert('RGB')
-        W, H = im.size
-        p = im.load()
-        for y in range(min(H, h0)):
-            for x in range(min(W, w0)):
-                r, g, b = p[x, y]
+        # 解码：PIL 优先，无 PIL 用纯标准库 PNG 解码器（真机兜底）
+        rgb = None
+        if _Image is not None:
+            try:
+                im = _Image.open(_io.BytesIO(img_bytes)).convert('RGB')
+                W, H = im.size
+                p = im.load()
+                rgb = [[p[x, y] for x in range(min(W, w0))] for y in range(min(H, h0))]
+            except Exception:
+                rgb = None
+        if rgb is None:
+            rgb = Spider._png_decode_rgb(img_bytes) or []
+        for y, row in enumerate(rgb[:h0]):
+            for x, (r, g, b) in enumerate(row[:w0]):
                 lum = (r * 299 + g * 587 + b * 114) // 1000
                 if lum < 205:
                     px[y][x] = 1
@@ -305,10 +511,16 @@ class Spider(Spider):
             if not ys or not xs:
                 continue
             crop = [row[min(xs):max(xs) + 1] for row in sub[min(ys):max(ys) + 1]]
-            tim = _Image.new('L', (len(crop[0]), len(crop)))
-            tim.putdata([255 if c else 0 for row in crop for c in row])
-            tim = tim.resize((14, 18), _Image.BILINEAR)
-            bm = ''.join('1' if v < 128 else '0' for v in list(tim.getdata()))
+            if _Image is not None:
+                try:
+                    tim = _Image.new('L', (len(crop[0]), len(crop)))
+                    tim.putdata([255 if c else 0 for row in crop for c in row])
+                    tim = tim.resize((14, 18), _Image.BILINEAR)
+                    bm = ''.join('1' if v < 128 else '0' for v in list(tim.getdata()))
+                except Exception:
+                    bm = Spider._resize_bilinear(crop, 14, 18)
+            else:
+                bm = Spider._resize_bilinear(crop, 14, 18)
             bms.append(bm)
         return bms
 
@@ -330,9 +542,7 @@ class Spider(Spider):
         return best
 
     def _ocr_pil(self, img_bytes):
-        """纯 PIL 模板匹配识别 4 位数字验证码，真机主力方案。"""
-        if _Image is None:
-            return ''
+        """模板匹配识别 4 位数字验证码。PIL 优先，无 PIL 走纯标准库 PNG 解码+双线性缩放（真机无需任何第三方库）。"""
         try:
             bms = self._binarize_seg(img_bytes)
             if len(bms) != 4:
@@ -340,7 +550,7 @@ class Spider(Spider):
             tpl = self._load_tpl()
             return ''.join(self._match_digit(bm, tpl) for bm in bms)
         except Exception as e:
-            self.log('PIL OCR异常', str(e)[:60])
+            self.log('OCR异常', str(e)[:60])
             return ''
 
     def _ocr_tesseract(self, img_bytes):
@@ -399,15 +609,36 @@ class Spider(Spider):
         return False
 
     def _get_bytes(self, url, referer=None, timeout=12):
-        s = self._get_session()
-        headers = {}
-        if referer:
-            headers["Referer"] = referer
+        h = self._mkheaders(referer)
+        # 1) requests session
+        if _requests is not None:
+            try:
+                r = self._get_session().get(url, headers=h, timeout=timeout)
+                if hasattr(r, "content"):
+                    return r.content
+            except Exception:
+                pass
+        # 2) 基类 fetch（真机）
+        if hasattr(self, "fetch"):
+            try:
+                r = None
+                try:
+                    r = self.fetch(url, headers=h, timeout=timeout)
+                except TypeError:
+                    r = self.fetch(url, headers=h)
+                if isinstance(r, bytes) and r:
+                    return r
+                if isinstance(r, str) and r:
+                    return r.encode("utf-8", "ignore")
+                if r is not None and hasattr(r, "content") and r.content:
+                    return r.content
+            except Exception:
+                pass
+        # 3) urllib + SSL豁免
         try:
-            r = s.get(url, headers=headers, timeout=timeout)
-            if hasattr(r, "content"):
-                return r.content
-            return r
+            import urllib.request as _ur2
+            req = _ur2.Request(url, headers=h)
+            return _ur2.urlopen(req, timeout=timeout, context=self._sslctx()).read()
         except Exception:
             return b""
 
@@ -965,11 +1196,18 @@ class Spider(Spider):
 
     # ---------------- 生命周期 ----------------
     def init(self, extend=""):
-        # 预热首页（无验证码），为首页/兜底准备数据
+        # 铁律：init 只做本地零网络装配。同步网络预热若超时会让实例异常，
+        # 被壳子永久缓存成空壳（真机全空的元凶之一）。首页数据由 homeVideoContent 自取。
         try:
-            self._get_home_html()
+            self._extend = json.loads(extend) if extend else {}
         except Exception:
-            pass
+            self._extend = {}
+        # 确保实例变量存在（真机可能不经 __init__ 直接调 init）
+        for k, v in (("_sess", None), ("_verify_ok", {}), ("_home_cache", None),
+                     ("_rss_cache", None), ("_cache_time", 0), ("_filters_cache", None),
+                     ("_pagecount_cache", {})):
+            if not hasattr(self, k):
+                setattr(self, k, v)
         return {}
 
     def destroy(self):
@@ -987,7 +1225,12 @@ import urllib.parse as _up
 class _StdSession(object):
     def __init__(self):
         self._cj = _cj.CookieJar()
-        self._opener = _ur.build_opener(_ur.HTTPCookieProcessor(self._cj))
+        try:
+            import ssl
+            ctx = ssl._create_unverified_context()  # 真机证书豁免
+            self._opener = _ur.build_opener(_ur.HTTPCookieProcessor(self._cj), _ur.HTTPSHandler(context=ctx))
+        except Exception:
+            self._opener = _ur.build_opener(_ur.HTTPCookieProcessor(self._cj))
 
     def get(self, url, headers=None, timeout=15):
         req = _ur.Request(url, headers=headers or {})
