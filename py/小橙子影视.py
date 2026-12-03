@@ -572,26 +572,141 @@ class Spider(Spider):
     # ---------- TVBox 契约接口 ----------
     def homeContent(self, filter=False):
         return {"class": CLASSES, "filters": FILTERS}
+
     def homeVideoContent(self):
-        return {"list": [
-            {"vod_id": "diag2ok", "vod_name": "DIAG2-OK 模块级+init+homeContent全过",
-             "vod_pic": "", "vod_remarks": "零网络秒回"},
-        ]}
+        # 首屏铁律：绝不能长时间联网卡住壳子渲染，否则真机"全空"。
+        # 快速通道：只试首个域名、免鉴权、2秒硬超时；任何异常/超时立刻返回，不阻塞。
+        videos = []
+        try:
+            params = {"cateId": HOME_RANK_ID, "page": 1, "pageSize": str(LIBRARY_PAGE_SIZE)}
+            body = self._payload(params)
+            for host in ([self._host] + GZ_HOSTS[:2]):
+                if not host:
+                    continue
+                try:
+                    status, text = self._post(host + "/App/NewDiscover/getList",
+                                              body, timeout=2, mini=True)
+                    obj = self._decode(json.loads(text))
+                    if isinstance(obj, dict) and obj.get('code') in (200, 0):
+                        videos = self._norm(self._rows(obj.get('data')))
+                        if videos:
+                            break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return {"list": videos}
 
     def categoryContent(self, tid, pg, filter, extend):
-        return {"list": [{"vod_id": "c", "vod_name": "DIAG2-分类正常", "vod_pic": "", "vod_remarks": str(tid)}], "page": 1, "pagecount": 1, "limit": 1, "total": 1}
-
-    def detailContent(self, ids):
-        return {"list": [{"vod_id": ids[0] if ids else "d", "vod_name": "DIAG2-详情正常", "vod_pic": "", "vod_content": "诊断", "vod_play_from": "诊断线", "vod_play_url": "第1集$http://example.com/1.m3u8"}]}
+        tid = str(tid)
+        page = int(pg) if str(pg).isdigit() else 1
+        extend = extend or {}
+        sub = str(extend.get('sub', '0') or '0')
+        params = {
+            "area": "0", "year": "0", "sort": "d_id",
+            "page": str(page), "pageSize": str(LIBRARY_PAGE_SIZE),
+            "tid": tid, "sub": sub,
+        }
+        data = self._call("/App/IndexList/indexList", params, need_auth=True)
+        videos = self._norm(self._rows(data))
+        total = int(data.get('total') or 0) if isinstance(data, dict) else 0
+        page_count = 100 if total > 0 else max(1, page)
+        return {
+            "list": videos, "page": page, "pagecount": page_count,
+            "limit": LIBRARY_PAGE_SIZE, "total": total or (page * LIBRARY_PAGE_SIZE),
+        }
 
     def searchContent(self, key, quick, pg="1"):
-        return {"list": [{"vod_id": "s", "vod_name": "DIAG2-搜索:" + str(key), "vod_pic": "", "vod_remarks": ""}]}
+        data = self._call("/App/Index/findMoreVod",
+                          {"keywords": str(key), "order_val": ""}, need_auth=True)
+        return {"list": self._norm(self._rows(data))}
+
+    def searchContentPage(self, key, quick, pg="1"):
+        return self.searchContent(key, quick, pg)
+
+    def detailContent(self, ids):
+        if not ids:
+            return {"list": []}
+        vid = str(ids[0])
+        # 详情元信息：从片库/search 结果里通常已带；这里用 Vurl/show 拿全剧集
+        data = self._call("/App/Resource/Vurl/show",
+                          {"vod_d_id": vid, "vurl_cloud_id": "2"}, need_auth=True)
+        eps = []
+        for i, e in enumerate(self._rows(data)):
+            if not isinstance(e, dict) or not e.get('id'):
+                continue
+            n = int(e.get('sort') or 0) or (i + 1)
+            title = e.get('title') or ("第%d集" % n)
+            pay = str(e.get('pay_playable')) == "0"
+            eps.append("%s%s$%s" % (("[VIP]" if pay else ""), title, e['id']))
+        if not eps:
+            # 电影（单集）：用自身 id 作为一条"播放"入口
+            eps = ["完整版$%s" % vid]
+        vod = {
+            "vod_id": vid,
+            "vod_name": "",
+            "vod_pic": "",
+            "vod_content": INTRO_PREFIX,
+            "vod_play_from": "瓜子元素",
+            "vod_play_url": "#".join(eps),
+        }
+        return {"list": [vod]}
 
     def playerContent(self, flag, id, vipFlags):
-        return {"parse": 0, "playUrl": "", "url": id, "header": ""}
+        vurl_id = str(id).replace("[VIP]", "")
+        lines = []
+        # 被标记设备会拿到推广片 -> 最多换 2 次设备
+        for attempt in range(3):
+            data = self._call("/App/Resource/Vod/vurlDetail",
+                              {"vurl_id": vurl_id}, need_auth=True)
+            ads = 0
+            got = []
+            for r in self._rows(data):
+                if not isinstance(r, dict):
+                    continue
+                u = str(r.get('url') or '')
+                if not u:
+                    continue
+                if _RE_AD.search(u):
+                    ads += 1
+                    continue
+                got.append((int(r.get('resolution') or 0), u))
+            if got:
+                got.sort(key=lambda x: -x[0])  # 最高清晰度优先
+                lines = [u for _, u in got]
+                break
+            if not ads or attempt >= 2:
+                break
+            self.log("命中推广片,换设备重试 %d" % (attempt + 1))
+            self._rotate_device()
+        url = lines[0] if lines else ""
+        header = {"User-Agent": "AppleCoreMedia/1.0.0.24A5390f (iPhone; U; CPU OS 27_0 like Mac OS X; zh_cn)",
+                  "Referer": ""}
+        return {"parse": 0, "playUrl": "", "url": url, "header": json.dumps(header)}
+
+    def localProxy(self, param):
+        try:
+            url = param.get("url", "") if isinstance(param, dict) else ""
+            if not url:
+                return [200, "image/jpeg", b"", ""]
+            import urllib.request as _ur4
+            import ssl as _ssl4
+            content = _ur4.urlopen(url, timeout=12,
+                                   context=_ssl4._create_unverified_context()).read()
+            return [200, "image/jpeg", content, ""]
+        except Exception:
+            return [200, "image/jpeg", b"", ""]
+
+    def isVideoFormat(self, url):
+        return ".m3u8" in url or ".mp4" in url or url.startswith("http")
+
+    def manualVideoCheck(self):
+        return False
 
     def destroy(self):
-        pass
+        self._session = None
+        self._token = ""
+
 
 if __name__ == "__main__":
     pass
