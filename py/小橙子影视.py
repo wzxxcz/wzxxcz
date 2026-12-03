@@ -264,55 +264,61 @@ LIBRARY_PAGE_SIZE = 30        # App 片库每页条数
 _RE_AD = re.compile(r'wanglaoshi|xn--fiqs8s|/hls2?/index\.m3u8', re.I)
 
 
-# ==================== 网络客户端（三级降级，照探针已验证实现） ====================
+# ==================== 基类/网络降级（严格对齐豆花骨架：优先继承壳子 Spider） ====================
+import sys
+sys.path.append('..')
+
 try:
-    import requests as _rq
-    try:
-        import urllib3
-        urllib3.disable_warnings()
-    except Exception:
-        pass
-
-    class _BaseSpider:
-        def __init__(self):
-            self._session = None
-
-        @property
-        def _sess(self):
-            if self._session is None:
-                self._session = _rq.Session()
-                self._session.verify = False
-                adapter = _rq.adapters.HTTPAdapter(
-                    pool_connections=10, pool_maxsize=10, max_retries=0)
-                self._session.mount('https://', adapter)
-                self._session.mount('http://', adapter)
-            return self._session
-
-        def fetch(self, url, headers=None, **kw):
-            timeout = kw.pop('timeout', 15)
-            r = self._sess.get(url, headers=headers, timeout=timeout, **kw)
-            r.encoding = 'utf-8'
-            return r
-
-        def log(self, *a, **kw):
-            try:
-                print("[guazi-api]", *a)
-            except Exception:
-                pass
-
-    Spider = _BaseSpider
+    from base.spider import Spider
 except ImportError:
-    import urllib.request as _ur
-    import ssl as _ssl
+    try:
+        import requests as _rq
+        try:
+            import urllib3
+            urllib3.disable_warnings()
+        except Exception:
+            pass
 
-    class _BaseSpider:
-        def log(self, *a, **kw):
-            try:
-                print("[guazi-api]", *a)
-            except Exception:
-                pass
+        class _BaseSpider:
+            def __init__(self):
+                self._session = None
 
-    Spider = _BaseSpider
+            @property
+            def _sess(self):
+                if self._session is None:
+                    self._session = _rq.Session()
+                    self._session.verify = False
+                    adapter = _rq.adapters.HTTPAdapter(
+                        pool_connections=10, pool_maxsize=10, max_retries=0)
+                    self._session.mount('https://', adapter)
+                    self._session.mount('http://', adapter)
+                return self._session
+
+            def fetch(self, url, headers=None, **kw):
+                timeout = kw.pop('timeout', 15)
+                r = self._sess.get(url, headers=headers, timeout=timeout, **kw)
+                r.encoding = 'utf-8'
+                return r
+
+            def log(self, *a, **kw):
+                try:
+                    print("[guazi-api]", *a)
+                except Exception:
+                    pass
+
+        Spider = _BaseSpider
+    except ImportError:
+        import urllib.request as _ur
+        import ssl as _ssl
+
+        class _BaseSpider:
+            def log(self, *a, **kw):
+                try:
+                    print("[guazi-api]", *a)
+                except Exception:
+                    pass
+
+        Spider = _BaseSpider
 
 
 class Spider(Spider):
