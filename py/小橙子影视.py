@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-瓜子影视 guaziys.net | TVBox Python 爬虫 
+瓜子影视 guaziys.net | TVBox Python 爬虫
 关键:
   - 代码骨架：try/except 降级、常量集中、正则集中、
     self.fetch/self.log、homeContent 静态秒回、完整生命周期方法。
@@ -180,10 +180,33 @@ class Spider(Spider):
             pass
 
     # ---------- 网络：照豆花 _fetch，统一走 self.fetch ----------
+    def _call_fetch(self, url, headers=None, timeout=None):
+        """兼容真机各版本 base.spider.fetch 的签名差异（筛选空白的根因修复）。
+        真机核心实现五花八门，常见三种：
+          1) fetch(self, url, headers=None, timeout=None)  —— 标准，带 timeout
+          2) fetch(self, url, headers=None)                 —— 不接受 timeout
+          3) fetch(self, url)                                —— 只收 url
+        原代码一律 self.fetch(url, headers=h, timeout=timeout) 调，遇到 2/3 直接 TypeError，
+        被 _fetch 的 try/except 静默吞掉返回空串 —— 真机筛选/翻页/详情全空白，沙箱却正常
+        （沙箱 mock 的 fetch 恰好带 timeout 形参，恰好掩盖了它）。
+        这里按"全参数 -> 仅 headers -> 仅 url"依次尝试，谁不报 TypeError 用谁，全部兼容。"""
+        last = None
+        for _try in (
+            lambda: self.fetch(url, headers=headers, timeout=timeout),
+            lambda: self.fetch(url, headers=headers),
+            lambda: self.fetch(url),
+        ):
+            try:
+                return _try()
+            except TypeError as _te:
+                last = _te
+                continue
+        raise last if last else Exception("fetch all signatures failed")
+
     def _fetch(self, url, timeout=30, headers=None):
         try:
             h = self._hdr(headers)
-            rsp = self.fetch(url, headers=h, timeout=timeout)
+            rsp = self._call_fetch(url, headers=h, timeout=timeout)
             self._grab_cookie(rsp)
             text = ""
             if hasattr(rsp, "text"):
@@ -200,7 +223,7 @@ class Spider(Spider):
     def _fetch_bytes(self, url, timeout=15, headers=None):
         try:
             h = self._hdr(headers)
-            rsp = self.fetch(url, headers=h, timeout=timeout)
+            rsp = self._call_fetch(url, headers=h, timeout=timeout)
             self._grab_cookie(rsp)
             if hasattr(rsp, "content"):
                 return rsp.content
@@ -990,10 +1013,19 @@ class Spider(Spider):
             if not url:
                 return [200, "image/jpeg", b"", ""]
             url = urllib.parse.unquote(url)
-            rsp = self.fetch(self._fix_url(url), headers={
+            rsp = self._call_fetch(self._fix_url(url), headers={
                 "User-Agent": UA, "Referer": self.site_url + "/"}, timeout=15)
-            content = rsp.content
-            ctype = rsp.headers.get("Content-Type", "image/jpeg")
+            # 兼容真机 fetch 返回 str/bytes/Response 三类
+            if hasattr(rsp, "content"):
+                content = rsp.content
+                hd = getattr(rsp, "headers", None) or {}
+                ctype = hd.get("Content-Type", "image/jpeg") if hasattr(hd, "get") else "image/jpeg"
+            elif isinstance(rsp, bytes):
+                content = rsp
+                ctype = "image/jpeg"
+            else:
+                content = str(rsp).encode("utf-8", "ignore") if rsp else b""
+                ctype = "image/jpeg"
             if not str(ctype).startswith("image/"):
                 ctype = "image/jpeg"
             return [200, ctype, content, ""]
