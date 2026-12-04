@@ -581,9 +581,10 @@ class Spider(Spider):
         return 1
 
     def _exact_total(self, extend, tid, page=1):
-        """二分探测任意筛选条件的精确 (pagecount, total)，带缓存。
-        改用无验证码的 label 接口探测（每页 12 条），不再依赖 show 路由验证码；
-        实测 label 二分总数与 show 完全一致（year2026=2913、class古装=3541）。"""
+        """探测任意筛选条件的精确 (pagecount, total)，带缓存。
+        用无验证码的 label 接口（每页12条）。为治"筛选很慢"——里程碑页并发探测：
+        一次性并发发多个指数页请求，快速夹逼末页区间，把串行20秒压到几秒；
+        并发不可用时自动降级串行。实测总数与 show 完全一致。"""
         key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted((extend or {}).items())))
         if key in self._pagecount_cache:
             return self._pagecount_cache[key]
@@ -593,12 +594,26 @@ class Spider(Spider):
             h = self._fetch(u, headers={"Referer": self.site_url + "/"})
             return len(self._extract_videos(h)) if h and not self._is_verify(h) else 0
 
-        lo, hi = max(1, page), 16
-        # 指数扩界找第一个空页（上限 8000 页，防死循环）
-        while hi <= 8000 and has(hi) > 0:
-            lo = hi
-            hi *= 2
-        # 二分找最后有数据的页
+        # 指数扩界：一次性并发探测里程碑页（1轮），找末页区间，请求数少又不慢
+        # 上限 8192 页×12≈10万条，覆盖任意分类/筛选；纯排序走 SITE_STATS 无需探测
+        milestones = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                vals = list(ex.map(has, milestones))
+            exres = dict(zip(milestones, vals))
+        except Exception:
+            exres = {n: has(n) for n in milestones}
+        lo, hi = max(1, page), None
+        for n in milestones:
+            if exres.get(n, 0) > 0:
+                lo = n
+            else:
+                hi = n
+                break
+        if hi is None:
+            hi = lo * 2
+        # 二分找最后有数据的页（串行，但区间已夹逼，只需 log2(hi-lo) 次）
         while lo + 1 < hi:
             mid = (lo + hi) // 2
             if has(mid) > 0:
@@ -767,10 +782,14 @@ class Spider(Spider):
         if not videos:
             videos = self._fallback_category(tid, page)
         # 无筛选：网站实测精确统计秒回；带筛选：label 二分探测精确总数（无验证码，缓存）。
-        if has_filter:
-            pagecount, total = self._exact_total(extend, tid, page)
-        elif str(tid) in SITE_STATS:
+        # 关键：排序(by)只改变顺序不改变影片数量——纯 by 筛选直接复用该分类 SITE_STATS，
+        # 避免 by=time 下 label 分页异常导致总数翻倍（实测 time 排序二分会虚高）。
+        real_filters = {k: v for k, v in extend.items() if k != "by" and v}
+        if not real_filters and str(tid) in SITE_STATS:
+            # 无实质筛选（空 或 仅排序）：秒回分类总数，无需探测
             pagecount, lastn, total = SITE_STATS[str(tid)]
+        elif real_filters:
+            pagecount, total = self._exact_total(extend, tid, page)
         else:
             pagecount, total = self._exact_total({}, tid, page)
         return {
