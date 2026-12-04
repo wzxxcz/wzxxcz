@@ -14,6 +14,15 @@ import sys
 import json
 import time
 import urllib.parse
+import io as _io
+
+# PIL 可选：真机常无 PIL，此时 _Image=None，验证码走纯标准库 PNG 解码兜底。
+# 关键：必须先定义 _Image，否则 _binarize_seg 里 `_Image is not None` 抛 NameError，
+# 真机无 tesseract 时验证码永远过不了（分类翻页/筛选全失败）。
+try:
+    from PIL import Image as _Image
+except Exception:
+    _Image = None
 
 sys.path.append('..')
 
@@ -64,45 +73,42 @@ DEFAULT_PIC = ""
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 PAGE_SIZE = 24
 
+# 与网站导航栏逐项对齐（首页除外）；福利 tid=28 按用户要求剔除。
+# 顺序严格照网站：电影 / 电视剧 / 综艺 / 动漫 / 短剧 / ai漫剧。
 CLASSES = [
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "电视剧"},
     {"type_id": "3", "type_name": "综艺"},
     {"type_id": "4", "type_name": "动漫"},
+    {"type_id": "21", "type_name": "短剧"},
+    {"type_id": "22", "type_name": "ai漫剧"},
 ]
 
-# 网站实测精确统计（模块级常量，照豆花常量集中风格）：
+# 网站实测精确统计（模块级常量，照豆花常量集中风格；2026-12-04 重新二分复核）：
 # tid -> (末页号, 末页片数, 精确总数)。末页不满 24，故不能用 pagecount*24。
-# 电影 2305*24+22=55342；电视剧 1362*24+17=32705；综艺 335*24+20=8060；动漫 592*24+13=14221
+# 电影 2305*24+23=55343；电视剧 1362*24+24=32712；综艺 335*24+21=8061；动漫 592*24+13=14221
 SITE_STATS = {
-    "1": (2306, 22, 55342),
-    "2": (1363, 17, 32705),
-    "3": (336, 20, 8060),
+    "1": (2306, 23, 55343),
+    "2": (1363, 24, 32712),
+    "3": (336, 21, 8061),
     "4": (593, 13, 14221),
+    # 新增两分类：源码二分实测（2026-12-04）——末页均不满24，必须用零头算
+    # 短剧：1806*24+11=43355
+    "21": (1807, 11, 43355),
+    # ai漫剧：783*24+7=18799
+    "22": (784, 7, 18799),
 }
 
-_YEARS = [{"n": "全部", "v": ""}] + \
-         [{"n": str(y), "v": str(y)} for y in range(2026, 2009, -1)]
-_FILT = {
-    "1": [{"n": "全部", "v": ""}, {"n": "剧情", "v": "剧情"}, {"n": "喜剧", "v": "喜剧"},
-          {"n": "动作", "v": "动作"}, {"n": "爱情", "v": "爱情"}, {"n": "科幻", "v": "科幻"},
-          {"n": "恐怖", "v": "恐怖"}, {"n": "悬疑", "v": "悬疑"}, {"n": "动画", "v": "动画"},
-          {"n": "冒险", "v": "冒险"}, {"n": "历史", "v": "历史"}, {"n": "战争", "v": "战争"},
-          {"n": "儿童", "v": "儿童"}, {"n": "经典", "v": "经典"}, {"n": "奇幻", "v": "奇幻"}],
-    "2": [{"n": "全部", "v": ""}, {"n": "国产剧", "v": "国产剧"}, {"n": "欧美剧", "v": "欧美剧"},
-          {"n": "日韩剧", "v": "日韩剧"}, {"n": "港台剧", "v": "港台剧"}, {"n": "剧集", "v": "剧集"}],
-    "3": [{"n": "全部", "v": ""}],
-    "4": [{"n": "全部", "v": ""}, {"n": "国产动漫", "v": "国产动漫"}, {"n": "动画", "v": "动画"},
-          {"n": "日本动漫", "v": "日本动漫"}],
+# 筛选维度（从网站真实筛选页提取，各分类地区/剧情/语言选项不同；照豆花常量集中）
+FILTERS = {
+    "1": [{"key":"area","name":"地区","value":[{"n":"全部","v":""},{"n":"大陆","v":"大陆"},{"n":"香港","v":"香港"},{"n":"台湾","v":"台湾"},{"n":"美国","v":"美国"},{"n":"法国","v":"法国"},{"n":"英国","v":"英国"},{"n":"日本","v":"日本"},{"n":"韩国","v":"韩国"},{"n":"德国","v":"德国"},{"n":"泰国","v":"泰国"},{"n":"印度","v":"印度"},{"n":"意大利","v":"意大利"},{"n":"西班牙","v":"西班牙"},{"n":"加拿大","v":"加拿大"},{"n":"其他","v":"其他"}]},{"key":"year","name":"年份","value":[{"n":"全部","v":""},{"n":"2026","v":"2026"},{"n":"2025","v":"2025"},{"n":"2024","v":"2024"},{"n":"2023","v":"2023"},{"n":"2022","v":"2022"},{"n":"2021","v":"2021"},{"n":"2020","v":"2020"},{"n":"2019","v":"2019"},{"n":"2018","v":"2018"},{"n":"2017","v":"2017"},{"n":"2016","v":"2016"},{"n":"2015","v":"2015"},{"n":"2014","v":"2014"},{"n":"2013","v":"2013"},{"n":"2012","v":"2012"},{"n":"2011","v":"2011"},{"n":"2010","v":"2010"}]},{"key":"class","name":"剧情","value":[{"n":"全部","v":""},{"n":"喜剧","v":"喜剧"},{"n":"爱情","v":"爱情"},{"n":"恐怖","v":"恐怖"},{"n":"动作","v":"动作"},{"n":"科幻","v":"科幻"},{"n":"剧情","v":"剧情"},{"n":"战争","v":"战争"},{"n":"警匪","v":"警匪"},{"n":"犯罪","v":"犯罪"},{"n":"动画","v":"动画"},{"n":"奇幻","v":"奇幻"},{"n":"武侠","v":"武侠"},{"n":"冒险","v":"冒险"},{"n":"枪战","v":"枪战"},{"n":"悬疑","v":"悬疑"},{"n":"惊悚","v":"惊悚"},{"n":"经典","v":"经典"},{"n":"青春","v":"青春"},{"n":"文艺","v":"文艺"},{"n":"微电影","v":"微电影"},{"n":"古装","v":"古装"},{"n":"历史","v":"历史"},{"n":"运动","v":"运动"},{"n":"农村","v":"农村"},{"n":"儿童","v":"儿童"},{"n":"网络电影","v":"网络电影"}]},{"key":"lang","name":"语言","value":[{"n":"全部","v":""},{"n":"国语","v":"国语"},{"n":"英语","v":"英语"},{"n":"粤语","v":"粤语"},{"n":"闽南语","v":"闽南语"},{"n":"韩语","v":"韩语"},{"n":"日语","v":"日语"},{"n":"法语","v":"法语"},{"n":"德语","v":"德语"},{"n":"其它","v":"其它"}]},{"key":"by","name":"排序","value":[{"n":"人气","v":""},{"n":"时间","v":"time"},{"n":"评分","v":"score"}]}],
+    "2": [{"key":"area","name":"地区","value":[{"n":"全部","v":""},{"n":"内地","v":"内地"},{"n":"韩国","v":"韩国"},{"n":"香港","v":"香港"},{"n":"台湾","v":"台湾"},{"n":"日本","v":"日本"},{"n":"美国","v":"美国"},{"n":"泰国","v":"泰国"},{"n":"英国","v":"英国"},{"n":"新加坡","v":"新加坡"},{"n":"其他","v":"其他"}]},{"key":"year","name":"年份","value":[{"n":"全部","v":""},{"n":"2026","v":"2026"},{"n":"2025","v":"2025"},{"n":"2024","v":"2024"},{"n":"2023","v":"2023"},{"n":"2022","v":"2022"},{"n":"2021","v":"2021"},{"n":"2020","v":"2020"},{"n":"2019","v":"2019"},{"n":"2018","v":"2018"},{"n":"2017","v":"2017"},{"n":"2016","v":"2016"},{"n":"2015","v":"2015"},{"n":"2014","v":"2014"},{"n":"2013","v":"2013"},{"n":"2012","v":"2012"},{"n":"2011","v":"2011"},{"n":"2010","v":"2010"}]},{"key":"class","name":"剧情","value":[{"n":"全部","v":""},{"n":"古装","v":"古装"},{"n":"战争","v":"战争"},{"n":"青春偶像","v":"青春偶像"},{"n":"喜剧","v":"喜剧"},{"n":"家庭","v":"家庭"},{"n":"犯罪","v":"犯罪"},{"n":"动作","v":"动作"},{"n":"奇幻","v":"奇幻"},{"n":"剧情","v":"剧情"},{"n":"历史","v":"历史"},{"n":"经典","v":"经典"},{"n":"乡村","v":"乡村"},{"n":"情景","v":"情景"},{"n":"商战","v":"商战"},{"n":"网剧","v":"网剧"},{"n":"其他","v":"其他"}]},{"key":"lang","name":"语言","value":[{"n":"全部","v":""},{"n":"国语","v":"国语"},{"n":"英语","v":"英语"},{"n":"粤语","v":"粤语"},{"n":"闽南语","v":"闽南语"},{"n":"韩语","v":"韩语"},{"n":"日语","v":"日语"},{"n":"其它","v":"其它"}]},{"key":"by","name":"排序","value":[{"n":"人气","v":""},{"n":"时间","v":"time"},{"n":"评分","v":"score"}]}],
+    "3": [{"key":"area","name":"地区","value":[{"n":"全部","v":""},{"n":"内地","v":"内地"},{"n":"港台","v":"港台"},{"n":"日韩","v":"日韩"},{"n":"欧美","v":"欧美"}]},{"key":"year","name":"年份","value":[{"n":"全部","v":""},{"n":"2026","v":"2026"},{"n":"2025","v":"2025"},{"n":"2024","v":"2024"},{"n":"2023","v":"2023"},{"n":"2022","v":"2022"},{"n":"2021","v":"2021"},{"n":"2020","v":"2020"},{"n":"2019","v":"2019"},{"n":"2018","v":"2018"},{"n":"2017","v":"2017"},{"n":"2016","v":"2016"},{"n":"2015","v":"2015"},{"n":"2014","v":"2014"},{"n":"2013","v":"2013"},{"n":"2012","v":"2012"},{"n":"2011","v":"2011"},{"n":"2010","v":"2010"}]},{"key":"class","name":"剧情","value":[{"n":"全部","v":""},{"n":"选秀","v":"选秀"},{"n":"情感","v":"情感"},{"n":"访谈","v":"访谈"},{"n":"播报","v":"播报"},{"n":"旅游","v":"旅游"},{"n":"音乐","v":"音乐"},{"n":"美食","v":"美食"},{"n":"纪实","v":"纪实"},{"n":"曲艺","v":"曲艺"},{"n":"生活","v":"生活"},{"n":"游戏互动","v":"游戏互动"},{"n":"财经","v":"财经"},{"n":"求职","v":"求职"}]},{"key":"lang","name":"语言","value":[{"n":"全部","v":""},{"n":"国语","v":"国语"},{"n":"英语","v":"英语"},{"n":"粤语","v":"粤语"},{"n":"闽南语","v":"闽南语"},{"n":"韩语","v":"韩语"},{"n":"日语","v":"日语"},{"n":"其它","v":"其它"}]},{"key":"by","name":"排序","value":[{"n":"人气","v":""},{"n":"时间","v":"time"},{"n":"评分","v":"score"}]}],
+    "4": [{"key":"area","name":"地区","value":[{"n":"全部","v":""},{"n":"国产","v":"国产"},{"n":"日本","v":"日本"},{"n":"欧美","v":"欧美"},{"n":"其他","v":"其他"}]},{"key":"year","name":"年份","value":[{"n":"全部","v":""},{"n":"2026","v":"2026"},{"n":"2025","v":"2025"},{"n":"2024","v":"2024"},{"n":"2023","v":"2023"},{"n":"2022","v":"2022"},{"n":"2021","v":"2021"},{"n":"2020","v":"2020"},{"n":"2019","v":"2019"},{"n":"2018","v":"2018"},{"n":"2017","v":"2017"},{"n":"2016","v":"2016"},{"n":"2015","v":"2015"},{"n":"2014","v":"2014"},{"n":"2013","v":"2013"},{"n":"2012","v":"2012"},{"n":"2011","v":"2011"},{"n":"2010","v":"2010"}]},{"key":"class","name":"剧情","value":[{"n":"全部","v":""},{"n":"情感","v":"情感"},{"n":"科幻","v":"科幻"},{"n":"热血","v":"热血"},{"n":"推理","v":"推理"},{"n":"搞笑","v":"搞笑"},{"n":"冒险","v":"冒险"},{"n":"萝莉","v":"萝莉"},{"n":"校园","v":"校园"},{"n":"动作","v":"动作"},{"n":"机战","v":"机战"},{"n":"运动","v":"运动"},{"n":"战争","v":"战争"},{"n":"少年","v":"少年"},{"n":"少女","v":"少女"},{"n":"社会","v":"社会"},{"n":"原创","v":"原创"},{"n":"亲子","v":"亲子"},{"n":"益智","v":"益智"},{"n":"励志","v":"励志"},{"n":"其他","v":"其他"}]},{"key":"lang","name":"语言","value":[{"n":"全部","v":""},{"n":"国语","v":"国语"},{"n":"英语","v":"英语"},{"n":"粤语","v":"粤语"},{"n":"闽南语","v":"闽南语"},{"n":"韩语","v":"韩语"},{"n":"日语","v":"日语"},{"n":"其它","v":"其它"}]},{"key":"by","name":"排序","value":[{"n":"人气","v":""},{"n":"时间","v":"time"},{"n":"评分","v":"score"}]}],
+    # 短剧 / ai漫剧：源码实测无筛选区（show 页无 地区/年份/剧情/语言/排序），置空
+    "21": [],
+    "22": [],
 }
-FILTERS = {}
-for _c in CLASSES:
-    _tid = _c["type_id"]
-    _row = []
-    if len(_FILT.get(_tid, [])) > 1:
-        _row.append({"key": "class", "name": "类型", "value": _FILT[_tid]})
-    _row.append({"key": "year", "name": "年份", "value": _YEARS})
-    FILTERS[_tid] = _row
 
 # ===================== 正则（集中定义，照豆花） =====================
 _RE_CARD = re.compile(r'<div class="myui-vodbox-content">([\s\S]*?)(?=<div class="myui-vodbox-content">|$)', re.S)
@@ -547,6 +553,41 @@ class Spider(Spider):
                 pass
         return 1
 
+    def _exact_total(self, extend, tid, page=1):
+        """二分探测任意筛选条件的精确 (pagecount, total)，带缓存。
+        网站筛选页只显示前5页按钮，必须二分找真实末页才能拿到精确数量。"""
+        key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted((extend or {}).items())))
+        if key in self._pagecount_cache:
+            return self._pagecount_cache[key]
+
+        def has(n):
+            u = self._build_category_url(tid, n, extend)
+            h = self._fetch(u, headers={"Referer": self.site_url + "/"})
+            if self._is_verify(h):
+                if not self._solve_verify("show", u):
+                    return 0
+                h = self._fetch(u, headers={"Referer": self.site_url + "/"})
+            return len(self._extract_videos(h)) if h and not self._is_verify(h) else 0
+
+        lo, hi = max(1, page), 24
+        # 指数扩界找第一个空页（上限 5000 页，防死循环）
+        while hi <= 5000 and has(hi) > 0:
+            lo = hi
+            hi *= 2
+        # 二分找最后有数据的页
+        while lo + 1 < hi:
+            mid = (lo + hi) // 2
+            if has(mid) > 0:
+                lo = mid
+            else:
+                hi = mid
+        lastn = has(lo) if lo >= 1 else 0
+        # total = (末页-1)*24 + 末页实际条数（末页不满24）
+        total = (lo - 1) * PAGE_SIZE + lastn
+        result = (max(1, lo), max(1, total))
+        self._pagecount_cache[key] = result
+        return result
+
     # ---------- 验证码：纯标准库位图识别（真机无需 PIL/tesseract）+ 兜底 ----------
     def _solve_verify(self, vtarget, page_url, try_count=60):
         if self._verify_ok.get(vtarget):
@@ -627,6 +668,10 @@ class Spider(Spider):
         if use_type:
             return self.site_url + "/index.php/vod/type/id/%s.html" % tid
         pre = ""
+        # 排序在最前：源码 /vod/show/by/{time|score}/id/{tid}.html（hits 是默认，留空）
+        by = (extend or {}).get("by", "")
+        if by and by != "hits":
+            pre += "by/%s/" % urllib.parse.quote(by)
         for k in ("area", "class"):
             v = (extend or {}).get(k, "")
             if v:
@@ -653,11 +698,24 @@ class Spider(Spider):
             if self._solve_verify("show", self.site_url + "/index.php/vod/show/id/%s.html" % tid):
                 html = self._fetch(url, headers={"Referer": self.site_url + "/"})
         videos = self._extract_videos(html) if html and not self._is_verify(html) else []
+        # 网站不支持多维叠加筛选：组合 URL 会返回空。逐个单维降级重试，保证"选后有影片"。
+        if not videos and has_filter and page == 1:
+            for k, v in extend.items():
+                if not v or v == "hits":
+                    continue
+                one_url = self._build_category_url(tid, page, {k: v})
+                one = self._fetch(one_url, headers={"Referer": self.site_url + "/"})
+                got = self._extract_videos(one) if one and not self._is_verify(one) else []
+                if got:
+                    videos = got
+                    break
         if not videos:
             videos = self._fallback_category(tid, page)
-        # 无筛选用网站实测精确统计（总数含末页零头）；带筛选才按页面页数估算。
+        # 无筛选：网站实测精确统计秒回；带筛选：二分探测精确总数（带缓存，保证与网站一致）。
         if not has_filter and str(tid) in SITE_STATS:
             pagecount, lastn, total = SITE_STATS[str(tid)]
+        elif has_filter:
+            pagecount, total = self._exact_total(extend, tid, page)
         else:
             pagecount = self._page_count(html) if html and not self._is_verify(html) else 1
             total = pagecount * PAGE_SIZE
@@ -697,9 +755,18 @@ class Spider(Spider):
         pm = re.search(r'class="myui-vodlist__thumb[^"]*"[^>]*>.*?<img[^>]*src="([^"]+)"', html, re.S)
         if pm:
             pic = self._fix_url(pm.group(1))
-        actor = pick(r'主演:</div>\s*(.*?)</div>')
-        director = pick(r'导演:</div>\s*(.*?)</div>')
-        desc = pick(r'简介[:：]\s*(?:<p>)?\s*(.*?)(?:</p>)?\s*</div>')
+        # 导演/主演/别名：真实源码 <div class="director"><div class="name">导演:</div>文本</div>
+        actor = pick(r'<div class="name">主演:</div>\s*([\s\S]*?)\s*</div>')
+        director = pick(r'<div class="name">导演:</div>\s*([\s\S]*?)\s*</div>')
+        alias = pick(r'<div class="name">别名:</div>\s*([\s\S]*?)\s*</div>')
+        # 简介：真实源码 wrapper_more_text 里的第一个 <div>（完整长文本，meta 是截断版不可用）
+        desc = ""
+        wm = re.search(r'class="wrapper_more_text"[^>]*>([\s\S]*?)</div>\s*</div>\s*</div>', html, re.S)
+        if wm:
+            dm = re.search(r'<div>([\s\S]*?)</div>', wm.group(1), re.S)
+            desc = self._clean(dm.group(1) if dm else wm.group(1))
+        if not desc:
+            desc = pick(r'简介[:：]\s*(?:<p>)?\s*(.*?)(?:</p>)?\s*</div>')
         if not desc:
             dm = re.search(r'<meta[^>]*name="description"[^>]*content="([^"]+)"', html)
             if dm:
@@ -726,10 +793,10 @@ class Spider(Spider):
             "vod_id": vid,
             "vod_name": name or vid,
             "vod_pic": pic,
-            "vod_remarks": pick(r'class="tag[^"]*"[^>]*>([^<]+)</div>'),
+            "vod_remarks": pick(r'<a class="tag"[^>]*>([^<]+)</a>'),
             "vod_actor": actor,
             "vod_director": director,
-            "vod_content": desc,
+            "vod_content": desc + (("　别名：" + alias) if alias and alias != "未知" else ""),
             "vod_play_from": "$$$".join(play_from_list),
             "vod_play_url": "$$$".join(play_url_list),
         }]}
