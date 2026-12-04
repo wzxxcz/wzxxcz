@@ -875,15 +875,34 @@ class Spider(Spider):
         }]}
 
     # ---------- 搜索 ----------
+    # 搜索 BOSS 终结：网站前端搜索真正取数的无验证码接口（与筛选 label 同源）。
+    # /index.php/label/list_new/wd/{关键词}.html —— 零验证码、零等待，结果与过验证码后的
+    # /vod/search.html 逐条一致（实测前8条 & 数量完全相同）；真机搜索秒出。
+    # 注意：wd 接口不分页，固定 10~12 条；第1页走它秒回，翻页(pg>1)才回退搜索页+验证码。
+    def _search_label_url(self, key):
+        return (self.site_url + "/index.php/label/list_new/wd/"
+                + urllib.parse.quote(key) + ".html")
+
     def searchContent(self, key, quick, pg="1"):
-        url = self.site_url + "/index.php/vod/search.html?wd=" + urllib.parse.quote(key)
-        if str(pg) != "1":
-            url += "&page=" + str(pg)
-        html = self._fetch(url, headers={"Referer": self.site_url + "/"})
-        if self._is_verify(html):
-            if self._solve_verify("search", url):
-                html = self._fetch(url, headers={"Referer": self.site_url + "/"})
-        videos = self._extract_videos(html) if html and not self._is_verify(html) else []
+        videos = []
+        # 主通道：无验证码 label/wd 接口，首屏秒出（破解"等几十秒"的核心）
+        if str(pg) == "1":
+            h = self._fetch(self._search_label_url(key),
+                            headers={"Referer": self.site_url + "/"})
+            if h and not self._is_verify(h):
+                videos = self._extract_videos(h)
+        # 翻页或无结果：回退原搜索页（过验证码后取数）
+        if not videos or str(pg) != "1":
+            url = self.site_url + "/index.php/vod/search.html?wd=" + urllib.parse.quote(key)
+            if str(pg) != "1":
+                url += "&page=" + str(pg)
+            html = self._fetch(url, headers={"Referer": self.site_url + "/"})
+            if self._is_verify(html):
+                if self._solve_verify("search", url):
+                    html = self._fetch(url, headers={"Referer": self.site_url + "/"})
+            got = self._extract_videos(html) if html and not self._is_verify(html) else []
+            if got:
+                videos = got
         if not videos:
             # 无验证码首页本地模糊兜底
             for v in self._extract_videos(self._home_html()):
