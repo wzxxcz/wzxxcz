@@ -619,7 +619,13 @@ class Spider(Spider):
         return {"list": videos}
 
     # ---------- 分类 ----------
-    def _build_category_url(self, tid, page, extend):
+    def _build_category_url(self, tid, page, extend, use_type=False):
+        # 站点有两套路由：
+        #   /vod/type/id/{tid}.html —— SEO 静态页，无验证码，但只有固定 24 条（伪分页）
+        #   /vod/show/id/{tid}/page/{N}.html —— 真分页，但必过图形验证码
+        # 无筛选首页走 type（真机零验证码必出数据），筛选/翻页走 show。
+        if use_type:
+            return self.site_url + "/index.php/vod/type/id/%s.html" % tid
         pre = ""
         for k in ("area", "class"):
             v = (extend or {}).get(k, "")
@@ -637,16 +643,19 @@ class Spider(Spider):
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if str(pg).isdigit() else 1
         extend = extend or {}
-        url = self._build_category_url(tid, page, extend)
+        has_filter = any(v for v in extend.values())
+        # 无筛选第1页走 type 静态页：真机零验证码、稳定出片（破解"这里什么都没有"）
+        use_type = (not has_filter and page == 1)
+        url = self._build_category_url(tid, page, extend, use_type=use_type)
         html = self._fetch(url, headers={"Referer": self.site_url + "/"})
-        if self._is_verify(html):
+        if not use_type and self._is_verify(html):
+            # 仅 show 路由（筛选/翻页）遇验证码才攻；type 页永不触发，避免真机卡首屏
             if self._solve_verify("show", self.site_url + "/index.php/vod/show/id/%s.html" % tid):
                 html = self._fetch(url, headers={"Referer": self.site_url + "/"})
         videos = self._extract_videos(html) if html and not self._is_verify(html) else []
         if not videos:
             videos = self._fallback_category(tid, page)
         # 无筛选用网站实测精确统计（总数含末页零头）；带筛选才按页面页数估算。
-        has_filter = any(v for v in extend.values())
         if not has_filter and str(tid) in SITE_STATS:
             pagecount, lastn, total = SITE_STATS[str(tid)]
         else:
