@@ -2,7 +2,7 @@
 """
 瓜子影视 guaziys.net | TVBox Python 爬虫 
 关键:
-  - try/except 降级、常量集中、正则集中、
+  - 代码骨架：try/except 降级、常量集中、正则集中、
     self.fetch/self.log、homeContent 静态秒回、完整生命周期方法。
   - 站点 MacCMS V10 + mizhiady 模板，服务端渲染；HOST = https://guaziys.net
   - 首页/详情/播放页直达无验证码；分类页/搜索页有图形验证码，精简识别 + 首页/RSS 兜底。
@@ -72,6 +72,9 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 DEFAULT_PIC = ""
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 PAGE_SIZE = 24
+# 网站前端 AJAX 用的 label/list_new 接口：无验证码、支持筛选、真分页，每页固定 12 条。
+# 这是 BOSS 老巢——筛选/翻页走它即可彻底绕开 show 路由的图形验证码。
+LABEL_PAGE_SIZE = 12
 
 # 与网站导航栏逐项对齐（首页除外）；福利 tid=28 按用户要求剔除。
 # 顺序严格照网站：电影 / 电视剧 / 综艺 / 动漫 / 短剧 / ai漫剧。
@@ -579,23 +582,20 @@ class Spider(Spider):
 
     def _exact_total(self, extend, tid, page=1):
         """二分探测任意筛选条件的精确 (pagecount, total)，带缓存。
-        网站筛选页只显示前5页按钮，必须二分找真实末页才能拿到精确数量。"""
+        改用无验证码的 label 接口探测（每页 12 条），不再依赖 show 路由验证码；
+        实测 label 二分总数与 show 完全一致（year2026=2913、class古装=3541）。"""
         key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted((extend or {}).items())))
         if key in self._pagecount_cache:
             return self._pagecount_cache[key]
 
         def has(n):
-            u = self._build_category_url(tid, n, extend)
+            u = self._build_label_url(tid, n, extend)
             h = self._fetch(u, headers={"Referer": self.site_url + "/"})
-            if self._is_verify(h):
-                if not self._solve_verify("show", u):
-                    return 0
-                h = self._fetch(u, headers={"Referer": self.site_url + "/"})
             return len(self._extract_videos(h)) if h and not self._is_verify(h) else 0
 
-        lo, hi = max(1, page), 24
-        # 指数扩界找第一个空页（上限 5000 页，防死循环）
-        while hi <= 5000 and has(hi) > 0:
+        lo, hi = max(1, page), 16
+        # 指数扩界找第一个空页（上限 8000 页，防死循环）
+        while hi <= 8000 and has(hi) > 0:
             lo = hi
             hi *= 2
         # 二分找最后有数据的页
@@ -606,9 +606,11 @@ class Spider(Spider):
             else:
                 hi = mid
         lastn = has(lo) if lo >= 1 else 0
-        # total = (末页-1)*24 + 末页实际条数（末页不满24）
-        total = (lo - 1) * PAGE_SIZE + lastn
-        result = (max(1, lo), max(1, total))
+        # total = (末页-1)*12 + 末页实际条数（label 每页 12 条）
+        total = (lo - 1) * LABEL_PAGE_SIZE + lastn
+        # pagecount 按客户端 limit=24 折算，保证翻页步调与展示一致
+        pagecount = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        result = (pagecount, max(1, total))
         self._pagecount_cache[key] = result
         return result
 
@@ -684,6 +686,22 @@ class Spider(Spider):
         return {"list": videos}
 
     # ---------- 分类 ----------
+    def _build_label_url(self, tid, page, extend):
+        """网站 AJAX 真实使用的无验证码筛选接口：/index.php/label/list_new/type_id/{tid}/...
+        实测支持 by/area/class/lang/year 全部筛选 + 真分页，每页 12 条，结果与 show 路由逐条一致。
+        注意：必须显式写 by（默认 hits），否则 label 默认按 time 排序，与网站筛选默认不一致。"""
+        e = extend or {}
+        url = self.site_url + "/index.php/label/list_new/type_id/%s" % tid
+        by = e.get("by") or "hits"  # 网站筛选默认按人气(hits)
+        url += "/by/%s" % urllib.parse.quote(by)
+        # area/class/year/lang 依次拼接（实测该顺序可用；多维叠加站点返回空，由调用方降级单维）
+        for k in ("area", "class", "year", "lang"):
+            v = e.get(k, "")
+            if v:
+                url += "/%s/%s" % (k, urllib.parse.quote(str(v)))
+        url += "/page/%d.html" % max(1, page)
+        return url
+
     def _build_category_url(self, tid, page, extend, use_type=False):
         # 站点有两套路由：
         #   /vod/type/id/{tid}.html —— SEO 静态页，无验证码，但只有固定 24 条（伪分页）
@@ -709,40 +727,52 @@ class Spider(Spider):
             url += "/page/%d" % page
         return url + ".html"
 
+    def _label_videos(self, tid, page, extend):
+        """走无验证码 label 接口取一页（12条）。"""
+        u = self._build_label_url(tid, page, extend)
+        h = self._fetch(u, headers={"Referer": self.site_url + "/"})
+        return self._extract_videos(h) if h and not self._is_verify(h) else []
+
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if str(pg).isdigit() else 1
         extend = extend or {}
         has_filter = any(v for v in extend.values())
-        # 无筛选第1页走 type 静态页：真机零验证码、稳定出片（破解"这里什么都没有"）
-        use_type = (not has_filter and page == 1)
-        url = self._build_category_url(tid, page, extend, use_type=use_type)
-        html = self._fetch(url, headers={"Referer": self.site_url + "/"})
-        if not use_type and self._is_verify(html):
-            # 仅 show 路由（筛选/翻页）遇验证码才攻；type 页永不触发，避免真机卡首屏
-            if self._solve_verify("show", self.site_url + "/index.php/vod/show/id/%s.html" % tid):
-                html = self._fetch(url, headers={"Referer": self.site_url + "/"})
-        videos = self._extract_videos(html) if html and not self._is_verify(html) else []
-        # 网站不支持多维叠加筛选：组合 URL 会返回空。逐个单维降级重试，保证"选后有影片"。
-        if not videos and has_filter and page == 1:
-            for k, v in extend.items():
-                if not v or v == "hits":
-                    continue
-                one_url = self._build_category_url(tid, page, {k: v})
-                one = self._fetch(one_url, headers={"Referer": self.site_url + "/"})
-                got = self._extract_videos(one) if one and not self._is_verify(one) else []
-                if got:
-                    videos = got
-                    break
+        videos = []
+        if has_filter:
+            # 筛选：走网站 AJAX 的 label 接口（无验证码，逐条与网站一致）。
+            # label 每页 12 条，客户端 limit=24：合并两页凑满 24，翻页步调一致。
+            videos = self._label_videos(tid, 2 * page - 1, extend)
+            videos += self._label_videos(tid, 2 * page, extend)
+            # 网站不支持多维叠加：组合返回空时逐单维降级，确保"选后有影片"。
+            if not videos:
+                for k, v in extend.items():
+                    if not v or v == "hits":
+                        continue
+                    got = self._label_videos(tid, 2 * page - 1, {k: v})
+                    if not got:
+                        got = self._label_videos(tid, 1, {k: v})
+                    if got:
+                        videos = got
+                        break
+        elif page == 1:
+            # 无筛选第 1 页走 type 静态页：真机零验证码、稳定出 24 条。
+            url = self._build_category_url(tid, page, {}, use_type=True)
+            html = self._fetch(url, headers={"Referer": self.site_url + "/"})
+            videos = self._extract_videos(html) if html and not self._is_verify(html) else []
+        else:
+            # 无筛选翻页：走 label（无验证码），每页 12 条合并成 24。
+            videos = self._label_videos(tid, 2 * page - 1, {})
+            videos += self._label_videos(tid, 2 * page, {})
+
         if not videos:
             videos = self._fallback_category(tid, page)
-        # 无筛选：网站实测精确统计秒回；带筛选：二分探测精确总数（带缓存，保证与网站一致）。
-        if not has_filter and str(tid) in SITE_STATS:
-            pagecount, lastn, total = SITE_STATS[str(tid)]
-        elif has_filter:
+        # 无筛选：网站实测精确统计秒回；带筛选：label 二分探测精确总数（无验证码，缓存）。
+        if has_filter:
             pagecount, total = self._exact_total(extend, tid, page)
+        elif str(tid) in SITE_STATS:
+            pagecount, lastn, total = SITE_STATS[str(tid)]
         else:
-            pagecount = self._page_count(html) if html and not self._is_verify(html) else 1
-            total = pagecount * PAGE_SIZE
+            pagecount, total = self._exact_total({}, tid, page)
         return {
             "list": videos, "page": page, "pagecount": max(1, pagecount),
             "limit": PAGE_SIZE, "total": total,
