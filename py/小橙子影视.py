@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-瓜子影视 guaziys.net | TVBox Python 爬虫
+瓜子影视 guaziys.net | TVBox Python 爬虫 
 关键:
   - 代码骨架：try/except 降级、常量集中、正则集中、
     self.fetch/self.log、homeContent 静态秒回、完整生命周期方法。
@@ -150,6 +150,12 @@ class Spider(Spider):
         self._home_cache = None
         self._cache_time = 0
         self._pagecount_cache = {}
+        self._probe_pending = set()   # 后台正在精确探测的筛选条件，避免重复起线程
+        # 首屏总数策略（用户 2026-12-05 明确要求"宁可等也要精确"）：
+        #   True  = 筛选时同步二分探测 label 末页，首屏即精确总数（并发加速，几秒~十几秒）；
+        #   False = 秒出模式，先用 SITE_STATS 上界，后台线程探测精确值，下次同条件才精确。
+        # 网站任何无验证码页面都不公开筛选总数，故"秒出+首屏精确"不可兼得，只能二选一。
+        self.sync_exact = True
         # 验证码绑定 PHPSESSID：真机基类 fetch 每次新连接、不保持 cookie，
         # 必须手动捕获 Set-Cookie 并在后续每个请求显式带上，否则筛选/翻页永远过不了验证码。
         self._phpsessid = ""
@@ -652,6 +658,32 @@ class Spider(Spider):
         self._pagecount_cache[key] = result
         return result
 
+    def _spawn_probe(self, extend, tid, page, key):
+        """后台线程精确探测筛选总数，探测完写入缓存（BOSS 终结：筛选秒回不阻塞）。
+        首次筛选先用 SITE_STATS 上界秒回，后台算好精确值，用户翻到时已是精确总数。
+        真机线程不可用时静默降级——筛选仍秒出，只是 total 保持上界，不影响看片。"""
+        def _worker():
+            try:
+                pc, total = self._exact_total(extend, tid, page)
+                self._pagecount_cache[key] = (pc, total)
+            except Exception:
+                pass
+            finally:
+                try:
+                    self._probe_pending.discard(key)
+                except Exception:
+                    pass
+        try:
+            import threading
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+        except Exception:
+            # 真机无 threading：放弃后台探测，保持上界值（不影响看片）
+            try:
+                self._probe_pending.discard(key)
+            except Exception:
+                pass
+
     # ---------- 验证码：纯标准库位图识别（真机无需 PIL/tesseract）+ 兜底 ----------
     def _solve_verify(self, vtarget, page_url, try_count=60):
         if self._verify_ok.get(vtarget):
@@ -771,16 +803,27 @@ class Spider(Spider):
         h = self._fetch(u, headers={"Referer": self.site_url + "/"})
         return self._extract_videos(h) if h and not self._is_verify(h) else []
 
+    def _label_videos_2page(self, tid, p1, p2, extend):
+        """并发取 label 相邻两页（12+12=24），省一次串行 RTT。"""
+        try:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=2) as ex:
+                f1 = ex.submit(self._label_videos, tid, p1, extend)
+                f2 = ex.submit(self._label_videos, tid, p2, extend)
+                return f1.result() + f2.result()
+        except Exception:
+            return self._label_videos(tid, p1, extend) + self._label_videos(tid, p2, extend)
+
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if str(pg).isdigit() else 1
         extend = extend or {}
         has_filter = any(v for v in extend.values())
         videos = []
+        eff_extend = dict(extend)  # 实际生效的筛选条件（多维判空降级后会被改写）
         if has_filter:
             # 筛选：走网站 AJAX 的 label 接口（无验证码，逐条与网站一致）。
             # label 每页 12 条，客户端 limit=24：合并两页凑满 24，翻页步调一致。
-            videos = self._label_videos(tid, 2 * page - 1, extend)
-            videos += self._label_videos(tid, 2 * page, extend)
+            videos = self._label_videos_2page(tid, 2 * page - 1, 2 * page, extend)
             # 网站不支持多维叠加：组合返回空时逐单维降级，确保"选后有影片"。
             if not videos:
                 for k, v in extend.items():
@@ -791,6 +834,7 @@ class Spider(Spider):
                         got = self._label_videos(tid, 1, {k: v})
                     if got:
                         videos = got
+                        eff_extend = {k: v}  # 探测条件跟着降级，避免多维空集把 total 算成 0
                         break
         elif page == 1:
             # 无筛选第 1 页走 type 静态页：真机零验证码、稳定出 24 条。
@@ -799,8 +843,7 @@ class Spider(Spider):
             videos = self._extract_videos(html) if html and not self._is_verify(html) else []
         else:
             # 无筛选翻页：走 label（无验证码），每页 12 条合并成 24。
-            videos = self._label_videos(tid, 2 * page - 1, {})
-            videos += self._label_videos(tid, 2 * page, {})
+            videos = self._label_videos_2page(tid, 2 * page - 1, 2 * page, {})
 
         if not videos:
             videos = self._fallback_category(tid, page)
@@ -811,10 +854,32 @@ class Spider(Spider):
         if not real_filters and str(tid) in SITE_STATS:
             # 无实质筛选（空 或 仅排序）：秒回分类总数，无需探测
             pagecount, lastn, total = SITE_STATS[str(tid)]
-        elif real_filters:
-            pagecount, total = self._exact_total(extend, tid, page)
+        elif not has_filter:
+            # 无筛选翻页也走这里：秒回分类总数
+            pagecount, lastn, total = SITE_STATS.get(str(tid), (1, 24, 24))
         else:
-            pagecount, total = self._exact_total({}, tid, page)
+            # === 首屏精确（用户要求）：同步二分探测 label 末页 ===
+            # 实测：label 无验证码，连发 67 次请求零次触发验证码；"慢才出 BOSS"的锅
+            # 在 show 验证码页，不在 label 探测。故同步探测不会招来验证码，只是首次多等几秒。
+            # 缓存命中则秒回；未命中则同步算精确值并写入缓存，同一筛选条件后续翻页全部精确。
+            key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted(eff_extend.items())))
+            if key in self._pagecount_cache:
+                pagecount, total = self._pagecount_cache[key]
+            elif self.sync_exact:
+                # 精确优先：阻塞探测，首屏即返回真实 total/pagecount
+                try:
+                    pagecount, total = self._exact_total(eff_extend, tid, page)
+                except Exception:
+                    # 探测异常兜底上界，不影响出片
+                    pc0, lastn0, total0 = SITE_STATS.get(str(tid), (1, 24, 24))
+                    pagecount, total = pc0, total0
+            else:
+                # 秒出模式（开关关闭时）：上界先回 + 后台探测，下次同条件才精确
+                pc0, lastn0, total0 = SITE_STATS.get(str(tid), (1, 24, 24))
+                pagecount, total = pc0, total0
+                if key not in self._probe_pending:
+                    self._probe_pending.add(key)
+                    self._spawn_probe(eff_extend, tid, page, key)
         return {
             "list": videos, "page": page, "pagecount": max(1, pagecount),
             "limit": PAGE_SIZE, "total": total,
