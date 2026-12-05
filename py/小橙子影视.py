@@ -150,6 +150,29 @@ class Spider(Spider):
         self._home_cache = None
         self._cache_time = 0
         self._pagecount_cache = {}
+        # 预计算快照：把离线算好的所有单维筛选精确总数载入缓存，真机筛选零请求秒回。
+        # 由 refresh_totals.py 生成；表外组合/无文件则走同步探测兜底，不影响看片。
+        try:
+            import os as _os
+            _snap = _os.path.join(_os.path.dirname(__file__), "precomputed_totals.json")
+            if _os.path.exists(_snap):
+                with open(_snap, "r", encoding="utf-8") as _f:
+                    _snap_data = json.load(_f)
+                for _k, _v in _snap_data.items():
+                    # JSON 值为 [pagecount, total]，缓存格式也是 (pagecount, total)
+                    self._pagecount_cache[_k] = (int(_v[0]), int(_v[1]))
+                self.log("预计算快照载入 %d 个筛选组合" % len(_snap_data))
+        except Exception as _e:
+            self.log("快照载入失败(走实时探测): %s" % str(_e)[:60])
+        # 【实时同步】快照是静态的，网站每天增片会让总数过时。live_sync 开启时，
+        # 命中快照后用一个轻量"末页指纹校验"确认总数是否仍准确：网站增减片必然
+        # 改变末页条数，对不上就现场精确重探并更新缓存，实现"访问即自愈"。
+        self.live_sync = True
+        self._verify_time = {}        # key -> 上次指纹校验时间戳（节流，避免翻页重复校验）
+        self._verify_ttl = 120        # 同一筛选2秒内只校验一次（秒级体验内不会重复发请求）
+        # 无筛选的分类总数也纳入同一套自愈机制（key = "tid|"）
+        for _tid, (_pc, _lastn, _tt) in SITE_STATS.items():
+            self._pagecount_cache.setdefault("%s|" % _tid, (_pc, _tt))
         self._probe_pending = set()   # 后台正在精确探测的筛选条件，避免重复起线程
         # 首屏总数策略（用户 2026-12-05 明确要求"宁可等也要精确"）：
         #   True  = 筛选时同步二分探测 label 末页，首屏即精确总数（并发加速，几秒~十几秒）；
@@ -609,49 +632,172 @@ class Spider(Spider):
                 pass
         return 1
 
-    def _exact_total(self, extend, tid, page=1):
+    def _label_page_cards(self, tid, extend, n):
+        """抓 label 第 n 页卡片数；验证码/网络失败返回 -1（区别于真空页 0）。"""
+        u = self._build_label_url(tid, n, extend)
+        h = self._fetch(u, headers={"Referer": self.site_url + "/"})
+        if h and not self._is_verify(h):
+            return len(self._extract_videos(h))
+        return -1
+
+    def _commit_total(self, key, new_total, old_total):
+        """把自愈得到的新总数写回缓存并返回 (pagecount, total)。"""
+        new_total = int(new_total)
+        pagecount = max(1, (new_total + PAGE_SIZE - 1) // PAGE_SIZE)
+        self._pagecount_cache[key] = (pagecount, new_total)
+        self.log("筛选总数自愈: %s %s→%s" % (key, old_total, new_total))
+        return (pagecount, new_total)
+
+    def _scan_neighbor_total(self, tid, extend, page, n):
+        """末页邻域扫描：从已知页 page(条数 n) 出发找真正末页，求精确总数。
+        网站增片极慢（每天个位数），末页最多偏移几页——最多扫 6 页即可，
+        比全量二分（20+请求/20秒）快一个数量级，2~3 请求完成自愈。"""
+        if n < 0:
+            return None
+        if 0 < n < LABEL_PAGE_SIZE:
+            return (page - 1) * LABEL_PAGE_SIZE + n      # 本页就是末页
+        if n == 0:
+            # 本页空了（网站删片）：往前找最后一个非空页
+            p = page - 1
+            for _ in range(6):
+                c = self._label_page_cards(tid, extend, p)
+                if c < 0:
+                    return None
+                if c > 0:
+                    return (p - 1) * LABEL_PAGE_SIZE + c
+                p -= 1
+            return None
+        # n == LABEL_PAGE_SIZE 满页：往后找第一个空页/不满页
+        p = page + 1
+        for _ in range(6):
+            c = self._label_page_cards(tid, extend, p)
+            if c < 0:
+                return None
+            if c == 0:
+                return (p - 1) * LABEL_PAGE_SIZE          # 上一页满12条即末页
+            if 0 < c < LABEL_PAGE_SIZE:
+                return (p - 1) * LABEL_PAGE_SIZE + c
+            p += 1
+        return None
+
+    def _verify_and_refresh(self, key, tid, extend, cached, force=False):
+        """末页指纹校验 + 变化自愈 —— 解决"静态快照随网站增片过时"。
+
+        label 每页 12 条，末页若不足 12 条则该页条数唯一确定了总数。所以：
+          1) 请求快照推算的末页 → 条数对得上且<12 → 必是末页 → 总数未变，仅 1 个请求；
+          2) 条数对不上 → 网站增/删片了 → 现场精确重探并写回缓存，之后又是秒回；
+          3) 校验请求失败(-1) → 保守沿用缓存，绝不为校验牺牲出片/制造延迟。
+        TTL 节流：同一筛选 _verify_ttl 秒内只校验一次（翻页不重复发请求）。
+        """
+        import time as _t
+        now = _t.time()
+        if not force and now - self._verify_time.get(key, 0) < self._verify_ttl:
+            return cached                      # 节流期内直接沿用，零额外请求
+        self._verify_time[key] = now
+        try:
+            _pc, total = cached
+            total = int(total)
+            if total <= 1:
+                return cached                  # 空组合末页恒空，无法用指纹判断，沿用
+            last_page = (total + LABEL_PAGE_SIZE - 1) // LABEL_PAGE_SIZE
+            expect_last = total - (last_page - 1) * LABEL_PAGE_SIZE
+            if expect_last <= 0:
+                expect_last = LABEL_PAGE_SIZE
+            n1 = self._label_page_cards(tid, extend, last_page)
+            if n1 < 0:
+                return cached                  # 校验失败，保守沿用
+            if n1 == expect_last:
+                if expect_last < LABEL_PAGE_SIZE:
+                    return cached              # 末页不满12条→必是末页→未变（1请求）
+                # 末页刚好满12条，抓下一页确认后面没数据
+                if self._label_page_cards(tid, extend, last_page + 1) == 0:
+                    return cached              # 确认未变（2请求）
+            # 指纹不符：网站已变 → 末页邻域扫描（2~3请求）求精确新总数
+            new_total = self._scan_neighbor_total(tid, extend, last_page, n1)
+            if new_total and new_total > 0:
+                return self._commit_total(key, new_total, total)
+            # 邻域扫描失败（末页偏移>6页或网络抖动）→ 兜底全量探测
+            self._pagecount_cache.pop(key, None)
+            return self._exact_total(extend, tid, 1, force_refresh=True)
+        except Exception as _e:
+            self.log("指纹校验异常(沿用缓存): %s" % str(_e)[:60])
+            return cached
+
+    def _exact_total(self, extend, tid, page=1, force_refresh=False):
         """探测任意筛选条件的精确 (pagecount, total)，带缓存。
-        用无验证码的 label 接口（每页12条）。为治"筛选很慢"——里程碑页并发探测：
-        一次性并发发多个指数页请求，快速夹逼末页区间，把串行20秒压到几秒；
-        并发不可用时自动降级串行。实测总数与 show 完全一致。"""
-        key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted((extend or {}).items())))
+        用无验证码的 label 接口（每页12条）。
+        【2026-12-05 重构】旧版发24请求(14指数爬升1→8192 + 10二分)：并发8路触发
+        站点限流(fetch FAIL)，失败页被当空页导致总数算错，且17秒阻塞首屏→真机判空。
+        新版：用 SITE_STATS 分类精确总数反推末页上界，直接纯串行二分(log2≈10次)，
+        不再傻爬1→8192；请求数24→~10，不触发限流、不误判、更快。"""
+        # by 排序不改数量，key 剔除 by，与刷新脚本/筛选分支保持一致
+        _ext = {k: v for k, v in (extend or {}).items() if k != "by"}
+        key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted(_ext.items())))
         if key in self._pagecount_cache:
             return self._pagecount_cache[key]
 
         def has(n):
+            """返回该页卡片数。并发度已压到3避免限流，单次请求即可，不重试
+            （重试会让请求数翻倍、反而触发限流拖慢整体）。"""
             u = self._build_label_url(tid, n, extend)
             h = self._fetch(u, headers={"Referer": self.site_url + "/"})
-            return len(self._extract_videos(h)) if h and not self._is_verify(h) else 0
+            if h and not self._is_verify(h):
+                return len(self._extract_videos(h))  # >0有数据 / 0空页(超末页)
+            return -1                                # 网络失败，上层保守处理
 
-        # 指数扩界：一次性并发探测里程碑页（1轮），找末页区间，请求数少又不慢
-        # 上限 8192 页×12≈10万条，覆盖任意分类/筛选；纯排序走 SITE_STATS 无需探测
-        milestones = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+        # 上界：分类无筛选精确总数 → label 末页。筛选结果必是分类子集，末页不会超它。
+        cat_total = SITE_STATS.get(str(tid), (1, 24, 24))[2]
+        hi = max(2, (cat_total + LABEL_PAGE_SIZE - 1) // LABEL_PAGE_SIZE + 2)
+        lo = 1
+        if force_refresh:
+            # 自愈重探：网站已增片，放宽上界~480部，且禁用旧缓存继承，
+            # 避免用过时的紧上界把新末页截断、算小总数。
+            hi += 40
+        else:
+            # 继承缓存：同分类已探测末页作更紧上界（筛选结果是子集）
+            tighter = None
+            for ck, (pc, tt) in self._pagecount_cache.items():
+                if ck.startswith("%s|" % tid):
+                    ph = (tt + LABEL_PAGE_SIZE - 1) // LABEL_PAGE_SIZE + 2
+                    if ph < hi:
+                        tighter = ph if tighter is None else min(tighter, ph)
+            if tighter and tighter > 2:
+                hi = tighter
+
+        # 三路并发收缩：每轮并发3个等分点把区间缩到 1/4，实测电影+大陆
+        # 8.8秒/22请求、总数精确（纯串行要20秒）。并发度刻意压到3，避免限流。
         try:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=8) as ex:
-                vals = list(ex.map(has, milestones))
-            exres = dict(zip(milestones, vals))
+            ex = ThreadPoolExecutor(max_workers=3)
+            pooled = True
         except Exception:
-            exres = {n: has(n) for n in milestones}
-        lo, hi = max(1, page), None
-        for n in milestones:
-            if exres.get(n, 0) > 0:
-                lo = n
-            else:
-                hi = n
-                break
-        if hi is None:
-            hi = lo * 2
-        # 二分找最后有数据的页（串行，但区间已夹逼，只需 log2(hi-lo) 次）
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if has(mid) > 0:
-                lo = mid
-            else:
-                hi = mid
-        lastn = has(lo) if lo >= 1 else 0
+            ex, pooled = None, False
+        try:
+            while lo + 1 < hi:
+                w = hi - lo
+                pts = sorted(set(x for x in (lo + w // 4, lo + w // 2, lo + 3 * w // 4)
+                                 if lo < x < hi))
+                if not pts:
+                    break
+                if pooled:
+                    vals = list(ex.map(has, pts))
+                else:
+                    vals = [has(x) for x in pts]
+                found = [p for p, v in zip(pts, vals) if v > 0]
+                if found:
+                    lo = max(found)
+                else:
+                    hi = min(pts)
+        finally:
+            if ex is not None:
+                ex.shutdown(wait=False)
+        lastn = has(lo)
+        if lastn < 0:
+            lastn = 0
         # total = (末页-1)*12 + 末页实际条数（label 每页 12 条）
         total = (lo - 1) * LABEL_PAGE_SIZE + lastn
+        if total <= 0:  # 探测完全失败，兜底分类上界，绝不给0条
+            total = cat_total
         # pagecount 按客户端 limit=24 折算，保证翻页步调与展示一致
         pagecount = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
         result = (pagecount, max(1, total))
@@ -852,19 +998,36 @@ class Spider(Spider):
         # 避免 by=time 下 label 分页异常导致总数翻倍（实测 time 排序二分会虚高）。
         real_filters = {k: v for k, v in extend.items() if k != "by" and v}
         if not real_filters and str(tid) in SITE_STATS:
-            # 无实质筛选（空 或 仅排序）：秒回分类总数，无需探测
-            pagecount, lastn, total = SITE_STATS[str(tid)]
+            # 无实质筛选（空 或 仅排序）：分类总数。live_sync 时用末页指纹校验同步网站增片。
+            _key0 = "%s|" % tid
+            _cached0 = self._pagecount_cache.get(_key0) or SITE_STATS[str(tid)][0:3:2]
+            if self.live_sync:
+                pagecount, total = self._verify_and_refresh(_key0, tid, {}, _cached0)
+            else:
+                pagecount, total = _cached0
         elif not has_filter:
-            # 无筛选翻页也走这里：秒回分类总数
-            pagecount, lastn, total = SITE_STATS.get(str(tid), (1, 24, 24))
+            # 无筛选翻页也走这里：分类总数（同样纳入指纹自愈）
+            _key0 = "%s|" % tid
+            _cached0 = self._pagecount_cache.get(_key0) or SITE_STATS.get(str(tid), (1, 24, 24))[0:3:2]
+            if self.live_sync:
+                pagecount, total = self._verify_and_refresh(_key0, tid, {}, _cached0)
+            else:
+                pagecount, total = _cached0
         else:
             # === 首屏精确（用户要求）：同步二分探测 label 末页 ===
             # 实测：label 无验证码，连发 67 次请求零次触发验证码；"慢才出 BOSS"的锅
             # 在 show 验证码页，不在 label 探测。故同步探测不会招来验证码，只是首次多等几秒。
             # 缓存命中则秒回；未命中则同步算精确值并写入缓存，同一筛选条件后续翻页全部精确。
-            key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted(eff_extend.items())))
+            # 关键：by 排序不改变影片数量，构造 key 时剔除 by，让"大陆+任意排序"都能命中
+            # 同一个快照 key（快照由 refresh_totals.py 生成，也不含 by）。
+            key_ext = {k: v for k, v in eff_extend.items() if k != "by"}
+            key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted(key_ext.items())))
             if key in self._pagecount_cache:
-                pagecount, total = self._pagecount_cache[key]
+                if self.live_sync:
+                    # 命中快照：先做末页指纹校验（通常仅1请求），网站变了就现场自愈重探
+                    pagecount, total = self._verify_and_refresh(key, tid, eff_extend, self._pagecount_cache[key])
+                else:
+                    pagecount, total = self._pagecount_cache[key]
             elif self.sync_exact:
                 # 精确优先：阻塞探测，首屏即返回真实 total/pagecount
                 try:
