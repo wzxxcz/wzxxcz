@@ -4261,19 +4261,6 @@
             }
         },
         {
-            "key": "王子",
-            "name": "🤴王子影视",
-            "type": 3,
-            "api": "csp_AppGet",
-            "searchable": 1,
-            "changeable": 1,
-            "ext": {
-                "url": "https://app.95112475.xyz",
-                "dataKey": "5a9w6x58dsq6z3a6",
-                "dataIv": "5a9w6x58dsq6z3a6"
-            }
-        },
-        {
             "key": "黄瓜影视",
             "name": "🥒黄瓜影视",
             "type": 3,
