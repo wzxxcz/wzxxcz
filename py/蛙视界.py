@@ -65,12 +65,15 @@ DEFAULT_PIC = HOST + "/template/naifei/images/load.gif"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 # 主分类（剔除午夜场 tid=91 及其成人子分类）
+# 短剧 tid=132 为网站导航入口（含 133/134/135/136/137/139 子分类），
+# 与网站一致予以保留；注意网站短剧页当前无数据（内容以"AI漫剧"形式混在国产剧里）。
 CLASSES = [
     {"type_id": "20", "type_name": "电影"},
     {"type_id": "21", "type_name": "电视剧"},
     {"type_id": "22", "type_name": "综艺"},
     {"type_id": "23", "type_name": "动漫"},
     {"type_id": "24", "type_name": "纪录片"},
+    {"type_id": "132", "type_name": "短剧"},
 ]
 
 # 筛选维度 —— 与网站 show 页筛选区一致
@@ -102,9 +105,9 @@ _CLASS_MAP = {
     "20": ["喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪", "犯罪",
            "动画", "奇幻", "武侠", "冒险", "枪战", "悬疑", "惊悚", "经典", "青春",
            "文艺", "微电影", "古装", "历史", "运动", "农村"],
-    "21": ["喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪", "犯罪",
-           "奇幻", "武侠", "冒险", "悬疑", "惊悚", "经典", "青春", "文艺", "古装",
-           "历史", "运动", "农村"],
+    "21": ["偶像", "爱情", "古装", "玄幻", "谋略", "都市", "科幻", "军旅", "喜剧",
+           "武侠", "罪案", "青春", "家庭", "战争", "悬疑", "穿越", "宫廷", "神话",
+           "暗战", "警匪", "动作"],
     "22": ["搞笑", "恋爱", "真人秀", "脱口秀", "音乐", "竞技", "生活", "美食",
            "旅行", "文化", "游戏", "情感"],
     "23": ["搞笑", "热血", "冒险", "奇幻", "科幻", "动作", "儿童", "悬疑",
@@ -112,12 +115,30 @@ _CLASS_MAP = {
     "24": ["自然", "人文", "历史", "科技", "美食", "地理", "动物", "社会"],
 }
 
+# 电视剧/短剧的"分类"子维度（网站是独立 vodtype，非 class 参数）
+# key=subtype，值=子分类 tid，categoryContent 里据此替换请求 tid。
+_SUBTYPE_MAP = {
+    "21": [{"n": "国产剧", "v": "44"}, {"n": "港剧", "v": "45"},
+           {"n": "台剧", "v": "46"}, {"n": "日剧", "v": "47"},
+           {"n": "韩剧", "v": "48"}, {"n": "泰剧", "v": "49"},
+           {"n": "欧美剧", "v": "50"}, {"n": "其他剧", "v": "52"},
+           {"n": "逆袭短剧", "v": "134"}, {"n": "强者短剧", "v": "133"},
+           {"n": "神豪短剧", "v": "135"}, {"n": "重生短剧", "v": "136"},
+           {"n": "甜宠短剧", "v": "139"}, {"n": "复仇短剧", "v": "137"}],
+}
+
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
     _class_opts = [{"n": "全部", "v": ""}] + \
                   [{"n": x, "v": x} for x in _CLASS_MAP.get(_tid, [])]
-    FILTERS[_tid] = [
+    FILTERS[_tid] = []
+    # 电视剧有"分类"子维度（含短剧入口）
+    if _tid in _SUBTYPE_MAP:
+        FILTERS[_tid].append(
+            {"key": "subtype", "name": "分类",
+             "value": [{"n": "全部", "v": ""}] + _SUBTYPE_MAP[_tid]})
+    FILTERS[_tid] += [
         {"key": "class", "name": "剧情", "value": _class_opts},
         {"key": "area", "name": "地区", "value": _AREAS},
         {"key": "year", "name": "年份", "value": _YEARS},
@@ -138,10 +159,13 @@ _RE_TOTAL = re.compile(r'ewave-total"[^)]*\)\.text\((\d+)\)', re.S)
 # 详情：标题取 <title>《片名》高清在线观看 - ...
 _RE_TITLE = re.compile(r'<title>《([^》]+)》', re.S)
 _RE_DETAIL_PIC = re.compile(r'data-original="([^"]+)"', re.I)
-_RE_DIRECTOR = re.compile(r'导演：[\s\S]{0,80}?>([^<]+)</a>', re.S)
+_RE_DIRECTOR = re.compile(r'导演：([\s\S]*?)</span>', re.S)
 _RE_ACTOR = re.compile(r'主演：([\s\S]*?)</span>', re.S)
-_RE_ACTOR_A = re.compile(r'>([^<]+)</a>', re.S)
+_RE_LINK_TEXT = re.compile(r'>([^<]+)</a>', re.S)
 _RE_STATUS = re.compile(r'状态：([^<]+)</span>', re.S)
+_RE_CATEGORY = re.compile(r'分类：([\s\S]*?)</span>', re.S)
+_RE_AREA = re.compile(r'地区：([\s\S]*?)</span>', re.S)
+_RE_YEAR = re.compile(r'年份：([\s\S]*?)</span>', re.S)
 _RE_INTRO = re.compile(r'<div class="text text-row text-row-2">简介：([\s\S]*?)</div>', re.S)
 _RE_INTRO_ALT = re.compile(r'<h2>内容简介</h2>[\s\S]{0,200}?<p[^>]*>([\s\S]*?)</p>', re.S)
 
@@ -307,6 +331,10 @@ class Spider(Spider):
                 extend = {}
         extend = {k: v for k, v in (extend or {}).items()
                   if v and v not in ("全部", "全部剧集")}
+        # "分类"子维度（含短剧）是独立 vodtype，用其值替换请求 tid
+        subtype = extend.pop("subtype", "")
+        if subtype and str(subtype).isdigit():
+            tid = str(subtype)
         url = self._build_show_url(tid, page, extend)
         html = self._fetch(url)
         videos = self._extract_videos(html)
@@ -363,6 +391,25 @@ class Spider(Spider):
         if pm:
             pic = self._fix_url(pm.group(1))
 
+        # 导演 / 演员（取 span 内全部 <a> 文本，与网站多位导演/主演一致）
+        def _links(pat):
+            mm = pat.search(html)
+            if not mm:
+                return ""
+            return ", ".join(self._clean(x) for x in _RE_LINK_TEXT.findall(mm.group(1)) if self._clean(x))
+
+        director = _links(_RE_DIRECTOR)
+        actor = _links(_RE_ACTOR)
+
+        # 分类 / 地区 / 年份 / 状态（与网站详情信息区一致）
+        category = _links(_RE_CATEGORY)
+        area = _links(_RE_AREA)
+        year = _links(_RE_YEAR)
+        status = ""
+        ms = _RE_STATUS.search(html)
+        if ms:
+            status = self._clean(ms.group(1))
+
         # 简介优先完整版（内容简介 > 顶部截断简介）
         content = ""
         mi = _RE_INTRO_ALT.search(html)
@@ -372,23 +419,10 @@ class Spider(Spider):
             mi = _RE_INTRO.search(html)
             if mi:
                 content = self._clean(mi.group(1))
-        content = INTRO_PREFIX + ("\n" + content if content else "")
-
-        # 导演 / 演员
-        director = ""
-        md = _RE_DIRECTOR.search(html)
-        if md:
-            director = self._clean(md.group(1))
-        actor = ""
-        ma = _RE_ACTOR.search(html)
-        if ma:
-            actor = ", ".join(self._clean(x) for x in _RE_ACTOR_A.findall(ma.group(1)) if self._clean(x))
-
-        # 副标题（状态）
-        status = ""
-        ms = _RE_STATUS.search(html)
-        if ms:
-            status = self._clean(ms.group(1))
+        # 元信息行拼入简介（前缀之后、正文之前），让详情页与网站字段一致
+        meta = " / ".join(x for x in [category, area, year, status] if x)
+        body = (meta + "\n" if meta else "") + content
+        content = INTRO_PREFIX + ("\n" + body if body else "")
 
         # 线路 + 剧集（按 DOM 顺序，与网站一致）
         lines = _RE_LINE.findall(html)
