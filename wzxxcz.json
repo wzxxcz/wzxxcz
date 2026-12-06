@@ -1700,15 +1700,6 @@
             "api": "./py/剧下饭4K.py"
         },
         {
-            "key": "未来",
-            "name": "💵未来影视",
-            "type": 3,
-            "api": "csp_AppWL",
-            "searchable": 1,
-            "quickSearch": 1,
-            "filterable": 0
-        },
-        {
             "key": "快映fox",
             "name": "快映影视",
             "type": 3,
