@@ -1165,7 +1165,7 @@ class Spider(Spider):
         # === 1. 取数：统一 label（无验证码，与首页同源，真机已验证稳定）===
         # label 每页 12 条，合并相邻两页凑 24，翻页步调与网站一致。
         videos = self._label_videos_2page(tid, 2 * page - 1, 2 * page, extend)
-        # 多维叠加网站返回空：逐单维降级，保证"选后有影片"。
+        # 多维叠加网站返回空：逐单维降级，保证"选后有影片"（仅首屏）。
         if not videos and extend and page == 1:
             for k, v in extend.items():
                 if k == "by" or not v:
@@ -1175,8 +1175,9 @@ class Spider(Spider):
                     videos = got
                     extend = {k: v}
                     break
-        # 兜底：任何原因没取到，用首页缓存出片（首页在真机是稳定的），绝不空手回。
-        if not videos:
+        # 兜底仅用于首屏(page==1)。翻页(page>1)取不到=该筛选组合翻到头，
+        # 直接返回空（网站 show 页也无第2页），绝不塞入其他内容。
+        if not videos and page == 1:
             videos = self._fallback_category(tid, page)
 
         # === 2. 数量：直接查内嵌精确快照，零网络请求 ===
@@ -1196,16 +1197,14 @@ class Spider(Spider):
         }
 
     def _fallback_category(self, tid, page):
-        pool = self._extract_videos(self._home_html())
-        seen = set()
-        uniq = []
-        for v in pool:
-            if v["vod_id"] in seen:
-                continue
-            seen.add(v["vod_id"])
-            uniq.append(v)
-        start = (page - 1) * PAGE_SIZE
-        return uniq[start:start + PAGE_SIZE]
+        """首屏兜底：必须分类纯净。
+        【电影混入综艺根因修复】旧版用首页混排流(_home_html)兜底——首页是全分类推荐
+        混合流(电影/剧集/综艺/动漫都有)，会把综艺灌进电影分类。改为用该分类 label
+        无筛选接口取数，保证全是同一分类；label 彻底失败才返回空，绝不跨分类拼接。"""
+        got = self._label_videos(tid, 1, {}) + self._label_videos(tid, 2, {})
+        if got:
+            return got[:PAGE_SIZE]
+        return []
 
     # ---------- 详情：全线路全剧集 ----------
     def detailContent(self, ids):
