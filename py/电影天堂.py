@@ -591,7 +591,25 @@ class Spider(Spider):
         return "%s/vodshow/%s.html" % (self.site_url, "-".join(seg))
 
     def _show_html(self, tid, page, extend):
-        """取 show 页: 过验证码后拿完整 HTML。验证码只攻一次(type=show)。"""
+        """取分类页 HTML。
+        无筛选时优先走 vodtype/{tid}[-{page}].html —— 该入口无验证码,
+        真机 fetch 环境不稳也能稳定出数据; 有筛选才走 vodshow 并过码。
+        任一路径失败/被拦则回退到 vodshow 过码。
+        """
+        no_filter = not extend
+        if no_filter:
+            vurl = "%s/vodtype/%s%s.html" % (
+                self.site_url, tid, ("-%d" % page) if page and page > 1 else "")
+            html = self._fetch(vurl, headers={"Referer": self.site_url + "/"})
+            if html and not self._is_verify(html) and "voddetail/" in html:
+                return html
+            # 限流偶发返回验证码页: 短暂等待后换 query 形式重试一次(仍无验证码)
+            import time as _t
+            _t.sleep(0.6)
+            html = self._fetch(vurl + "?r=" + str(int(_t.time())),
+                               headers={"Referer": self.site_url + "/"})
+            if html and not self._is_verify(html) and "voddetail/" in html:
+                return html
         url = self._build_show_url(tid, page, extend)
         html = self._fetch(url, headers={"Referer": self.site_url + "/"})
         if self._is_verify(html):
