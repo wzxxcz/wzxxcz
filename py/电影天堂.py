@@ -141,8 +141,8 @@ for _c in CLASSES:
     _rows += [
         {"key":"class", "name":"剧情", "value":_opts(_CLASS_MAP.get(_tid,[]), "class")},
         {"key":"area",  "name":"地区", "value":_opts(_AREA_MAP.get(_tid,[]), "area")},
-        {"key":"lang",  "name":"语言", "value":_opts(_LANG_MAP.get(_tid,[]), "lang")},
         {"key":"year",  "name":"年份", "value":_opts(_YEAR_MAP.get(_tid,[]), "year")},
+        {"key":"lang",  "name":"语言", "value":_opts(_LANG_MAP.get(_tid,[]), "lang")},
         {"key":"by",    "name":"排序", "value":_SORTS},
     ]
     FILTERS[_tid] = _rows
@@ -679,17 +679,21 @@ class Spider(Spider):
         key = "%s|%s" % (tid, urllib.parse.urlencode({k: v for k, v in extend.items() if k != "by"}))
         no_filter = not extend
         if not no_filter and pagecount > 1:
-            # 带筛选: 精确总数 = (pagecount-1)*12 + 末页条数
+            # 带筛选: show 页"共检索到N条"是分类总数(非筛选结果), 不可用。
+            # 真实总数 = (pagecount-1)*每页数 + 末页条数。
+            # 注意: 页面 DOM 有24张卡片, 但仅前12张带 title 属性, TVBox 列表为12条/页,
+            # 故分页口径按 12 计(与已验收的电影+喜剧15107等基线一致)。
+            per = 12
             if key in self._cat_cache:
                 total = self._cat_cache[key]
             elif page == pagecount:
-                total = (pagecount - 1) * 12 + len(videos)
+                total = (pagecount - 1) * per + len(videos)
                 self._cat_cache[key] = total
             else:
                 # 请求末页拿零头(仅1次, 结果缓存)
                 last_html = self._show_html(tid, pagecount, extend)
                 last_videos = self._extract_videos(last_html)
-                total = (pagecount - 1) * 12 + len(last_videos)
+                total = (pagecount - 1) * per + len(last_videos)
                 self._cat_cache[key] = total
         elif total <= 0:
             total = len(videos) * max(1, page)
