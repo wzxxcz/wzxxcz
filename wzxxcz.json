@@ -730,20 +730,6 @@
             "timeout": 60
         },
         {
-            "key": "小丑",
-            "name": "🍊小丑4K",
-            "type": 3,
-            "api": "csp_4KZhinan",
-            "searchable": 1,
-            "quickSearch": 1,
-            "ext": {
-                "site": [
-                    "https://4kxc.com"
-                ]
-            },
-            "timeout": 60
-        },
-        {
             "key": "迅雷云盘",
             "name": "🍊迅雷云盘",
             "type": 3,
