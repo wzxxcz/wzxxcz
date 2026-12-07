@@ -203,7 +203,8 @@ _RE_CARD = re.compile(r'href="(/voddetail/\d+\.html)"[^>]*title="([^"]*)"', re.I
 _RE_CARD_IMG = re.compile(r'data-original="([^"]+)"', re.I)
 # banner/推荐位卡片: 图片写在 style="background: url(...)" 而非 data-original
 _RE_CARD_BG = re.compile(r'background\s*:\s*url\(["\']?([^"\')]+)["\']?\)', re.I)
-_RE_CARD_TAG = re.compile(r'pic-text[^>]*>\s*<b>([^<]+)</b>', re.I)
+# 精确匹配状态角标 pic-text(更新至第X集), 排除分类角标 pic-text1(国产剧等)
+_RE_CARD_TAG = re.compile(r'class="pic-text\s[^"]*"><b>([^<]+)</b>', re.I)
 _RE_TOTAL = re.compile(r'共检索到.{0,3}?(\d+).{0,3}?条结果', re.S)
 _RE_PAGECUR = re.compile(r'<a>(\d+)/(\d+)</a>')
 _RE_H1 = re.compile(r'<h1[^>]*>([\s\S]*?)</h1>', re.I)
