@@ -284,8 +284,13 @@ class Spider(Spider):
         return b""
 
     def _fix_url(self, url):
+        """返回图片/资源 URL。网站无海报时 data-original 是 "/" 或 load.jpg,
+        这类不是真图, 返回 "" 让调用方回退默认占位图, 避免拼出 https://站点/ 这种无效图片地址。"""
         if not url: return ""
         url = url.strip().replace("\\/", "/")
+        # 网站"无图"占位标记: 根路径 / 、默认加载图、空白
+        if url in ("/", "./", "") or "load.jpg" in url or "nopic" in url.lower():
+            return ""
         if url.startswith("//"): return "https:" + url
         if url.startswith("http"): return url
         if url.startswith("/"): return self.site_url + url
@@ -699,9 +704,10 @@ class Spider(Spider):
             mp = _RE_CARD_IMG.search(seg)
             if mp:
                 pic = self._fix_url(mp.group(1))
-            else:
+            if not pic:
                 mb = _RE_CARD_BG.search(seg)
                 if mb: pic = self._fix_url(mb.group(1))
+            if not pic: pic = self.default_pic
             mt = _RE_CARD_TAG.search(seg)
             if mt: sub = self._clean(mt.group(1))
             videos.append({
@@ -818,14 +824,17 @@ class Spider(Spider):
             name = self._clean(mt.group(1).split("_")[0].split("-")[0]) if mt else vid
         name = re.sub(r"\s*\(\d{4}\)\s*$", "", name).strip() or vid
 
-        # 封面: 优先 data-original, 回退 style background:url(...)
+        # 封面: 优先 data-original, 回退 style background:url(...); 无图则保留默认图
         pic = self.default_pic
         pm = _RE_DETAIL_PIC.search(html)
         if pm:
-            pic = self._fix_url(pm.group(1))
-        else:
+            got = self._fix_url(pm.group(1))
+            if got: pic = got
+        if pic == self.default_pic:
             mb = _RE_CARD_BG.search(html)
-            if mb: pic = self._fix_url(mb.group(1))
+            if mb:
+                got = self._fix_url(mb.group(1))
+                if got: pic = got
 
         # 简介: 完整版优先(detail-content) > 截断版(detail-sketch)
         content = ""
