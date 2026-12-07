@@ -79,6 +79,53 @@ _TPL = None
 # 结构: {"show": "phpSessionId", "search": "phpSessionId"}
 _VERIFIED_SESSION = {}
 
+# 【跨进程持久化】把已过码的 PHPSESSID 存文件, 真机每次冷启动/新进程也能复用,
+# 像浏览器 cookie 一样长期直通。网站 cookie 有效期 4 小时, 故缓存 3.5 小时后失效重过。
+_SESS_FILE = None
+def _sess_file():
+    global _SESS_FILE
+    if _SESS_FILE is not None:
+        return _SESS_FILE
+    import os as _os
+    cands = []
+    try: cands.append(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)), ".dyttmo_sess.json"))
+    except Exception: pass
+    cands += ["/tmp/.dyttmo_sess.json", "/sdcard/.dyttmo_sess.json"]
+    for p in cands:
+        try:
+            d = _os.path.dirname(p) or "."
+            if _os.path.isdir(d) and _os.access(d, _os.W_OK):
+                _SESS_FILE = p
+                return p
+        except Exception:
+            continue
+    _SESS_FILE = ""
+    return ""
+
+def _load_sess_file():
+    import os as _os, json as _js, time as _t
+    try:
+        p = _sess_file()
+        if not p or not _os.path.isfile(p): return {}
+        d = _js.load(open(p, "r", encoding="utf-8"))
+        out = {}
+        for k, rec in d.items():
+            if isinstance(rec, dict) and rec.get("sid") and (_t.time() - rec.get("ts", 0) < 12600):
+                out[k] = rec["sid"]
+        return out
+    except Exception:
+        return {}
+
+def _save_sess_file(sess):
+    import json as _js, time as _t
+    try:
+        p = _sess_file()
+        if not p: return
+        d = {k: {"sid": v, "ts": _t.time()} for k, v in sess.items() if v}
+        _js.dump(d, open(p, "w", encoding="utf-8"))
+    except Exception:
+        pass
+
 # 主分类（网站导航实测：电影1/电视剧2/综艺3/动漫4/短剧35）
 CLASSES = [
     {"type_id": "1",  "type_name": "电影"},
@@ -208,7 +255,11 @@ class Spider(Spider):
         # 验证码绑定 PHPSESSID: 真机基类 fetch 每次新连接不保持 cookie,
         # 必须手动捕获 Set-Cookie 并在后续每个请求显式带上, 否则筛选/翻页永远过不了验证码。
         self._phpsessid = ""
-        # 复用模块级已过码会话(跨 new Spider): 若上实例攻破过 show/search, 直接带着 PHPSESSID 直通
+        # 复用已过码会话: 先读文件缓存(跨进程/冷启动), 再并入模块级缓存(跨 new Spider)。
+        # 真机每次点筛选常是独立调用, 文件缓存让"过一次码"像浏览器 cookie 一样长期直通。
+        _disk = _load_sess_file()
+        if _disk:
+            _VERIFIED_SESSION.update(_disk)
         self._verify_ok = {}
         for _v, _sid in _VERIFIED_SESSION.items():
             if _sid:
@@ -278,9 +329,20 @@ class Spider(Spider):
             pass
         if rsp is None: return b""
         self._grab_cookie(rsp)
-        if hasattr(rsp, "content"): return rsp.content
-        if hasattr(rsp, "text"): return (rsp.text or "").encode("utf-8")
+        c = getattr(rsp, "content", None)
+        if c: return c if isinstance(c, bytes) else str(c).encode("utf-8")
+        t = getattr(rsp, "text", None)
+        if t: return t.encode("utf-8") if isinstance(t, str) else bytes(t)
         if isinstance(rsp, bytes): return rsp
+        if isinstance(rsp, str): return rsp.encode("utf-8")
+        # 某些壳子返回带 read() 的类文件对象
+        rd = getattr(rsp, "read", None)
+        if callable(rd):
+            try:
+                b = rd()
+                return b if isinstance(b, bytes) else str(b).encode("utf-8")
+            except Exception:
+                pass
         return b""
 
     def _fix_url(self, url):
@@ -586,13 +648,32 @@ class Spider(Spider):
 
     # ---------- 验证码攻克: 一次过码, session 长期直通 ----------
     def _verify_post(self, endpoint, params, referer):
-        """POST 提交验证码: urllib+SSL 豁免优先(显式带 PHPSESSID, 真机必经), requests 兜底。"""
+        """提交验证码校验。verify_check 把参数放 query, body 为空。
+        【真机兼容】优先走 self.fetch(SDK 网络层, 真机唯一保证可用的通道),
+        再降级 urllib+SSL豁免, 最后 requests。任何一路成功即返回。"""
         url = self.site_url + endpoint + "?" + urllib.parse.urlencode(params)
         h = self._hdr()  # 关键: 带 PHPSESSID, 校验与后续抓取同一会话
         h["X-Requested-With"] = "XMLHttpRequest"
         h["Referer"] = referer
         h["Content-Type"] = "application/x-www-form-urlencoded"
-        # 1) urllib + SSL 豁免 (真机无 requests 也能跑)
+        # 1) SDK fetch (真机必经通道)
+        try:
+            rsp = self.fetch(url, headers=h, method="POST", data=b"", timeout=10)
+            self._grab_cookie(rsp)
+            if hasattr(rsp, "text") and rsp.text: return rsp.text
+            if hasattr(rsp, "content") and rsp.content: return rsp.content.decode("utf-8", "ignore")
+            if isinstance(rsp, str) and rsp: return rsp
+        except TypeError:
+            try:
+                rsp = self.fetch(url, headers=h)
+                self._grab_cookie(rsp)
+                if hasattr(rsp, "text") and rsp.text: return rsp.text
+                if hasattr(rsp, "content") and rsp.content: return rsp.content.decode("utf-8", "ignore")
+            except Exception:
+                pass
+        except Exception:
+            pass
+        # 2) urllib + SSL 豁免 (真机无 requests 也能跑)
         try:
             import urllib.request as _ur
             import ssl as _ssl
@@ -602,7 +683,7 @@ class Spider(Spider):
             return resp.read().decode("utf-8", "ignore")
         except Exception:
             pass
-        # 2) requests 兜底 (同样显式带 PHPSESSID)
+        # 3) requests 兜底 (同样显式带 PHPSESSID)
         try:
             import requests as _rq
             r = _rq.post(url, headers=h, timeout=10, verify=False)
@@ -633,6 +714,7 @@ class Spider(Spider):
                     self._verify_ok[vtarget] = True
                     if self._phpsessid:
                         _VERIFIED_SESSION[vtarget] = self._phpsessid  # 缓存供跨实例复用, 提速
+                        _save_sess_file(_VERIFIED_SESSION)  # 落盘: 跨进程/冷启动也能直通
                     return True
             except Exception:
                 pass
@@ -681,8 +763,19 @@ class Spider(Spider):
             if self._verify_ok.get("show"):
                 self._verify_ok.pop("show", None)
                 _VERIFIED_SESSION.pop("show", None)
+                _save_sess_file(_VERIFIED_SESSION)  # 同步删除失效的文件缓存
             if self._solve_verify("show", url):
                 html = self._fetch(url, headers={"Referer": self.site_url + "/"})
+        if self._is_verify(html) or not html or "voddetail/" not in html:
+            # 【兜底】真机过码失败(超时/会话问题)时, 降级到无验证码的 vodtype 入口,
+            # 保证至少有影片(宁可筛选不精确, 也不能空页)。subtype 已替换 tid,
+            # 故走 vodtype/{tid} 能出该分类影片。
+            self.log("show 过码失败/空, 降级 vodtype/%s 兜底" % tid)
+            vurl = "%s/vodtype/%s%s.html" % (
+                self.site_url, tid, ("-%d" % page) if page and page > 1 else "")
+            fb = self._fetch(vurl, headers={"Referer": self.site_url + "/"})
+            if fb and not self._is_verify(fb) and "voddetail/" in fb:
+                return fb
         return html
 
     # ---------- 卡片解析 ----------
