@@ -154,6 +154,8 @@ for _c in CLASSES:
 # ===================== 正则 =====================
 _RE_CARD = re.compile(r'href="(/voddetail/\d+\.html)"[^>]*title="([^"]*)"', re.I)
 _RE_CARD_IMG = re.compile(r'data-original="([^"]+)"', re.I)
+# banner/推荐位卡片: 图片写在 style="background: url(...)" 而非 data-original
+_RE_CARD_BG = re.compile(r'background\s*:\s*url\(["\']?([^"\')]+)["\']?\)', re.I)
 _RE_CARD_TAG = re.compile(r'pic-text[^>]*>\s*<b>([^<]+)</b>', re.I)
 _RE_TOTAL = re.compile(r'共检索到.{0,3}?(\d+).{0,3}?条结果', re.S)
 _RE_PAGECUR = re.compile(r'<a>(\d+)/(\d+)</a>')
@@ -690,11 +692,16 @@ class Spider(Spider):
             if href in seen:
                 continue
             seen.add(href)
-            # 从该卡片往后找第一张 data-original
+            # 从该卡片往后找图片: 优先 data-original, 回退 style background:url(...)
+            # (banner 推荐位如"庇护之地/爸爸当家/南京照相馆"只有 background 图)
             pic, sub = "", ""
             seg = html[m.end():m.end() + 500]
             mp = _RE_CARD_IMG.search(seg)
-            if mp: pic = self._fix_url(mp.group(1))
+            if mp:
+                pic = self._fix_url(mp.group(1))
+            else:
+                mb = _RE_CARD_BG.search(seg)
+                if mb: pic = self._fix_url(mb.group(1))
             mt = _RE_CARD_TAG.search(seg)
             if mt: sub = self._clean(mt.group(1))
             videos.append({
@@ -811,10 +818,14 @@ class Spider(Spider):
             name = self._clean(mt.group(1).split("_")[0].split("-")[0]) if mt else vid
         name = re.sub(r"\s*\(\d{4}\)\s*$", "", name).strip() or vid
 
-        # 封面
+        # 封面: 优先 data-original, 回退 style background:url(...)
         pic = self.default_pic
         pm = _RE_DETAIL_PIC.search(html)
-        if pm: pic = self._fix_url(pm.group(1))
+        if pm:
+            pic = self._fix_url(pm.group(1))
+        else:
+            mb = _RE_CARD_BG.search(html)
+            if mb: pic = self._fix_url(mb.group(1))
 
         # 简介: 完整版优先(detail-content) > 截断版(detail-sketch)
         content = ""
