@@ -107,7 +107,9 @@ _YEARS_12 = [str(y) for y in range(2021, 2009, -1)]
 _YEAR_MAP = {
     "1": _YEARS_12, "2": _YEARS_22, "3": _YEARS_22, "4": _YEARS_22, "26": [],
 }
-_SORTS = [{"n": "时间", "v": ""}, {"n": "人气", "v": "hits"}, {"n": "评分", "v": "score"}]
+_SORTS = [{"n": "时间", "v": "time"}, {"n": "人气", "v": "hits"}, {"n": "评分", "v": "score"}]
+# 语言维度 —— 各分类 vodshow 页统一为这7项
+_LANGS = ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"]
 
 def _opts(names):
     return [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in names]
@@ -124,6 +126,7 @@ for _c in CLASSES:
         _rows.append({"key": "area", "name": "地区", "value": _opts(_AREA_MAP[_tid])})
     if _YEAR_MAP.get(_tid):
         _rows.append({"key": "year", "name": "年份", "value": _opts(_YEAR_MAP[_tid])})
+    _rows.append({"key": "lang", "name": "语言", "value": _opts(_LANGS)})
     _rows.append({"key": "by", "name": "排序", "value": _SORTS})
     FILTERS[_tid] = _rows
 
@@ -277,15 +280,16 @@ class Spider(Spider):
         seg[0] = str(tid)
         seg[1] = urllib.parse.quote(str(e.get("area", "")))
         by = e.get("by", "")
-        seg[2] = urllib.parse.quote(str(by)) if by and by != "hits" else ""
+        seg[2] = urllib.parse.quote(str(by)) if by else ""  # 时间=time/人气=hits/评分=score
+        seg[4] = urllib.parse.quote(str(e.get("lang", "")))  # 语言位(第5段)
         seg[11] = urllib.parse.quote(str(e.get("year", "")))
         if page and page > 1:
             seg[8] = str(page)
         return "%s/vodshow/%s.html" % (self.site_url, "-".join(seg))
 
-    def _show_html(self, tid, page, extend):
-        """无筛选走 vodtype/list 无验证码入口; 有筛选走 vodshow."""
-        no_filter = not extend
+    def _show_html(self, tid, page, extend, force_show=False):
+        """无任何筛选走 list 直达; 有筛选(含子类/语言/地区/年份/排序)走 vodshow."""
+        no_filter = not extend and not force_show
         if no_filter:
             vurl = "%s/list/%s%s.html" % (
                 self.site_url, tid, ("-" + str(page)) if page and page > 1 else "")
@@ -319,22 +323,27 @@ class Spider(Spider):
                 extend = {}
         extend = {k: v for k, v in (extend or {}).items()
                   if v and v not in ("全部", "全部剧集")}
-        # "类型"子维度(独立 vodtype) 直接替换 tid
+        # "类型"子维度(独立 tid) 替换 tid, 但必须走 vodshow 才是网站的"最新"排序
         subtype = extend.pop("subtype", "")
-        if subtype and str(subtype).isdigit():
+        has_subtype = bool(subtype and str(subtype).isdigit())
+        if has_subtype:
             tid = str(subtype)
-        html = self._show_html(tid, page, extend)
+        force_show = has_subtype  # 选了子分类即视为筛选态, 走 vodshow
+        html = self._show_html(tid, page, extend, force_show=force_show)
         videos = self._extract_videos(html)
         total, pagecount = self._page_info(html)
-        no_filter = not extend
-        if not no_filter and pagecount > 1:
-            # 筛选时明文 total 是分类总数, 真实数=(pagecount-1)*12+末页零头
+        no_filter = not extend and not force_show
+        # 规律: 子分类(subtype替换tid)明文total即精确值; 纯条件筛选(年份/地区/语言/排序)
+        #       明文是分类总数, 真实数=(pagecount-1)*12+末页零头
+        pure_filter = bool(extend) and not has_subtype
+        if pure_filter and pagecount > 1 and total > pagecount * 12:
             per = 12
             if page == pagecount:
-                total = (pagecount - 1) * per + len(videos)
+                last_count = len(videos)
             else:
-                last_html = self._show_html(tid, pagecount, extend)
-                total = (pagecount - 1) * per + len(self._extract_videos(last_html))
+                last_html = self._show_html(tid, pagecount, extend, force_show=force_show)
+                last_count = len(self._extract_videos(last_html)) if last_html else 0
+            total = (pagecount - 1) * per + (last_count if last_count else 1)
         elif total <= 0:
             total = len(videos) * max(1, page)
         self.log("category: tid=%s pg=%s total=%s pagecount=%s videos=%d" %
