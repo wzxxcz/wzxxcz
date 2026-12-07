@@ -199,52 +199,74 @@ class Spider(Spider):
         self._cat_cache = {}          # 分类总数/尾页缓存
         self._verify_lock_retries = 120
         self._last_search = 0
+        # 验证码绑定 PHPSESSID: 真机基类 fetch 每次新连接不保持 cookie,
+        # 必须手动捕获 Set-Cookie 并在后续每个请求显式带上, 否则筛选/翻页永远过不了验证码。
+        self._phpsessid = ""
         self.log("init: site=%s" % self.site_url)
+
+    # ---------- 会话 Cookie: 跨请求保持 PHPSESSID (真机筛选无影片的根因修复) ----------
+    def _hdr(self, headers=None):
+        h = dict(self.headers)
+        if headers: h.update(headers)
+        if self._phpsessid:
+            h["Cookie"] = "PHPSESSID=" + self._phpsessid
+        return h
+
+    def _grab_cookie(self, rsp):
+        try:
+            hd = getattr(rsp, "headers", None)
+            sc = None
+            if hasattr(hd, "get"):
+                sc = hd.get("Set-Cookie") or hd.get("set-cookie")
+            if sc:
+                m = re.search(r'PHPSESSID=([^;\s,]+)', sc)
+                if m: self._phpsessid = m.group(1)
+        except Exception:
+            pass
 
     # ---------- 网络层: session 复用 PHPSESSID (过验证码后必须保持同一 session) ----------
     def _fetch(self, url, headers=None, timeout=20, method="GET", data=None, redirects=True):
-        h = dict(self.headers)
-        if headers:
-            h.update(headers)
+        h = self._hdr(headers)
+        rsp = None
         try:
             rsp = self.fetch(url, headers=h, timeout=timeout, method=method,
                              data=data, allow_redirects=redirects)
-            if hasattr(rsp, "text"):
-                return rsp.text or ""
-            if hasattr(rsp, "content"):
-                return rsp.content.decode("utf-8", "ignore")
-            return str(rsp)
         except TypeError:
             # 真机精简 fetch 只收 (url, headers) 或 (url)
             for _try in (lambda: self.fetch(url, headers=h),
                          lambda: self.fetch(url)):
                 try:
                     rsp = _try()
-                    if hasattr(rsp, "text"): return rsp.text or ""
-                    if hasattr(rsp, "content"): return rsp.content.decode("utf-8", "ignore")
-                    return str(rsp)
+                    break
                 except TypeError:
                     continue
-            return ""
         except Exception as e:
             self.log("fetch FAIL %s -> %s" % (url[:80], str(e)[:80]))
             return ""
+        if rsp is None:
+            return ""
+        self._grab_cookie(rsp)  # 捕获 PHPSESSID, 供后续请求显式携带
+        if hasattr(rsp, "text"):
+            return rsp.text or ""
+        if hasattr(rsp, "content"):
+            return rsp.content.decode("utf-8", "ignore")
+        return str(rsp)
 
     def _fetch_bytes(self, url, headers=None, timeout=15):
-        h = dict(self.headers)
-        if headers: h.update(headers)
+        h = self._hdr(headers)
+        rsp = None
         try:
             rsp = self.fetch(url, headers=h, timeout=timeout)
-            if hasattr(rsp, "content"): return rsp.content
-            if hasattr(rsp, "text"): return (rsp.text or "").encode("utf-8")
         except TypeError:
-            try:
-                rsp = self.fetch(url, headers=h)
-                if hasattr(rsp, "content"): return rsp.content
-            except Exception:
-                pass
+            try: rsp = self.fetch(url, headers=h)
+            except Exception: pass
         except Exception:
             pass
+        if rsp is None: return b""
+        self._grab_cookie(rsp)
+        if hasattr(rsp, "content"): return rsp.content
+        if hasattr(rsp, "text"): return (rsp.text or "").encode("utf-8")
+        if isinstance(rsp, bytes): return rsp
         return b""
 
     def _fix_url(self, url):
@@ -545,9 +567,30 @@ class Spider(Spider):
 
     # ---------- 验证码攻克: 一次过码, session 长期直通 ----------
     def _verify_post(self, endpoint, params, referer):
+        """POST 提交验证码: urllib+SSL 豁免优先(显式带 PHPSESSID, 真机必经), requests 兜底。"""
         url = self.site_url + endpoint + "?" + urllib.parse.urlencode(params)
-        return self._fetch(url, headers={"Referer": referer, "X-Requested-With": "XMLHttpRequest"},
-                           timeout=10, method="POST")
+        h = self._hdr()  # 关键: 带 PHPSESSID, 校验与后续抓取同一会话
+        h["X-Requested-With"] = "XMLHttpRequest"
+        h["Referer"] = referer
+        h["Content-Type"] = "application/x-www-form-urlencoded"
+        # 1) urllib + SSL 豁免 (真机无 requests 也能跑)
+        try:
+            import urllib.request as _ur
+            import ssl as _ssl
+            req = _ur.Request(url, data=b"", headers=h, method="POST")
+            resp = _ur.urlopen(req, timeout=10, context=_ssl._create_unverified_context())
+            self._grab_cookie(resp)
+            return resp.read().decode("utf-8", "ignore")
+        except Exception:
+            pass
+        # 2) requests 兜底 (同样显式带 PHPSESSID)
+        try:
+            import requests as _rq
+            r = _rq.post(url, headers=h, timeout=10, verify=False)
+            self._grab_cookie(r)
+            return r.text if hasattr(r, "text") else r.read().decode("utf-8", "ignore")
+        except Exception:
+            return ""
 
     def _solve_verify(self, vtarget, page_url):
         """攻验证码: 循环取图->模板OCR->提交 verify_check, code=1 即通过。
