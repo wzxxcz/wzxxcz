@@ -75,6 +75,10 @@ _TPL_B64 = {"0":["D/j/AfgDwA4AMADBAgwYMGDBBgwYMEHABwA8Afgf8f8=","D8H8A8AHABgAYAG
 
 _TPL = None
 
+# 模块级验证码态缓存: 真机每次 new Spider 时复用已攻破的 PHPSESSID, 跳过重复过码(筛选提速)
+# 结构: {"show": "phpSessionId", "search": "phpSessionId"}
+_VERIFIED_SESSION = {}
+
 # 主分类（网站导航实测：电影1/电视剧2/综艺3/动漫4/短剧35）
 CLASSES = [
     {"type_id": "1",  "type_name": "电影"},
@@ -159,6 +163,7 @@ _RE_DIRECTOR = re.compile(r'导演：([\s\S]*?)</p>', re.S)
 _RE_ACTOR = re.compile(r'主演：([\s\S]*?)</p>', re.S)
 _RE_STATUS = re.compile(r'状态：<span[^>]*>([^<]+)</span>', re.S)
 _RE_TYPES = re.compile(r'类型：([^<]*)</p>', re.S)
+_RE_UPDATE = re.compile(r'更新：([^<]*)</p>', re.S)
 _RE_SKETCH = re.compile(r'class="detail-sketch">([\s\S]*?)</span>', re.S)
 _RE_FULLINTRO = re.compile(r'class="detail-content"[^>]*>([\s\S]*?)</span>', re.S)
 _RE_PLAYER = re.compile(r'var\s+player_aaaa\s*=\s*(\{[\s\S]*?\})\s*;', re.S)
@@ -194,7 +199,6 @@ class Spider(Spider):
         }
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
-        self._verify_ok = {}          # vtarget -> True (过码后长期直通)
         self._session_ready = False
         self._cat_cache = {}          # 分类总数/尾页缓存
         self._verify_lock_retries = 120
@@ -202,7 +206,15 @@ class Spider(Spider):
         # 验证码绑定 PHPSESSID: 真机基类 fetch 每次新连接不保持 cookie,
         # 必须手动捕获 Set-Cookie 并在后续每个请求显式带上, 否则筛选/翻页永远过不了验证码。
         self._phpsessid = ""
-        self.log("init: site=%s" % self.site_url)
+        # 复用模块级已过码会话(跨 new Spider): 若上实例攻破过 show/search, 直接带着 PHPSESSID 直通
+        self._verify_ok = {}
+        for _v, _sid in _VERIFIED_SESSION.items():
+            if _sid:
+                self._verify_ok[_v] = True
+        if len(self._verify_ok) >= 1:
+            # 取任一已过码会话的 PHPSESSID 作为起点(同站 session 通用)
+            self._phpsessid = next(iter(_VERIFIED_SESSION.values()))
+        self.log("init: site=%s reuse=%s" % (self.site_url, list(self._verify_ok.keys())))
 
     # ---------- 会话 Cookie: 跨请求保持 PHPSESSID (真机筛选无影片的根因修复) ----------
     def _hdr(self, headers=None):
@@ -612,6 +624,8 @@ class Spider(Spider):
                 if json.loads(resp).get("code") == 1:
                     self.log("验证码攻破 type=%s code=%s" % (vtarget, code))
                     self._verify_ok[vtarget] = True
+                    if self._phpsessid:
+                        _VERIFIED_SESSION[vtarget] = self._phpsessid  # 缓存供跨实例复用, 提速
                     return True
             except Exception:
                 pass
@@ -656,6 +670,10 @@ class Spider(Spider):
         url = self._build_show_url(tid, page, extend)
         html = self._fetch(url, headers={"Referer": self.site_url + "/"})
         if self._is_verify(html):
+            # 复用的会话可能已失效: 强制清除后重新攻码(自愈)
+            if self._verify_ok.get("show"):
+                self._verify_ok.pop("show", None)
+                _VERIFIED_SESSION.pop("show", None)
             if self._solve_verify("show", url):
                 html = self._fetch(url, headers={"Referer": self.site_url + "/"})
         return html
@@ -719,25 +737,21 @@ class Spider(Spider):
         videos = self._extract_videos(html)
         total, pagecount = self._page_info(html)
         # 网站每页 12 条；show 明文 total 无筛选时精确，筛选时仍是分类总数(需修正)
-        key = "%s|%s" % (tid, urllib.parse.urlencode({k: v for k, v in extend.items() if k != "by"}))
         no_filter = not extend
         if not no_filter and pagecount > 1:
             # 带筛选: show 页"共检索到N条"是分类总数(非筛选结果), 不可用。
             # 真实总数 = (pagecount-1)*每页数 + 末页条数。
-            # 注意: 页面 DOM 有24张卡片, 但仅前12张带 title 属性, TVBox 列表为12条/页,
-            # 故分页口径按 12 计(与已验收的电影+喜剧15107等基线一致)。
+            # 口径按 12 计(与已验收的电影+喜剧基线一致)。
+            # 【同步性】绝不缓存数量: 网站片库实时更新, 缓存会让同一实例内返回旧总数,
+            #           每次都实时拉末页重算, 保证 "网站更新 -> 爬虫同步"。
             per = 12
-            if key in self._cat_cache:
-                total = self._cat_cache[key]
-            elif page == pagecount:
+            if page == pagecount:
                 total = (pagecount - 1) * per + len(videos)
-                self._cat_cache[key] = total
             else:
-                # 请求末页拿零头(仅1次, 结果缓存)
+                # 实时请求末页拿零头, 不缓存
                 last_html = self._show_html(tid, pagecount, extend)
                 last_videos = self._extract_videos(last_html)
                 total = (pagecount - 1) * per + len(last_videos)
-                self._cat_cache[key] = total
         elif total <= 0:
             total = len(videos) * max(1, page)
         self.log("category: tid=%s pg=%s total=%s pagecount=%s videos=%d" %
@@ -824,7 +838,11 @@ class Spider(Spider):
         if ms: status = self._clean(ms.group(1))
         mtp = _RE_TYPES.search(html)
         if mtp: types = self._clean(mtp.group(1))
-        remarks = status or types or ""
+        mup = _RE_UPDATE.search(html)
+        update = self._clean(mup.group(1)) if mup else ""
+        # 副标题: 按网站信息区展示 状态/类型·地区·年份/更新 (简介保持原样不动)
+        _meta = [x for x in (status, types, ("更新:" + update) if update else "") if x]
+        remarks = " | ".join(_meta) if _meta else ""
 
         # 线路 + 剧集: 按 playlist DOM 顺序, 线路名取 nav tab
         line_names = [self._clean(x) for x in _RE_LINE_TAB.findall(html)]
