@@ -117,6 +117,11 @@ def _opts(names):
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
+    # 短剧(26): 网站 list/26 只有空的 按类型/地区/年份 占位, 无语言/排序行
+    #          无有效筛选项 -> TVBox 侧不加任何筛选行
+    if _tid == "26":
+        FILTERS[_tid] = []
+        continue
     _rows = []
     if _SUBTYPE_MAP.get(_tid):
         _rows.append({"key": "subtype", "name": "类型",
