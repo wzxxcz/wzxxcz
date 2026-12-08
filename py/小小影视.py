@@ -2,8 +2,11 @@
 """
 小小影视 biaorui168.com | TVBox Python 爬虫 
 站点: MacCMS stui 系, 但路由为自定义 /xxyc/{拼音}/ 分类, /xxyd/{id}/ 详情, /play/{id}-{sid}-{n}/ 播放
-关键:
-  - 单页全量列表(无分页/无筛选面板), 分类即子类型导航
+关键(死磕源码重写):
+  - 分类页分两级: 聚合页(dianying/dianshiju/dongman/zongyi)本身无筛选;
+    每个叶子分类(/xxyc/{slug}/)有独立筛选面板, POST /show/{slug}/,
+    维度 cf(按类型)+yf(按年份), 每类选项逐字取自源码 -> FILTER_DATA
+  - 筛选值即网站表单 cf/yf 的中文/年代原值; categoryContent 带筛选时 POST /show/{slug}/
   - 伦理片ID集合 + 精准成人词 双重过滤, 无条件剔除伦理片/成人片
   - 线路 tab 按 switchPlayLine(n) 顺序, 剧集首线路直接在HTML, 其余走 /play-eps/{vod}-{sid}/ JSON接口
   - 播放页 var videoSrc 明文 m3u8 (转义 \\/)
@@ -14,6 +17,8 @@ import sys
 import json
 import time
 import urllib.parse
+import urllib.request
+import ssl
 
 sys.path.append('..')
 
@@ -44,7 +49,15 @@ except ImportError:
 
         def fetch(self, url, headers=None, **kw):
             timeout = kw.pop('timeout', 15)
-            r = self._sess.get(url, headers=headers, timeout=timeout, **kw)
+            allow = kw.pop('allow_redirects', True)
+            method = kw.pop('method', 'GET')
+            data = kw.pop('data', None)
+            if method and method.upper() == 'POST':
+                r = self._sess.post(url, headers=headers, data=data,
+                                   timeout=timeout, allow_redirects=allow, **kw)
+            else:
+                r = self._sess.get(url, headers=headers, timeout=timeout,
+                                   allow_redirects=allow, **kw)
             r.encoding = 'utf-8'
             return r
 
@@ -64,80 +77,114 @@ DEFAULT_PIC = HOST + "/static/zmb/img/load.jpg"
 
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
-# 一级分类 (伦理片不列入)
+# 一级分类 = 网站顶部导航(聚合页) + 全部叶子分类(逐字取自源码; 伦理片 lunlipian 剔除)
 CLASSES = [
-    {"type_id": "dianying",  "type_name": "电影"},
+    {"type_id": "dianying", "type_name": "电影"},
+    {"type_id": "dongzuopian", "type_name": "动作片"},
+    {"type_id": "xijupian", "type_name": "喜剧片"},
+    {"type_id": "aiqingpian", "type_name": "爱情片"},
+    {"type_id": "kehuanpian", "type_name": "科幻片"},
+    {"type_id": "kongbupian", "type_name": "恐怖片"},
+    {"type_id": "juqingpian", "type_name": "剧情片"},
+    {"type_id": "zhanzhengpian", "type_name": "战争片"},
+    {"type_id": "fanzuipian", "type_name": "犯罪片"},
+    {"type_id": "guzhuangpian", "type_name": "古装片"},
     {"type_id": "dianshiju", "type_name": "电视剧"},
-    {"type_id": "dongman",   "type_name": "动漫"},
-    {"type_id": "zongyi",    "type_name": "综艺"},
-    {"type_id": "jilupian",  "type_name": "纪录片"},
+    {"type_id": "guochanju", "type_name": "国产剧"},
+    {"type_id": "hanguoju", "type_name": "韩剧"},
+    {"type_id": "oumeiju", "type_name": "欧美剧"},
+    {"type_id": "ribenju", "type_name": "日剧"},
+    {"type_id": "xianggangju", "type_name": "港剧"},
+    {"type_id": "taiguoju", "type_name": "泰剧"},
+    {"type_id": "taiwanju", "type_name": "台剧"},
+    {"type_id": "duanju", "type_name": "短剧"},
+    {"type_id": "dongman", "type_name": "动漫"},
+    {"type_id": "guochandongman", "type_name": "国产动漫"},
+    {"type_id": "dongmandianying", "type_name": "动漫电影"},
+    {"type_id": "jingdiandonghua", "type_name": "经典动画"},
+    {"type_id": "oumeidongman", "type_name": "欧美动漫"},
+    {"type_id": "rimanhanman", "type_name": "日漫韩漫"},
+    {"type_id": "zongyi", "type_name": "综艺"},
+    {"type_id": "daluzongyi", "type_name": "大陆综艺"},
+    {"type_id": "gangtaizongyi", "type_name": "港台综艺"},
+    {"type_id": "oumeizongyi", "type_name": "欧美综艺"},
+    {"type_id": "rihanzongyi", "type_name": "日韩综艺"},
+    {"type_id": "jilupian", "type_name": "纪录片"},
 ]
 
-# 子分类导航 (逐字取自网站; 伦理片 lunlipian 已剔除)
-_SUBTYPE_MAP = {
-    "dianying": [("动作片", "dongzuopian"), ("喜剧片", "xijupian"),
-                 ("爱情片", "aiqingpian"), ("科幻片", "kehuanpian"),
-                 ("恐怖片", "kongbupian"), ("剧情片", "juqingpian"),
-                 ("战争片", "zhanzhengpian"), ("犯罪片", "fanzuipian"),
-                 ("古装片", "guzhuangpian")],
-    "dianshiju": [("国产剧", "guochanju"), ("韩剧", "hanguoju"),
-                  ("欧美剧", "oumeiju"), ("日剧", "ribenju"),
-                  ("港剧", "xianggangju"), ("泰剧", "taiguoju"),
-                  ("台剧", "taiwanju"), ("短剧", "duanju")],
-    "dongman": [], "zongyi": [], "jilupian": [],
+FILTER_DATA = {
+    "dongzuopian": {"cf": ["杀手","追杀","硬汉","复仇","枪战","特工","间谍","格斗","功夫","狙击"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "xijupian": {"cf": ["职场喜剧","无厘头","恶搞","合家欢","校园喜剧","荒诞喜剧","家庭喜剧","黑色幽默","青春喜剧","方言喜剧","讽刺喜剧"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "aiqingpian": {"cf": ["青梅竹马","校园爱情","虐恋","三角恋","暗恋","纯爱","爱情喜剧","都市爱情","初恋","青春爱情","婚恋","姐弟恋","异地恋","甜宠"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "kehuanpian": {"cf": ["太空","生化","未来世界","平行宇宙","机器人","克隆","人工智能","星际","机甲","外星人","时间旅行"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "kongbupian": {"cf": ["吸血鬼","怪物","狼人","血腥","杀人狂","僵尸","惊悚","鬼片","丧尸","灵异","邪教","驱魔","诅咒"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "juqingpian": {"cf": ["真实事件","文艺","传记","家庭","成长","励志","社会","人性","职场"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "zhanzhengpian": {"cf": ["特种作战","二战","战役","军旅","革命","军事","抗战"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "fanzuipian": {"cf": ["罪案","缉毒","刑侦","诈骗","谋杀","卧底","连环杀人","盗窃","黑帮","抢劫","悬案","警匪","法庭"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "guzhuangpian": {"cf": ["武侠","宫廷","玄幻","神话","权谋","帝王","仙侠","宫斗","江湖"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "guochanju": {"cf": ["抗战","青春","都市","年代","校园","刑侦","军旅","家庭","谍战","职场","玄幻","古装","权谋","悬疑","仙侠"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "hanguoju": {"cf": ["青春","医疗","财阀","古装","校园","爱情","家庭","丧尸","治愈","刑侦","悬疑","复仇","律政","犯罪","职场","穿越","奇幻"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "oumeiju": {"cf": ["战争","超英","科幻","动作","家庭","恐怖","间谍","犯罪","医疗","惊悚","悬疑","西部","政治","末日","喜剧","黑色幽默","职场","奇幻","律政","历史","校园"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "ribenju": {"cf": ["科幻","青春","漫改","悬疑","美食","社会派","奇幻","刑侦","爱情","古装","校园","家庭","犯罪","治愈","穿越","律政","医疗","推理","职场"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "xianggangju": {"cf": ["律政","爱情","警匪","武侠","悬疑","黑帮","犯罪","医疗","家庭","年代","职场","权谋","刑侦","喜剧","商战","古装","宫廷","家族","廉政"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "taiguoju": {"cf": ["同性","爱情","悬疑","穿越","霸总","家庭","犯罪","古装","奇幻","校园","灵异","职场","青春","豪门","甜宠","复仇","虐恋"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "taiwanju": {"cf": ["青春","律政","都市","灵异","同志","医疗","悬疑","校园","刑侦","家庭","偶像","婚姻","职场","爱情","乡土","犯罪","甜宠","喜剧","虐恋"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "duanju": {"cf": ["闪婚","豪门","真假千金","霸总","重生","穿越","赘婿","异能","神豪","萌宝","复仇","修仙","逆袭","虐恋","末日","打脸","战神","甜宠","系统","先婚后爱","女强"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "guochandongman": {"cf": ["科幻","热血","仙侠","系统","冒险","治愈","重生","玄幻","异能","武侠","末日","穿越","神话","机甲","修仙","搞笑","恋爱","校园"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "dongmandianying": {"cf": ["校园","战争","科幻","治愈","音乐","动作","热血","神话","童话","搞笑","冒险","奇幻","家庭","爱情","悬疑","恐怖"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "jingdiandonghua": {"cf": ["童年","经典","TV动画","名著改编","神话","寓言","怀旧","儿童","童话"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "oumeidongman": {"cf": ["家庭","成人","动作","机器人","奇幻","科幻","超英","悬疑","魔法","搞笑","犯罪","末日","冒险","恐怖","校园"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "rimanhanman": {"cf": ["治愈","搞笑","复仇","穿越","战斗","推理","校园","奇幻","悬疑","重生","冒险","魔法","异世界","末日","热血","恐怖","恋爱","系统","机甲","科幻","妖怪"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "daluzongyi": {"cf": ["喜剧","脱口秀","竞技","访谈","美食","选秀","明星","舞蹈","生活","真人秀","音乐","文化","旅游","游戏","亲子","情感","搞笑"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "gangtaizongyi": {"cf": ["资讯","娱乐","明星","音乐","美食","舞蹈","生活","脱口秀","旅游","情感","真人秀","搞笑","游戏","访谈","选秀","时尚"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "oumeizongyi": {"cf": ["旅行","竞技","美食","时尚","搞笑","舞蹈","纪录","喜剧","音乐","脱口秀","挑战","选秀","生活","真人秀","访谈","明星"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "rihanzongyi": {"cf": ["搞笑","真人秀","选秀","访谈","竞技","游戏","偶像","观察","明星","生活","恋爱","音乐","旅行","情感","美食","舞蹈"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
+    "jilupian": {"cf": ["自然","人物","动物","旅行","历史","科学","宇宙","人文","美食"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
 }
 
-# 无地区/年份/语言筛选面板(站点本身没有), 仅子分类导航
+# 年份显示名(网站写"更早90年代以前", 表单值写"90以前")
+_YF_LABEL = {"90以前": "更早90年代以前"}
+# 由源码筛选数据生成 TVBox filters: 聚合页无面板(与网站一致), 叶子页 cf+yf
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
+    _fd = FILTER_DATA.get(_tid)
+    if not _fd:
+        FILTERS[_tid] = []
+        continue
     _rows = []
-    if _SUBTYPE_MAP.get(_tid):
-        _rows.append({"key": "subtype", "name": "类型",
-                      "value": [{"n": "全部", "v": ""}] +
-                               [{"n": n, "v": v} for n, v in _SUBTYPE_MAP[_tid]]})
+    _cf = [{"n": x, "v": x} for x in _fd.get("cf", [])]
+    if _cf:
+        _rows.append({"key": "cf", "name": "按类型",
+                      "value": [{"n": "全部", "v": ""}] + _cf})
+    _yf = [{"n": _YF_LABEL.get(x, x), "v": x} for x in _fd.get("yf", [])]
+    if _yf:
+        _rows.append({"key": "yf", "name": "按年份",
+                      "value": [{"n": "全部", "v": ""}] + _yf})
     FILTERS[_tid] = _rows
 
-# ===== 伦理片 ID 集合 (网站 /xxyc/lunlipian/ 分类全部影片, 无条件剔除) =====
-LUNLI_IDS = set("""77565232 89897412 67634540 95169577 35463940 64839680 73896881 34032810
-19313105 49099748 98452227 43443585 4077959 21797870 53916947 852427 47932412 82863507
-42119977 37497307 30199235 98104994 74288339 83755486 82565559 24444875 76651408 69147244
-58451702 62863058 56264139 2680448 78897581 17360939 98934633 79021353 5613627 5018850
-10173584 27970431 22965417 5120242 17270040 47083377 98881618 42551606 74124445 11423078
-95821099 88182346 5032116 25185269 71294685 18963261 96603318""".split())
+# ===== 成人/伦理片 ID 黑名单 (无条件剔除; 纯ID精确匹配, 绝不用宽泛词误杀正常片) =====
+# 来源: 网站 /xxyc/lunlipian/ 分类当前全部影片 + 历史伦理片ID(防换ID回锅) + 2部确认成人片(网站未归入伦理分类)
+# 注意: 2026-12 复核发现旧版用"诱惑/儿媳/做爱"等词误杀了《妻子的诱惑2008》《不屈的儿媳》
+#       《女友的妹妹~充满诱惑的三角关系》《什么叫做爱2》等正常剧, 已全部改为纯ID匹配
+ADULT_IDS = set("""10173584 11423078 15015450 163767 17270040 17360939 18963261 19313105
+19951572 21797870 22965417 24444875 25185269 2680448 27970431 30199235
+34032810 35463940 3661299 37497307 4077959 40841389 42119977 42551606
+43443585 47083377 47932412 49099748 5018850 5032116 5120242 53916947
+5613627 56264139 56507953 58451702 62863058 63678685 64839680 67634540
+69147244 71294685 73746042 73896881 74124445 74288339 76651408 77565232
+78897581 79021353 82565559 82863507 83755486 852427 88182346 89897412
+95169577 95232874 95821099 96603318 98104994 98452227 98881618 98934633""".split())
+LUNLI_IDS = ADULT_IDS  # 兼容旧引用
 
-# 精准成人关键词 (均为2字以上明确成人词, 不用单字避免误杀)
-_ADULT_WORDS = [
-    "色情", "肉欲", "性爱", "性侵", "性感", "性启", "性迷宫", "做爱", "乱伦",
-    "强奸", "艳妃", "艳谭", "情欲", "偷香", "窃欲", "交合", "色欲",
-    "诱惑", "私密", "下流", "公公", "儿媳", "岳母", "女婿", "小姨子",
-    "姐夫", "人妻", "熟女", "少妇", "美妇", "大胸", "内衣", "裸照",
-    "嫖娼", "春药", "成人", "伦理", "番号", "偷拍", "偷窥", "快感",
-    "放纵", "手指搅乱", "不穿", "征服的绝伦", "丈夫不在", "迫我",
-]
-# 精确短语(命中即成人)
-_ADULT_PHRASES = [
-    "欲望办公室", "色情会所", "肉欲横流", "美国禁忌", "媳妇的诱惑",
-    "邻家姐姐", "交替伴侣", "俏丽亚洲风情", "华丽的外出", "无法抗拒的诱惑",
-    "偷香窃欲", "女教师日记", "隔壁情事", "三人同行", "大胸女前辈",
-    "授课到天亮", "伦理教养", "唐朝艳妃", "湿濡的情欲", "夫妻性爱",
-    "打烊后只剩两个人", "岳母的诱惑", "白衣天使的故事", "转瞬之痒",
-    "艾曼纽在太空", "聊斋艳谭", "与僧侣交合", "欲望的游戏", "丈夫不在公公",
-    "被不穿内衣的儿媳", "性启蒙", "花花公子:性感泼妇", "一天天",
-]
-
+# ===== 过滤策略(2026-12 重点修正) =====
+# 只用 ID 黑名单精确匹配, 绝不用标题词匹配!
+# 血泪教训: 旧版用"诱惑/儿媳/做爱/性感/成人"等词, 误杀了《妻子的诱惑2008》《不屈的儿媳》《女友的妹妹~充满诱惑的三角关系》《什么叫做爱2》等正常剧
+# 用户强调"除伦理片/成人片外数量必须与网站完全一致, 不要因过滤减少大量正常影片", 故改为纯ID。
+# 伦理片在网站是独立分类 /xxyc/lunlipian/, ADULT_IDS 已收录其当前全部影片 + 历史ID(防回锅) + 2部确认成人但网站未归入伦理分类的片子; 逐分类核对误杀=0。
 def is_adult(vid, title):
-    """伦理片ID集合 + 精准成人词 双重过滤"""
-    if str(vid) in LUNLI_IDS:
-        return True
-    t = title or ""
-    for p in _ADULT_PHRASES:
-        if p in t:
-            return True
-    for w in _ADULT_WORDS:
-        if w in t:
-            return True
-    return False
+    """仅按 ID 黑名单精确过滤, 不看标题, 绝无误杀"""
+    return str(vid) in ADULT_IDS
 
 
 # ===================== 正则 =====================
@@ -191,7 +238,7 @@ class Spider(Spider):
             return "https://" + url[7:]
         return url
 
-    def _fetch(self, url, timeout=15, headers=None, retry=3):
+    def _fetch(self, url, timeout=15, headers=None, retry=3, method="GET", data=None):
         h = dict(self.headers)
         if headers:
             h.update(headers)
@@ -201,7 +248,10 @@ class Spider(Spider):
         for u in (primary, alt):
             for i in range(retry):
                 try:
-                    rsp = self.fetch(u, headers=h, timeout=timeout)
+                    try:
+                        rsp = self.fetch(u, headers=h, timeout=timeout, method=method, data=data)
+                    except TypeError:
+                        rsp = self.fetch(u, headers=h, timeout=timeout)
                     if hasattr(rsp, "text"):
                         txt = rsp.text or ""
                     elif hasattr(rsp, "content"):
@@ -218,6 +268,39 @@ class Spider(Spider):
                     time.sleep(0.2)
             self.log("fetch 切换 %s -> %s" % (u.split("/")[0], str(last)[:80]))
         self.log("fetch FAIL %s" % url)
+        return ""
+
+    def _fetch_post(self, path, fields, timeout=15):
+        """按网站筛选面板 POST /show/{slug}/; 真机精简 fetch 不支持 POST 时用 urllib 兜底。
+        fields: dict, 如 {'cf':'抗战','af':'','lf':'','yf':'','tf':''}"""
+        body = urllib.parse.urlencode(fields).encode("utf-8")
+        h = dict(self.headers)
+        h["Content-Type"] = "application/x-www-form-urlencoded"
+        h["Content-Length"] = str(len(body))
+        h["Origin"] = self.site_url
+        h["Referer"] = self.site_url + path
+        url = self.site_url + path
+        # 1) 优先用 SDK fetch (本地/完整环境支持 POST)
+        try:
+            txt = self._fetch(url, timeout=timeout, headers=h,
+                              method="POST", data=body, retry=1)
+            if txt and 'xxyd/' in txt:
+                return txt
+        except Exception:
+            pass
+        # 2) 真机精简 fetch 兜底: urllib 直接 POST
+        try:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            req = urllib.request.Request(url, data=body, headers=h, method="POST")
+            resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            raw = resp.read()
+            txt = raw.decode("utf-8", "ignore")
+            if txt:
+                return txt
+        except Exception as e:
+            self.log("POST 兜底失败 %s -> %s" % (path, str(e)[:80]))
         return ""
 
     def _fix_url(self, url):
@@ -244,12 +327,18 @@ class Spider(Spider):
         s = re.sub(r"\n{2,}", "\n", s)
         return s.strip()
 
-    def _extract_videos(self, html):
+    def _extract_videos(self, html, main_only=False):
         videos = []
         seen = set()
         if not html:
             return videos
-        for vid, attrs in _RE_CARD.findall(html):
+        scope = html
+        if main_only:
+            # 主列表: <ul class="stui-vodlist clearfix">; 排除排行榜 stui-vodlist__text
+            mb = re.search(r'<ul class="stui-vodlist[^"]*\bclearfix\b[^"]*">([\s\S]*?)</ul>', html, re.I)
+            if mb:
+                scope = mb.group(1)
+        for vid, attrs in _RE_CARD.findall(scope):
             if vid in seen:
                 continue
             mt = _RE_TITLE.search(attrs)
@@ -279,20 +368,37 @@ class Spider(Spider):
 
     # ---------- 分类/子分类(单页全量, 无分页) ----------
     def categoryContent(self, tid, pg, filter, extend):
-        page = int(pg) if str(pg).isdigit() else 1
         if isinstance(extend, str):
             try:
                 extend = json.loads(extend)
             except Exception:
                 extend = {}
         extend = {k: v for k, v in (extend or {}).items()
-                  if v and v not in ("全部", "全部剧集")}
-        slug = extend.get("subtype") or tid  # 子分类替换路径
-        url = "%s/xxyc/%s/" % (self.site_url, slug)
-        html = self._fetch(url)
-        videos = self._extract_videos(html)
+                  if v and v not in ("全部", "全部剧集", "全部筛选")}
+        slug = tid
+        # 显示名 -> 表单值 (更早90年代以前 -> 90以前)
+        _rev = {v: k for k, v in _YF_LABEL.items()}
+        cf = str(extend.get("cf", "") or "").strip()
+        yf = str(extend.get("yf", "") or "").strip()
+        yf = _rev.get(yf, yf)
+        # 只对该叶子分类真实支持的维度提交, 避免网站忽略/串类
+        fd = FILTER_DATA.get(slug, {})
+        if cf and cf not in fd.get("cf", []):
+            cf = ""
+        if yf and yf not in fd.get("yf", []):
+            yf = ""
+        if cf or yf:
+            # 筛选: POST /show/{slug}/ -> 只取主列表(排除排行榜/推荐位)
+            fields = {"cf": cf, "af": "", "lf": "", "yf": yf, "tf": ""}
+            html = self._fetch_post("/show/%s/" % slug, fields)
+            self.log("筛选: %s cf=%s yf=%s" % (slug, cf, yf))
+            videos = self._extract_videos(html, main_only=True)
+        else:
+            # 无筛选: 保持全页提取(数量口径与站点明文一致)
+            html = self._fetch("%s/xxyc/%s/" % (self.site_url, slug))
+            self.log("分类: %s (无筛选)" % slug)
+            videos = self._extract_videos(html)
         total = len(videos)
-        self.log("category: %s -> %d 条" % (slug, total))
         return {
             "list": videos, "page": 1, "pagecount": 1,
             "limit": total or 1, "total": total,
