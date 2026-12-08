@@ -78,39 +78,40 @@ DEFAULT_PIC = HOST + "/static/zmb/img/load.jpg"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 # 一级分类 = 网站顶部导航(聚合页) + 全部叶子分类(逐字取自源码; 伦理片 lunlipian 剔除)
+# 一级分类 = 网站顶部导航(电影/电视剧/动漫/综艺/纪录片), 伦理片 lunlipian 剔除
 CLASSES = [
     {"type_id": "dianying", "type_name": "电影"},
-    {"type_id": "dongzuopian", "type_name": "动作片"},
-    {"type_id": "xijupian", "type_name": "喜剧片"},
-    {"type_id": "aiqingpian", "type_name": "爱情片"},
-    {"type_id": "kehuanpian", "type_name": "科幻片"},
-    {"type_id": "kongbupian", "type_name": "恐怖片"},
-    {"type_id": "juqingpian", "type_name": "剧情片"},
-    {"type_id": "zhanzhengpian", "type_name": "战争片"},
-    {"type_id": "fanzuipian", "type_name": "犯罪片"},
-    {"type_id": "guzhuangpian", "type_name": "古装片"},
     {"type_id": "dianshiju", "type_name": "电视剧"},
-    {"type_id": "guochanju", "type_name": "国产剧"},
-    {"type_id": "hanguoju", "type_name": "韩剧"},
-    {"type_id": "oumeiju", "type_name": "欧美剧"},
-    {"type_id": "ribenju", "type_name": "日剧"},
-    {"type_id": "xianggangju", "type_name": "港剧"},
-    {"type_id": "taiguoju", "type_name": "泰剧"},
-    {"type_id": "taiwanju", "type_name": "台剧"},
-    {"type_id": "duanju", "type_name": "短剧"},
     {"type_id": "dongman", "type_name": "动漫"},
-    {"type_id": "guochandongman", "type_name": "国产动漫"},
-    {"type_id": "dongmandianying", "type_name": "动漫电影"},
-    {"type_id": "jingdiandonghua", "type_name": "经典动画"},
-    {"type_id": "oumeidongman", "type_name": "欧美动漫"},
-    {"type_id": "rimanhanman", "type_name": "日漫韩漫"},
     {"type_id": "zongyi", "type_name": "综艺"},
-    {"type_id": "daluzongyi", "type_name": "大陆综艺"},
-    {"type_id": "gangtaizongyi", "type_name": "港台综艺"},
-    {"type_id": "oumeizongyi", "type_name": "欧美综艺"},
-    {"type_id": "rihanzongyi", "type_name": "日韩综艺"},
     {"type_id": "jilupian", "type_name": "纪录片"},
 ]
+
+# 聚合分类 -> 子分类(leaf slug, 显示名), 顺序逐字取自网站导航
+SUBCATS = {
+    "dianying": [
+        ("dongzuopian", "动作片"), ("xijupian", "喜剧片"),
+        ("aiqingpian", "爱情片"), ("kehuanpian", "科幻片"),
+        ("kongbupian", "恐怖片"), ("juqingpian", "剧情片"),
+        ("zhanzhengpian", "战争片"), ("fanzuipian", "犯罪片"),
+        ("guzhuangpian", "古装片"),
+    ],
+    "dianshiju": [
+        ("guochanju", "国产剧"), ("hanguoju", "韩剧"),
+        ("oumeiju", "欧美剧"), ("ribenju", "日剧"),
+        ("xianggangju", "港剧"), ("taiguoju", "泰剧"),
+        ("taiwanju", "台剧"), ("duanju", "短剧"),
+    ],
+    "dongman": [
+        ("guochandongman", "国产动漫"), ("dongmandianying", "动漫电影"),
+        ("jingdiandonghua", "经典动画"), ("oumeidongman", "欧美动漫"),
+        ("rimanhanman", "日漫韩漫"),
+    ],
+    "zongyi": [
+        ("daluzongyi", "大陆综艺"), ("gangtaizongyi", "港台综艺"),
+        ("oumeizongyi", "欧美综艺"), ("rihanzongyi", "日韩综艺"),
+    ],
+}
 
 FILTER_DATA = {
     "dongzuopian": {"cf": ["杀手","追杀","硬汉","复仇","枪战","特工","间谍","格斗","功夫","狙击"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
@@ -144,24 +145,47 @@ FILTER_DATA = {
 
 # 年份显示名(网站写"更早90年代以前", 表单值写"90以前")
 _YF_LABEL = {"90以前": "更早90年代以前"}
-# 由源码筛选数据生成 TVBox filters: 聚合页无面板(与网站一致), 叶子页 cf+yf
+
+
+def _yf_vals(slug):
+    return [_YF_LABEL.get(x, x) for x in FILTER_DATA.get(slug, {}).get("yf", [])]
+
+
+# TVBox filters(静态): 聚合分类=类型(子分类)+按类型(子分类cf并集)+按年份(并集);
+# 纪录片本身是叶子, 直接用网站的 cf+yf 面板
 FILTERS = {}
-for _c in CLASSES:
-    _tid = _c["type_id"]
-    _fd = FILTER_DATA.get(_tid)
-    if not _fd:
-        FILTERS[_tid] = []
-        continue
-    _rows = []
-    _cf = [{"n": x, "v": x} for x in _fd.get("cf", [])]
-    if _cf:
+for _tid in ("dianying", "dianshiju", "dongman", "zongyi"):
+    _subs = [{"n": n, "v": s_} for s_, n in SUBCATS[_tid]]
+    _cfu, _yfu = [], []
+    for s_, _n in SUBCATS[_tid]:
+        for x in FILTER_DATA.get(s_, {}).get("cf", []):
+            if x not in _cfu:
+                _cfu.append(x)
+        for x in FILTER_DATA.get(s_, {}).get("yf", []):
+            if x not in _yfu:
+                _yfu.append(x)
+    _rows = [{"key": "sub", "name": "类型",
+              "value": [{"n": "全部", "v": ""}] + _subs}]
+    if _cfu:
         _rows.append({"key": "cf", "name": "按类型",
-                      "value": [{"n": "全部", "v": ""}] + _cf})
-    _yf = [{"n": _YF_LABEL.get(x, x), "v": x} for x in _fd.get("yf", [])]
-    if _yf:
+                      "value": [{"n": "全部", "v": ""}]
+                      + [{"n": x, "v": x} for x in _cfu]})
+    if _yfu:
         _rows.append({"key": "yf", "name": "按年份",
-                      "value": [{"n": "全部", "v": ""}] + _yf})
+                      "value": [{"n": "全部", "v": ""}]
+                      + [{"n": x, "v": x} for x in _yfu]})
     FILTERS[_tid] = _rows
+
+_fd = FILTER_DATA.get("jilupian", {})
+_jr = []
+if _fd.get("cf"):
+    _jr.append({"key": "cf", "name": "按类型",
+                "value": [{"n": "全部", "v": ""}]
+                + [{"n": x, "v": x} for x in _fd["cf"]]})
+if _fd.get("yf"):
+    _jr.append({"key": "yf", "name": "按年份",
+                "value": [{"n": "全部", "v": ""}] + _yf_vals("jilupian")})
+FILTERS["jilupian"] = _jr
 
 # ===== 成人/伦理片 ID 黑名单 (无条件剔除; 纯ID精确匹配, 绝不用宽泛词误杀正常片) =====
 # 来源: 网站 /xxyc/lunlipian/ 分类当前全部影片 + 历史伦理片ID(防换ID回锅) + 2部确认成人片(网站未归入伦理分类)
@@ -366,7 +390,7 @@ class Spider(Spider):
         html = self._fetch(self.site_url + "/")
         return {"list": self._extract_videos(html)}
 
-    # ---------- 分类/子分类(单页全量, 无分页) ----------
+    # ---------- 分类(5个一级; 子分类与 cf/yf 由 extend 组合路由) ----------
     def categoryContent(self, tid, pg, filter, extend):
         if isinstance(extend, str):
             try:
@@ -375,29 +399,60 @@ class Spider(Spider):
                 extend = {}
         extend = {k: v for k, v in (extend or {}).items()
                   if v and v not in ("全部", "全部剧集", "全部筛选")}
-        slug = tid
-        # 显示名 -> 表单值 (更早90年代以前 -> 90以前)
         _rev = {v: k for k, v in _YF_LABEL.items()}
         cf = str(extend.get("cf", "") or "").strip()
         yf = str(extend.get("yf", "") or "").strip()
         yf = _rev.get(yf, yf)
-        # 只对该叶子分类真实支持的维度提交, 避免网站忽略/串类
-        fd = FILTER_DATA.get(slug, {})
-        if cf and cf not in fd.get("cf", []):
-            cf = ""
-        if yf and yf not in fd.get("yf", []):
-            yf = ""
-        if cf or yf:
-            # 筛选: POST /show/{slug}/ -> 只取主列表(排除排行榜/推荐位)
+        sub = str(extend.get("sub", "") or "").strip()
+        if sub not in FILTER_DATA:
+            sub = ""
+        # 路由: 一级聚合 -> 选中子分类(leaf); 叶子(tid本身有面板) -> tid
+        if tid in SUBCATS:
+            slug = sub
+        elif tid in FILTER_DATA:
+            slug = tid
+        else:
+            slug = sub or tid
+
+        if slug and (cf or yf):
+            # 子分类(或叶子) + 筛选: POST /show/{slug}/, 只取主列表
+            fd = FILTER_DATA.get(slug, {})
+            if cf and cf not in fd.get("cf", []):
+                cf = ""
+            if yf and yf not in fd.get("yf", []):
+                yf = ""
+        if slug and (cf or yf):
             fields = {"cf": cf, "af": "", "lf": "", "yf": yf, "tf": ""}
             html = self._fetch_post("/show/%s/" % slug, fields)
             self.log("筛选: %s cf=%s yf=%s" % (slug, cf, yf))
             videos = self._extract_videos(html, main_only=True)
-        else:
+        elif slug:
             # 无筛选: 保持全页提取(数量口径与站点明文一致)
             html = self._fetch("%s/xxyc/%s/" % (self.site_url, slug))
             self.log("分类: %s (无筛选)" % slug)
             videos = self._extract_videos(html)
+        else:
+            if not cf and not yf:
+                # 聚合"全部"无筛选: 聚合页全页提取(数量口径与站点明文一致)
+                html = self._fetch("%s/xxyc/%s/" % (self.site_url, tid))
+                self.log("聚合分类: %s (无筛选)" % tid)
+                videos = self._extract_videos(html)
+            else:
+                # 聚合"全部" + cf/yf: 网站无聚合筛选页, 遍历子分类合并(每类只提交自己支持的维度)
+                videos, seen = [], set()
+                for s_, _n in SUBCATS.get(tid, []):
+                    fd = FILTER_DATA.get(s_, {})
+                    c2 = cf if cf in fd.get("cf", []) else ""
+                    y2 = yf if yf in fd.get("yf", []) else ""
+                    if not c2 and not y2:
+                        continue
+                    fields = {"cf": c2, "af": "", "lf": "", "yf": y2, "tf": ""}
+                    h2 = self._fetch_post("/show/%s/" % s_, fields)
+                    for v in self._extract_videos(h2, main_only=True):
+                        if v["vod_id"] not in seen:
+                            seen.add(v["vod_id"])
+                            videos.append(v)
+                self.log("聚合筛选: %s cf=%s yf=%s -> %d 条" % (tid, cf, yf, len(videos)))
         total = len(videos)
         return {
             "list": videos, "page": 1, "pagecount": 1,
