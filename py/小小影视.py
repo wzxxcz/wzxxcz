@@ -700,6 +700,16 @@ class Spider(Spider):
         except Exception:
             return []
 
+    def _encode_nonascii(self, url):
+        """对 URL 中非 ASCII 字符做 percent-encode(等价浏览器自动编码行为)。
+        只动中文等字符, 不碰已有的 %XX 序列与 ASCII 结构, 否则会二次编码破坏 URL。
+        实测: 网站播放页 videoSrc 可能含中文路径(如 /HD中字/index.m3u8),
+        浏览器打开能播(#EXTM3U 47KB), 不编码则播放器报 ascii codec 错误。"""
+        if not url or url.isascii():
+            return url
+        return re.sub(r'[^\x00-\x7F]+',
+                      lambda m: urllib.parse.quote(m.group(0)), url)
+
     # ---------- 播放 ----------
     def playerContent(self, flag, id, vipFlags):
         play_page = id if id.startswith("http") else self._fix_url(id)
@@ -713,6 +723,7 @@ class Spider(Spider):
         mv = _RE_VIDEOSRC.search(html or "")
         if mv:
             url = self._fix_url(mv.group(1))
+            url = self._encode_nonascii(url)
         if url and (".m3u8" in url.lower() or ".mp4" in url.lower()):
             res = {"parse": 0, "playUrl": "", "url": url,
                    "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
