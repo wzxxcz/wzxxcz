@@ -320,12 +320,15 @@ class Spider(Spider):
 
     def _fetch_post(self, path, fields, timeout=15):
         """网站筛选/翻页必须 POST /show/{slug}/ (GET 伪路由无效)。
-        对齐 dyttmo 真机验证过的模式: 直接 SDK fetch(method=POST, data=body),
-        headers 只带 Referer+Content-Type (手动 Content-Length/Origin 会让真机 SDK 异常);
-        TypeError(精简 fetch 不认 method/data)绝不降级 GET(会静默返回未筛选内容), 直接进 urllib 兜底。"""
+        headers 必须带 User-Agent! 实测: 无 UA 的 POST 会被网站防护直接
+        403 Forbidden(真机 SDK fetch 默认无 UA -> 筛选/翻页全空), Referer+UA
+        缺一不可; Content-Length/Origin 手动头仍不加(会让真机 SDK 异常)。
+        TypeError(精简 fetch 不认 method/data)绝不降级 GET(会静默返回未筛选内容),
+        直接进 urllib 兜底。"""
         body = urllib.parse.urlencode(fields).encode("utf-8")
         url = self.site_url + path
-        h = {"Referer": self.site_url + path,
+        h = {"User-Agent": UA,
+             "Referer": self.site_url + path,
              "Content-Type": "application/x-www-form-urlencoded"}
         # 真机 SDK fetch 返回的页面可能是 JSON 包裹转义 HTML(\\" \\r\\n),
         # 不反转义则卡片正则全部失配 -> 空列表 (dyttmo 同款处理)
