@@ -159,6 +159,11 @@ _TF_ROW = {"key": "tf", "name": "字母",
                      + [{"n": ch, "v": ch} for ch in
                         "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z".split()]
                      + [{"n": "0-9", "v": "0-9"}])}
+# 排序行(网站列表上方 tab: 按时间/按人气/按评分 -> catFilter('by',...))
+_BY_ROW = {"key": "by", "name": "排序",
+           "value": [{"n": "按时间", "v": "time"},
+                     {"n": "按人气", "v": "hits"},
+                     {"n": "按评分", "v": "score"}]}
 
 
 # TVBox filters(静态): 聚合分类=类型(子分类)+按类型(cf并集)+按年份(并集)+字母;
@@ -185,6 +190,7 @@ for _tid in ("dianying", "dianshiju", "dongman", "zongyi"):
                       "value": [{"n": "全部", "v": ""}]
                       + [{"n": x, "v": x} for x in _yfu]})
     _rows.append(dict(_TF_ROW))
+    _rows.append(dict(_BY_ROW))
     FILTERS[_tid] = _rows
 
 _fd = FILTER_DATA.get("jilupian", {})
@@ -197,6 +203,7 @@ if _fd.get("yf"):
     _jr.append({"key": "yf", "name": "按年份",
                 "value": [{"n": "全部", "v": ""}] + _yf_vals("jilupian")})
 _jr.append(dict(_TF_ROW))
+_jr.append(dict(_BY_ROW))
 FILTERS["jilupian"] = _jr
 
 # ===== 成人/伦理片 ID 黑名单 (无条件剔除; 纯ID精确匹配, 绝不用宽泛词误杀正常片) =====
@@ -307,33 +314,41 @@ class Spider(Spider):
         return ""
 
     def _fetch_post(self, path, fields, timeout=15):
-        """按网站筛选面板 POST /show/{slug}/; 真机精简 fetch 不支持 POST 时用 urllib 兜底。
-        fields: dict, 如 {'cf':'抗战','af':'','lf':'','yf':'','tf':''}"""
+        """网站筛选/翻页必须 POST /show/{slug}/ (GET 伪路由无效)。
+        对齐 dyttmo 真机验证过的模式: 直接 SDK fetch(method=POST, data=body),
+        headers 只带 Referer+Content-Type (手动 Content-Length/Origin 会让真机 SDK 异常);
+        TypeError(精简 fetch 不认 method/data)绝不降级 GET(会静默返回未筛选内容), 直接进 urllib 兜底。"""
         body = urllib.parse.urlencode(fields).encode("utf-8")
-        h = dict(self.headers)
-        h["Content-Type"] = "application/x-www-form-urlencoded"
-        h["Content-Length"] = str(len(body))
-        h["Origin"] = self.site_url
-        h["Referer"] = self.site_url + path
         url = self.site_url + path
-        # 1) 优先用 SDK fetch (本地/完整环境支持 POST)
+        h = {"Referer": self.site_url + path,
+             "Content-Type": "application/x-www-form-urlencoded"}
+        # 1) SDK fetch POST (真机验证可用)
         try:
-            txt = self._fetch(url, timeout=timeout, headers=h,
-                              method="POST", data=body, retry=1)
-            if txt and 'xxyd/' in txt:
+            rsp = self.fetch(url, headers=h, timeout=timeout,
+                             method="POST", data=body)
+            if hasattr(rsp, "text"):
+                txt = rsp.text or ""
+            elif hasattr(rsp, "content"):
+                txt = rsp.content.decode("utf-8", "ignore")
+            else:
+                txt = str(rsp)
+            if txt and "xxyd/" in txt:
                 return txt
-        except Exception:
-            pass
-        # 2) 真机精简 fetch 兜底: urllib 直接 POST
+        except TypeError:
+            pass  # 精简 fetch 不支持 POST -> 不降级, 进兜底
+        except Exception as e:
+            self.log("SDK POST 异常 %s: %s" % (path, str(e)[:80]))
+        # 2) urllib 兜底
         try:
+            h2 = dict(self.headers)
+            h2.update(h)
             ctx = ssl.create_default_context()
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-            req = urllib.request.Request(url, data=body, headers=h, method="POST")
+            req = urllib.request.Request(url, data=body, headers=h2, method="POST")
             resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-            raw = resp.read()
-            txt = raw.decode("utf-8", "ignore")
-            if txt:
+            txt = resp.read().decode("utf-8", "ignore")
+            if txt and "xxyd/" in txt:
                 return txt
         except Exception as e:
             self.log("POST 兜底失败 %s -> %s" % (path, str(e)[:80]))
@@ -434,6 +449,9 @@ class Spider(Spider):
         tf = str(extend.get("tf", "") or "").strip()
         if tf not in ("", "0-9") and not re.match(r'^[A-Z]$', tf):
             tf = ""
+        by = str(extend.get("by", "") or "").strip()
+        if by not in ("time", "hits", "score"):
+            by = ""
         sub = str(extend.get("sub", "") or "").strip()
         if sub not in FILTER_DATA:
             sub = ""
@@ -459,12 +477,13 @@ class Spider(Spider):
                 if yf and yf not in fd.get("yf", []):
                     yf = ""
                 fields = {"cf": cf, "af": "", "lf": "", "yf": yf,
-                          "tf": tf, "page": str(page)}
+                          "tf": tf, "by": by, "page": str(page)}
                 html = self._fetch_post("/show/%s/" % slug, fields)
-                self.log("筛选: %s cf=%s yf=%s tf=%s p=%d" % (slug, cf, yf, tf, page))
+                self.log("筛选: %s cf=%s yf=%s tf=%s by=%s p=%d"
+                         % (slug, cf, yf, tf, by, page))
             elif page > 1:
                 fields = {"cf": "", "af": "", "lf": "", "yf": "", "tf": "",
-                          "page": str(page)}
+                          "by": "", "page": str(page)}
                 html = self._fetch_post("/show/%s/" % slug, fields)
                 self.log("翻页: %s p=%d" % (slug, page))
             else:
