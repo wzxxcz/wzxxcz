@@ -143,8 +143,8 @@ FILTER_DATA = {
     "jilupian": {"cf": ["自然","人物","动物","旅行","历史","科学","宇宙","人文","美食"], "yf": ["2026","2025","2024","2023","2022","2021","2020","2019-2010","2009-2000","1999-1990","90以前"]},
 }
 
-# 年份显示名(网站写"更早90年代以前", 表单值写"90以前")
-_YF_LABEL = {"90以前": "更早90年代以前"}
+# 年份显示名(网站写"更早90年以前", 表单值写"90以前")
+_YF_LABEL = {"90以前": "更早90年以前"}
 
 
 def _yf_vals(slug):
@@ -153,8 +153,16 @@ def _yf_vals(slug):
             for x in FILTER_DATA.get(slug, {}).get("yf", [])]
 
 
-# TVBox filters(静态): 聚合分类=类型(子分类)+按类型(子分类cf并集)+按年份(并集);
-# 纪录片本身是叶子, 直接用网站的 cf+yf 面板
+# 字母筛选行(网站全部筛选页都有: 全部+A-Z+0-9)
+_TF_ROW = {"key": "tf", "name": "字母",
+           "value": ([{"n": "全部", "v": ""}]
+                     + [{"n": ch, "v": ch} for ch in
+                        "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z".split()]
+                     + [{"n": "0-9", "v": "0-9"}])}
+
+
+# TVBox filters(静态): 聚合分类=类型(子分类)+按类型(cf并集)+按年份(并集)+字母;
+# 纪录片本身是叶子, 直接用网站的 cf+yf+字母 面板
 FILTERS = {}
 for _tid in ("dianying", "dianshiju", "dongman", "zongyi"):
     _subs = [{"n": n, "v": s_} for s_, n in SUBCATS[_tid]]
@@ -176,6 +184,7 @@ for _tid in ("dianying", "dianshiju", "dongman", "zongyi"):
         _rows.append({"key": "yf", "name": "按年份",
                       "value": [{"n": "全部", "v": ""}]
                       + [{"n": x, "v": x} for x in _yfu]})
+    _rows.append(dict(_TF_ROW))
     FILTERS[_tid] = _rows
 
 _fd = FILTER_DATA.get("jilupian", {})
@@ -187,6 +196,7 @@ if _fd.get("cf"):
 if _fd.get("yf"):
     _jr.append({"key": "yf", "name": "按年份",
                 "value": [{"n": "全部", "v": ""}] + _yf_vals("jilupian")})
+_jr.append(dict(_TF_ROW))
 FILTERS["jilupian"] = _jr
 
 # ===== 成人/伦理片 ID 黑名单 (无条件剔除; 纯ID精确匹配, 绝不用宽泛词误杀正常片) =====
@@ -361,25 +371,40 @@ class Spider(Spider):
         scope = html
         if main_only:
             # 主列表: <ul class="stui-vodlist clearfix">; 排除排行榜 stui-vodlist__text
-            mb = re.search(r'<ul class="stui-vodlist[^"]*\bclearfix\b[^"]*">([\s\S]*?)</ul>', html, re.I)
+            mb = re.search(r'<ul class="stui-vodlist[^"]*\bclearfix\b[^"]*">([\s\S]*?)</ul>',
+                           html, re.I)
             if mb:
                 scope = mb.group(1)
-        for vid, attrs in _RE_CARD.findall(scope):
+        # 按卡片块解析: 块内 thumb 链接(id/标题/图) + 标题下灰字演员行 + pic-text 更新集数
+        for part in re.split(r'<li\b[^>]*>', scope)[1:]:
+            part = part.split('</li>')[0]
+            m = re.search(r'href="/xxyd/(\d+)/"[^>]*title="([^"]*)"', part, re.I)
+            if not m:
+                continue
+            vid, title = m.group(1), m.group(2)
+            mp = _RE_PICATTR.search(part)
+            pic = mp.group(1) if mp else ""
             if vid in seen:
                 continue
-            mt = _RE_TITLE.search(attrs)
-            title = mt.group(1) if mt else ""
-            mp = _RE_PICATTR.search(attrs)
-            pic = mp.group(1) if mp else ""
             # 无条件剔除伦理片/成人片
             if is_adult(vid, title):
                 continue
             seen.add(vid)
+            # 副标题与网站一致: 卡片标题下灰字 = 演员串; 无演员行则用 pic-text(更新至第X集/HD)
+            remark = ""
+            mr = re.search(r'<p class="text[^"]*text-muted[^"]*">\s*([^<]+?)\s*</p>',
+                           part, re.I)
+            if mr:
+                remark = re.sub(r'\s+', ' ', mr.group(1)).strip()
+            else:
+                mt2 = re.search(r'class="pic-text[^"]*"[^>]*>\s*([^<]+?)\s*<', part, re.I)
+                if mt2:
+                    remark = re.sub(r'\s+', ' ', mt2.group(1)).strip()
             videos.append({
                 "vod_id": "/xxyd/%s/" % vid,
                 "vod_name": self._clean(title)[:100] or vid,
                 "vod_pic": self._fix_url(pic) or ("%s/xxyd/%s.jpg" % (self.site_url, vid)),
-                "vod_remarks": "",
+                "vod_remarks": self._clean(remark),
             })
         self.log("  提取(已过滤成人) %d 条" % len(videos))
         return videos
@@ -392,7 +417,7 @@ class Spider(Spider):
         html = self._fetch(self.site_url + "/")
         return {"list": self._extract_videos(html)}
 
-    # ---------- 分类(5个一级; 子分类与 cf/yf 由 extend 组合路由) ----------
+    # ---------- 分类(与网站逐页一致: 叶子走 /show/{slug}/ 36条/页, 聚合走主列表) ----------
     def categoryContent(self, tid, pg, filter, extend):
         if isinstance(extend, str):
             try:
@@ -401,10 +426,14 @@ class Spider(Spider):
                 extend = {}
         extend = {k: v for k, v in (extend or {}).items()
                   if v and v not in ("全部", "全部剧集", "全部筛选")}
+        page = int(pg) if str(pg).isdigit() and int(pg) > 0 else 1
         _rev = {v: k for k, v in _YF_LABEL.items()}
         cf = str(extend.get("cf", "") or "").strip()
         yf = str(extend.get("yf", "") or "").strip()
         yf = _rev.get(yf, yf)
+        tf = str(extend.get("tf", "") or "").strip()
+        if tf not in ("", "0-9") and not re.match(r'^[A-Z]$', tf):
+            tf = ""
         sub = str(extend.get("sub", "") or "").strip()
         if sub not in FILTER_DATA:
             sub = ""
@@ -416,49 +445,66 @@ class Spider(Spider):
         else:
             slug = sub or tid
 
-        if slug and (cf or yf):
-            # 子分类(或叶子) + 筛选: POST /show/{slug}/, 只取主列表
-            fd = FILTER_DATA.get(slug, {})
-            if cf and cf not in fd.get("cf", []):
-                cf = ""
-            if yf and yf not in fd.get("yf", []):
-                yf = ""
-        if slug and (cf or yf):
-            fields = {"cf": cf, "af": "", "lf": "", "yf": yf, "tf": ""}
-            html = self._fetch_post("/show/%s/" % slug, fields)
-            self.log("筛选: %s cf=%s yf=%s" % (slug, cf, yf))
-            videos = self._extract_videos(html, main_only=True)
-        elif slug:
-            # 无筛选: 保持全页提取(数量口径与站点明文一致)
-            html = self._fetch("%s/xxyc/%s/" % (self.site_url, slug))
-            self.log("分类: %s (无筛选)" % slug)
-            videos = self._extract_videos(html)
-        else:
-            if not cf and not yf:
-                # 聚合"全部"无筛选: 聚合页全页提取(数量口径与站点明文一致)
-                html = self._fetch("%s/xxyc/%s/" % (self.site_url, tid))
-                self.log("聚合分类: %s (无筛选)" % tid)
-                videos = self._extract_videos(html)
+        def get_pagecount(html):
+            mm = re.findall(r"catOpenPicker\(this,\s*\d+\s*,\s*(\d+)\s*,\s*'catGoPage'\)",
+                            html or "")
+            return int(mm[-1]) if mm else 1
+
+        if slug:
+            # 叶子分类: 与网站筛选页一致, 36条/页, POST 翻页
+            if cf or yf or tf:
+                fd = FILTER_DATA.get(slug, {})
+                if cf and cf not in fd.get("cf", []):
+                    cf = ""
+                if yf and yf not in fd.get("yf", []):
+                    yf = ""
+                fields = {"cf": cf, "af": "", "lf": "", "yf": yf,
+                          "tf": tf, "page": str(page)}
+                html = self._fetch_post("/show/%s/" % slug, fields)
+                self.log("筛选: %s cf=%s yf=%s tf=%s p=%d" % (slug, cf, yf, tf, page))
+            elif page > 1:
+                fields = {"cf": "", "af": "", "lf": "", "yf": "", "tf": "",
+                          "page": str(page)}
+                html = self._fetch_post("/show/%s/" % slug, fields)
+                self.log("翻页: %s p=%d" % (slug, page))
             else:
-                # 聚合"全部" + cf/yf: 网站无聚合筛选页, 遍历子分类合并(每类只提交自己支持的维度)
-                videos, seen = [], set()
-                for s_, _n in SUBCATS.get(tid, []):
-                    fd = FILTER_DATA.get(s_, {})
-                    c2 = cf if cf in fd.get("cf", []) else ""
-                    y2 = yf if yf in fd.get("yf", []) else ""
-                    if not c2 and not y2:
-                        continue
-                    fields = {"cf": c2, "af": "", "lf": "", "yf": y2, "tf": ""}
-                    h2 = self._fetch_post("/show/%s/" % s_, fields)
-                    for v in self._extract_videos(h2, main_only=True):
-                        if v["vod_id"] not in seen:
-                            seen.add(v["vod_id"])
-                            videos.append(v)
-                self.log("聚合筛选: %s cf=%s yf=%s -> %d 条" % (tid, cf, yf, len(videos)))
-        total = len(videos)
+                html = self._fetch("%s/show/%s/" % (self.site_url, slug))
+                self.log("分类: %s 第1页 (无筛选)" % slug)
+            videos = self._extract_videos(html, main_only=True)
+            pagecount = get_pagecount(html)
+            total = pagecount * len(videos) if videos else 0
+            return {
+                "list": videos, "page": page, "pagecount": pagecount,
+                "limit": len(videos) or 36, "total": total,
+            }
+        if cf or yf or tf:
+            # 聚合"全部"+筛选: 网站无聚合筛选页, 遍历子分类合并(每类只提交自己支持的维度)
+            videos, seen = [], set()
+            for s_, _n in SUBCATS.get(tid, []):
+                fd = FILTER_DATA.get(s_, {})
+                c2 = cf if cf in fd.get("cf", []) else ""
+                y2 = yf if yf in fd.get("yf", []) else ""
+                if not c2 and not y2 and not tf:
+                    continue
+                fields = {"cf": c2, "af": "", "lf": "", "yf": y2,
+                          "tf": tf, "page": "1"}
+                h2 = self._fetch_post("/show/%s/" % s_, fields)
+                for v in self._extract_videos(h2, main_only=True):
+                    if v["vod_id"] not in seen:
+                        seen.add(v["vod_id"])
+                        videos.append(v)
+            self.log("聚合筛选: %s cf=%s yf=%s tf=%s -> %d 条" % (tid, cf, yf, tf, len(videos)))
+            return {
+                "list": videos, "page": 1, "pagecount": 1,
+                "limit": len(videos) or 1, "total": len(videos),
+            }
+        # 聚合"全部"无筛选: 与网站导航页一致(主列表, 无分页)
+        html = self._fetch("%s/xxyc/%s/" % (self.site_url, tid))
+        videos = self._extract_videos(html, main_only=True)
+        self.log("聚合分类: %s 主列表 %d 条" % (tid, len(videos)))
         return {
             "list": videos, "page": 1, "pagecount": 1,
-            "limit": total or 1, "total": total,
+            "limit": len(videos) or 1, "total": len(videos),
         }
 
     # ---------- 搜索 ----------
