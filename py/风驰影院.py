@@ -470,10 +470,16 @@ class Spider(Spider):
         self.log("  线路: %s 集数: %s" % (
             play_from, [len(b.split("#")) for b in play_url]))
 
+        # 详情信息完整映射: 网站详情有 主演/状态/类型/导演/地区/语言/年代/更新时间,
+        # 全部落到 TVBox 标准字段, 与网站逐项一致(不能只给演员导演而漏掉类型地区语言年代)
         return {"list": [{
             "vod_id": vid, "vod_name": name, "vod_pic": pic,
             "vod_content": content, "vod_actor": actor, "vod_director": director,
             "vod_remarks": remarks,
+            "vod_type": _type,      # 类型: 国产剧/动作片...
+            "vod_area": _area,      # 地区: 中国大陆...
+            "vod_lang": _lang,      # 语言: 汉语普通话...
+            "vod_year": _year,      # 年代: 2026
             "vod_play_from": "$$$".join(play_from) if play_from else "线路",
             "vod_play_url": "$$$".join(play_url) if play_url else "",
         }]}
