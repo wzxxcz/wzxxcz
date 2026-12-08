@@ -396,13 +396,21 @@ class Spider(Spider):
         seen = set()
         if not html:
             return videos
-        scope = html
         if main_only:
-            # 主列表: <ul class="stui-vodlist clearfix">; 排除排行榜 stui-vodlist__text
-            mb = re.search(r'<ul class="stui-vodlist[^"]*\bclearfix\b[^"]*">([\s\S]*?)</ul>',
-                           html, re.I)
-            if mb:
-                scope = mb.group(1)
+            # 主列表 = 所有 <ul class="stui-vodlist clearfix"> 板块。
+            # 叶子分类页: 只有1个主列表(36条/页);
+            # 聚合页(/xxyc/{拼音}/): 每个子分类一个板块(各24条, 无分页),
+            #   必须全部抓取并按网站板块顺序合并, 只抓第一个会丢掉其余板块
+            #   (电影聚合页10个板块约240条, 旧版只出24条 = 数量大幅缩水)!
+            # 排行榜 ul 是 "stui-vodlist__text ... clearfix", 与精确串
+            # "stui-vodlist clearfix" 不匹配, 天然排除。
+            blocks = re.findall(
+                r'<ul class="stui-vodlist clearfix">([\s\S]*?)</ul>', html, re.I)
+            scope = "\n".join(blocks)
+            if not blocks:
+                scope = html
+        else:
+            scope = html
         # 按卡片块解析: 块内 thumb 链接(id/标题/图) + 标题下灰字演员行 + pic-text 更新集数
         for part in re.split(r'<li\b[^>]*>', scope)[1:]:
             part = part.split('</li>')[0]
