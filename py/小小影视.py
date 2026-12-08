@@ -322,6 +322,13 @@ class Spider(Spider):
         url = self.site_url + path
         h = {"Referer": self.site_url + path,
              "Content-Type": "application/x-www-form-urlencoded"}
+        # 真机 SDK fetch 返回的页面可能是 JSON 包裹转义 HTML(\\" \\r\\n),
+        # 不反转义则卡片正则全部失配 -> 空列表 (dyttmo 同款处理)
+        def _unescape(t):
+            if '\\"' in t or '\\r\\n' in t:
+                t = t.replace('\\\"', '"').replace('\\/', '/').replace('\\r\\n', '\n')
+            return t
+
         # 1) SDK fetch POST (真机验证可用)
         try:
             rsp = self.fetch(url, headers=h, timeout=timeout,
@@ -332,6 +339,7 @@ class Spider(Spider):
                 txt = rsp.content.decode("utf-8", "ignore")
             else:
                 txt = str(rsp)
+            txt = _unescape(txt)
             if txt and "xxyd/" in txt:
                 return txt
         except TypeError:
@@ -347,7 +355,7 @@ class Spider(Spider):
             ctx.verify_mode = ssl.CERT_NONE
             req = urllib.request.Request(url, data=body, headers=h2, method="POST")
             resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-            txt = resp.read().decode("utf-8", "ignore")
+            txt = _unescape(resp.read().decode("utf-8", "ignore"))
             if txt and "xxyd/" in txt:
                 return txt
         except Exception as e:
@@ -405,16 +413,17 @@ class Spider(Spider):
             if is_adult(vid, title):
                 continue
             seen.add(vid)
-            # 副标题与网站一致: 卡片标题下灰字 = 演员串; 无演员行则用 pic-text(更新至第X集/HD)
+            # 副标题与网站一致: 封面角标 pic-text = "更新至第X集/HD/完结"(TVBox 渲染在封面角标位, 对应网站角标);
+            # 无 pic-text 才用标题下灰字演员串兜底
             remark = ""
-            mr = re.search(r'<p class="text[^"]*text-muted[^"]*">\s*([^<]+?)\s*</p>',
-                           part, re.I)
-            if mr:
-                remark = re.sub(r'\s+', ' ', mr.group(1)).strip()
+            mt2 = re.search(r'class="pic-text[^"]*"[^>]*>\s*([^<]+?)\s*<', part, re.I)
+            if mt2:
+                remark = re.sub(r'\s+', ' ', mt2.group(1)).strip()
             else:
-                mt2 = re.search(r'class="pic-text[^"]*"[^>]*>\s*([^<]+?)\s*<', part, re.I)
-                if mt2:
-                    remark = re.sub(r'\s+', ' ', mt2.group(1)).strip()
+                mr = re.search(r'<p class="text[^"]*text-muted[^"]*">\s*([^<]+?)\s*</p>',
+                               part, re.I)
+                if mr:
+                    remark = re.sub(r'\s+', ' ', mr.group(1)).strip()
             videos.append({
                 "vod_id": "/xxyd/%s/" % vid,
                 "vod_name": self._clean(title)[:100] or vid,
