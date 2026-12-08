@@ -148,7 +148,9 @@ _YF_LABEL = {"90以前": "更早90年代以前"}
 
 
 def _yf_vals(slug):
-    return [_YF_LABEL.get(x, x) for x in FILTER_DATA.get(slug, {}).get("yf", [])]
+    """年份筛选值 -> [{n:显示名, v:表单值}] (必须返回 dict 列表, 字符串项会让壳子解析失败)"""
+    return [{"n": _YF_LABEL.get(x, x), "v": x}
+            for x in FILTER_DATA.get(slug, {}).get("yf", [])]
 
 
 # TVBox filters(静态): 聚合分类=类型(子分类)+按类型(子分类cf并集)+按年份(并集);
