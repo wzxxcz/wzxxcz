@@ -235,6 +235,11 @@ def is_adult(vid, title):
     return str(vid) in ADULT_IDS
 
 
+# 动态黑名单刷新(网站时时更新也保持同步): 网站新增伦理片时自动并入,
+# 缓存6小时, 失败静默沿用静态名单, 不影响正常浏览
+_ADULT_REFRESH_INTERVAL = 6 * 3600
+
+
 # ===================== 正则 =====================
 ## 列表卡片: <a ... href="/xxyd/{id}/" ...> 站内 href 不一定在首位, 放宽匹配再从属性取
 _RE_CARD = re.compile(r'<a[^>]*href="/xxyd/(\d+)/"([^>]*)>', re.I)
@@ -277,7 +282,37 @@ class Spider(Spider):
         }
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
+        self._adult_ts = 0
         self.log("init: site=%s" % self.site_url)
+
+    def _refresh_adult_ids(self):
+        """动态刷新成人/伦理片黑名单: 抓伦理分类最新3页(按时间排序,
+        网站新增的伦理片必在第1页)影片ID并入。全站伦理库有245页~8800部,
+        全量抓太重且老ID只出现在伦理分类(不展示), 无需收录;
+        混进正常分类的新伦理片按时间排序必在最新页, 3页足以同步。
+        缓存6小时, 失败静默沿用旧名单。"""
+        now = int(time.time())
+        if now - getattr(self, "_adult_ts", 0) < _ADULT_REFRESH_INTERVAL:
+            return
+        self._adult_ts = now
+        try:
+            ids = set()
+            page = 1
+            for _ in range(3):  # 最新3页, 轻量同步
+                fields = {"cf": "", "af": "", "lf": "", "yf": "",
+                          "tf": "", "by": "", "page": str(page)}
+                html = self._fetch_post("/show/lunlipian/", fields)
+                found = re.findall(r'href="/xxyd/(\d+)/"', html or "")
+                if not found:
+                    break
+                ids.update(found)
+                page += 1
+            if ids:
+                ADULT_IDS.update(ids)
+                self.log("成人黑名单动态刷新: +动态%d个, 现共%d个"
+                         % (len(ids), len(ADULT_IDS)))
+        except Exception as e:
+            self.log("黑名单刷新失败(沿用静态): %s" % str(e)[:60])
 
     def _switch_scheme(self, url):
         if url.startswith("https://"):
@@ -399,6 +434,7 @@ class Spider(Spider):
         seen = set()
         if not html:
             return videos
+        self._refresh_adult_ids()  # 动态同步成人黑名单(6h节流)
         if main_only:
             # 主列表 = 所有 <ul class="stui-vodlist clearfix"> 板块。
             # 叶子分类页: 只有1个主列表(36条/页);
