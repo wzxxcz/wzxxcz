@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 风驰影院 123lxs.com | TVBox Python 爬虫 
-站点: MacCMS + ysdq15 模板, 2026-12 逐字段死磕源码
+站点: MacCMS + ysdq15 模板, 逐字段死磕源码
   - 域名 123lxs.com (maccms.url  confirming), 图片 img.2-huo.com
   - 首页 / ; 分类 /vod/{tid}.html ; 详情 /news/{id}.html ; 播放 /v/{id}_{sid}_{nid}.html
   - 筛选为连字符路径式(10段, 索引0~9):
@@ -454,6 +454,7 @@ class Spider(Spider):
         _area = info.get("地区", "")
         _year = info.get("年代", "") or info.get("年份", "")
         _lang = info.get("语言", "")
+        _updatetime = info.get("更新时间", "")
         if not status:
             status = info.get("状态", "")
 
@@ -497,8 +498,14 @@ class Spider(Spider):
             "vod_remarks": remarks,
             "vod_type": _type,      # 类型: 国产剧/动作片...
             "vod_area": _area,      # 地区: 中国大陆...
-            "vod_lang": _lang,      # 语言: 汉语普通话...
+            "vod_lang": _lang,      # 语言: 普通话...
             "vod_year": _year,      # 年代: 2026
+            # 更新时间: 网站详情有此行, 各壳子字段名不一, 全别名返回以兼容渲染
+            "vod_updatetime": _updatetime, "vod_pubdate": _updatetime,
+            "vod_time": _updatetime, "vod_addtime": _updatetime,
+            # 字段别名: 不同壳子详情模板读取名不同(如 type/class/language/area), 全给
+            "vod_class": _type, "type": _type, "type_name": _type,
+            "language": _lang, "vod_language": _lang,
             "vod_play_from": "$$$".join(play_from) if play_from else "线路",
             "vod_play_url": "$$$".join(play_url) if play_url else "",
         }]}
