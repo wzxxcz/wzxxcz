@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 风驰影院 123lxs.com | TVBox Python 爬虫 
-站点: MacCMS + ysdq15 模板, 2026-12 逐字段死磕源码
+站点: MacCMS + ysdq15 模板, 逐字段死磕源码
   - 域名 123lxs.com (maccms.url  confirming), 图片 img.2-huo.com
   - 首页 / ; 分类 /vod/{tid}.html ; 详情 /news/{id}.html ; 播放 /v/{id}_{sid}_{nid}.html
   - 筛选为连字符路径式(10段, 索引0~9):
@@ -139,7 +139,8 @@ for _tid in ("1", "2", "3", "4"):
     FILTERS[_tid] = _rows
 FILTERS["5"] = []  # 短剧无筛选区
 
-# 网站实测末页(2026-12): 每页20, 末页零头电影12/剧5/动漫4/综艺3/短剧15
+# 页数兜底值(仅当分页器缺失时用作default); 正常情况一律实时从分页器读取,
+# 网站时时更新影片后自动同步(末页零头会随更新变化, 绝不硬编码数量)。
 SITE_STATS = {"1": 2550, "2": 1215, "3": 293, "4": 136, "5": 1781}
 PAGE_SIZE = 20
 
@@ -371,10 +372,9 @@ class Spider(Spider):
         self.log("category: %s" % url)
         html = self._fetch(url)
         videos = self._extract_videos(html)
-        if area or cls or year:
-            pagecount = self._page_count(html)
-        else:
-            pagecount = SITE_STATS.get(real_tid, self._page_count(html))
+        # 页数始终从本次请求的分页器实时读取, 绝不硬编码:
+        # 网站时时更新影片后页数会变, 硬编码会导致数量与网站不同步(用户硬性要求)
+        pagecount = self._page_count(html, default=SITE_STATS.get(real_tid, 1))
         return {
             "list": videos, "page": page, "pagecount": pagecount,
             "limit": PAGE_SIZE, "total": pagecount * PAGE_SIZE,
