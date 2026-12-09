@@ -382,7 +382,7 @@ class Spider(Spider):
         # 改变末页条数，对不上就现场精确重探并更新缓存，实现"访问即自愈"。
         self.live_sync = True
         self._verify_time = {}        # key -> 上次指纹校验时间戳（节流，避免翻页重复校验）
-        self._verify_ttl = 120        # 同一筛选2秒内只校验一次（秒级体验内不会重复发请求）
+        self._verify_ttl = 120        # 同一筛选120秒内只校验一次（连续翻页零额外请求，出片速度不受影响）
         # 无筛选的分类总数也纳入同一套自愈机制（key = "tid|"）
         for _tid, (_pc, _lastn, _tt) in SITE_STATS.items():
             self._pagecount_cache.setdefault("%s|" % _tid, (_pc, _tt))
@@ -861,14 +861,38 @@ class Spider(Spider):
         self.log("筛选总数自愈: %s %s→%s" % (key, old_total, new_total))
         return (pagecount, new_total)
 
+    def _probe_empty_confirmed(self, tid, extend, p):
+        """空页复核：防"软限流空页"冒充真空页。
+        高频探测会触发站点软限流——返回正常 HTTP 但列表为空（非验证码页，-1 判不出）。
+        真空页(超出末页)恒空；限流空页隔 1.5 秒重探通常恢复出片。
+        返回 True=确认真空页 / False=有数据(不是空页) / None=两次都是 -1(网络故障)。
+        两次探得 0 才认定真空页；一次 >0 或前后不一致都按'不是空页'处理（保守）。"""
+        import time as _t
+        seen_empty = False
+        for i in range(2):
+            c = self._label_page_cards(tid, extend, p)
+            if c > 0:
+                return False
+            if c == 0:
+                if seen_empty:
+                    return True           # 两次都是 0 → 确认真空页
+                seen_empty = True
+                _t.sleep(1.5)             # 给限流一点恢复时间再复探
+            # c < 0：网络/验证码失败 → 视为不确定
+            else:
+                return None
+        return seen_empty  # 第二次仍是0已在循环内返回True；此处兜底
+
     def _scan_neighbor_total(self, tid, extend, page, n):
         """末页邻域扫描：从已知页 page(条数 n) 出发找真正末页，求精确总数。
         网站增片极慢（每天个位数），末页最多偏移几页——最多扫 6 页即可，
-        比全量二分（20+请求/20秒）快一个数量级，2~3 请求完成自愈。"""
+        比全量二分（20+请求/20秒）快一个数量级，2~3 请求完成自愈。
+        【防骗】每个"空页"结论都必须经 _probe_empty_confirmed 二次复核，
+        否则限流空页会把末页误判提前几百页（实测 55355 被算成 54984 的真凶）。"""
         if n < 0:
             return None
         if 0 < n < LABEL_PAGE_SIZE:
-            return (page - 1) * LABEL_PAGE_SIZE + n      # 本页就是末页
+            return (page - 1) * LABEL_PAGE_SIZE + n      # 本页就是末页（不满页天然可信）
         if n == 0:
             # 本页空了（网站删片）：往前找最后一个非空页
             p = page - 1
@@ -887,6 +911,9 @@ class Spider(Spider):
             if c < 0:
                 return None
             if c == 0:
+                # 空页必须二次复核，防软限流冒充（复核后仍0才认）
+                if not self._probe_empty_confirmed(tid, extend, p):
+                    return None            # 复核翻案/不确定 → 保守放弃本轮自愈
                 return (p - 1) * LABEL_PAGE_SIZE          # 上一页满12条即末页
             if 0 < c < LABEL_PAGE_SIZE:
                 return (p - 1) * LABEL_PAGE_SIZE + c
@@ -922,8 +949,9 @@ class Spider(Spider):
             if n1 == expect_last:
                 if expect_last < LABEL_PAGE_SIZE:
                     return cached              # 末页不满12条→必是末页→未变（1请求）
-                # 末页刚好满12条，抓下一页确认后面没数据
-                if self._label_page_cards(tid, extend, last_page + 1) == 0:
+                # 末页刚好满12条，抓下一页确认后面没数据（空页需二次复核防限流冒充）
+                nxt = self._probe_empty_confirmed(tid, extend, last_page + 1)
+                if nxt is True:
                     return cached              # 确认未变（2请求）
             # 指纹不符：网站已变 → 末页邻域扫描（2~3请求）求精确新总数
             new_total = self._scan_neighbor_total(tid, extend, last_page, n1)
@@ -931,7 +959,10 @@ class Spider(Spider):
                 return self._commit_total(key, new_total, total)
             # 邻域扫描失败（末页偏移>6页或网络抖动）→ 兜底全量探测
             self._pagecount_cache.pop(key, None)
-            return self._exact_total(extend, tid, 1, force_refresh=True)
+            _res = self._exact_total(extend, tid, 1, force_refresh=True)
+            if _res:
+                return _res
+            return cached               # 探测不可信（限流/验证码中断），保守沿用缓存
         except Exception as _e:
             self.log("指纹校验异常(沿用缓存): %s" % str(_e)[:60])
             return cached
@@ -951,11 +982,26 @@ class Spider(Spider):
 
         def has(n):
             """返回该页卡片数。并发度已压到3避免限流，单次请求即可，不重试
-            （重试会让请求数翻倍、反而触发限流拖慢整体）。"""
+            （重试会让请求数翻倍、反而触发限流拖慢整体）。
+            【2026-12-09 防骗加固】"0 空页"必须二次复核——高频探测触发的软限流会
+            返回正常HTTP但列表为空（非验证码页，-1 判不出），曾被二分误判成真空页，
+            把电影总数 55355 收敛成 54984。空页隔 1.5s 复探一次：仍为 0 才认空页；
+            复探出数据/失败则按不确定(-1)处理，上层保守停搜。"""
             u = self._build_label_url(tid, n, extend)
             h = self._fetch(u, headers={"Referer": self.site_url + "/"})
             if h and not self._is_verify(h):
-                return len(self._extract_videos(h))  # >0有数据 / 0空页(超末页)
+                c = len(self._extract_videos(h))  # >0有数据 / 0空页(超末页)？
+                if c == 0:
+                    time.sleep(1.5)               # 给软限流恢复时间
+                    h2 = self._fetch(u, headers={"Referer": self.site_url + "/"})
+                    if h2 and not self._is_verify(h2):
+                        c2 = len(self._extract_videos(h2))
+                        if c2 > 0:
+                            return c2             # 复核翻案：其实有数据
+                        if c2 == 0:
+                            return 0              # 两次都是 0 → 真空页
+                    return -1                     # 复核失败/验证码 → 不确定
+                return c
             return -1                                # 网络失败，上层保守处理
 
         # 上界：分类无筛选精确总数 → label 末页。筛选结果必是分类子集，末页不会超它。
@@ -980,18 +1026,33 @@ class Spider(Spider):
         # 【真机空白根因修复】纯串行二分，禁用并发：真机 fetch 非线程安全，子线程静默返回空
         # 会让中点探测全失败、误判末页算小总数（如电视剧2026 算成 24）。内嵌快照已让绝大多数
         # 筛选零探测秒回，这里只在表外新组合兜底，串行慢一点但结果正确、真机稳定。
+        # 【2026-12-09 终局加固】①探测 -1 先复探一次再中断；②"末页必须是'有数据且下一页
+        # 确认为空'或'不满页'"——中断在满页上绝不提交错误总数（实测 -1 中断在 4582 满页
+        # 曾把电影总数 55355 错算成 54984），无法确认就返回 None 保守沿用缓存。
+        broke = False
         while lo + 1 < hi:
             mid = (lo + hi) // 2
             v = has(mid)
             if v < 0:
-                break                      # 网络抖动，保守停在已知区间
+                time.sleep(2)              # 网络抖动/临时验证码，缓口气复探一次
+                v = has(mid)
+                if v < 0:
+                    broke = True           # 复探仍失败 → 中断，结果不可信
+                    break
             if v > 0:
                 lo = mid                   # 中点有数据→末页在右半区间
             else:
                 hi = mid                   # 中点空页→末页在左半区间
         lastn = has(lo)
         if lastn < 0:
-            lastn = 0
+            time.sleep(2)
+            lastn = has(lo)
+        if lastn < 0:
+            return None                    # 末页条数都探不到 → 结论不可信，不提交
+        if lastn == LABEL_PAGE_SIZE:
+            # lo 是满页 ≠ 末页（真实末页可能还在后面）：必须确认下一页为空才可信
+            if not self._probe_empty_confirmed(tid, extend, lo + 1):
+                return None                # 下一页非空/确认失败 → 总数未定，保守放弃
         # total = (末页-1)*12 + 末页实际条数（label 每页 12 条）
         total = (lo - 1) * LABEL_PAGE_SIZE + lastn
         if total <= 0:  # 探测完全失败，兜底分类上界，绝不给0条
@@ -1008,8 +1069,9 @@ class Spider(Spider):
         真机线程不可用时静默降级——筛选仍秒出，只是 total 保持上界，不影响看片。"""
         def _worker():
             try:
-                pc, total = self._exact_total(extend, tid, page)
-                self._pagecount_cache[key] = (pc, total)
+                _r = self._exact_total(extend, tid, page)
+                if _r:
+                    self._pagecount_cache[key] = _r
             except Exception:
                 pass
             finally:
@@ -1180,16 +1242,28 @@ class Spider(Spider):
         if not videos and page == 1:
             videos = self._fallback_category(tid, page)
 
-        # === 2. 数量：直接查内嵌精确快照，零网络请求 ===
-        # 排序 by 不改数量，构造 key 时剔除。内嵌表由离线二分实测，与网站一致。
+        # === 2. 数量：快照 + 实时自愈（用户最关心"网站时时更新我们同步更新"）===
+        # 排序 by 不改数量，构造 key 时剔除。内嵌表由离线二分实测作为基线。
+        # 【2026-12-09 接线】此前自愈引擎(_verify_and_refresh)已实现但未调用=死代码，
+        # 数量永远是静态快照，网站增片不同步。现接线：
+        #   命中快照 → 末页指纹校验(TTL 节流，1~2 请求)：末页条数对不上=网站已增删片
+        #   → 邻域扫描 2~3 请求精确重探并写回缓存，"访问即自愈"；
+        #   表外组合 → 分类上界秒回不阻塞出片 + 后台线程精确探测，下次同条件即精确。
         key_ext = {k: v for k, v in extend.items() if k != "by"}
         key = "%s|%s" % (tid, "|".join("%s=%s" % (k, v) for k, v in sorted(key_ext.items())))
         if key in self._pagecount_cache:
-            pagecount, total = self._pagecount_cache[key]
+            cached = self._pagecount_cache[key]
+            if getattr(self, "live_sync", True):
+                pagecount, total = self._verify_and_refresh(key, tid, key_ext, cached)
+            else:
+                pagecount, total = cached
         else:
             # 表外组合（如多维叠加/新筛选）：用分类总数上界，绝不阻塞出片。
             _pc, _lastn, _total = SITE_STATS.get(str(tid), (1, 24, 24))
             pagecount, total = _pc, _total
+            if getattr(self, "live_sync", True) and not getattr(self, "sync_exact", True):
+                # 后台探测精确值（真机线程不可用则静默降级，不影响出片）
+                self._spawn_probe(extend, tid, page, key)
 
         return {
             "list": videos, "page": page, "pagecount": max(1, pagecount),
