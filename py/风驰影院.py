@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 风驰影院 123lxs.com | TVBox Python 爬虫 
-站点: MacCMS + ysdq15 模板, 逐字段死磕源码
+站点: MacCMS + ysdq15 模板, 2026-12 逐字段死磕源码
   - 域名 123lxs.com (maccms.url  confirming), 图片 img.2-huo.com
   - 首页 / ; 分类 /vod/{tid}.html ; 详情 /news/{id}.html ; 播放 /v/{id}_{sid}_{nid}.html
   - 筛选为连字符路径式(10段, 索引0~9):
@@ -126,6 +126,12 @@ def _dim(values, name, key=None):
             "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in values]}
 
 
+# 排序行(网站分类页列表上方有"按时间/按人气"两个tab, 用户要求筛选与网站一致);
+# 按人气真实URL是 /vod/{tid}--hits-----.html (段2=hits), 仅无筛选第1页有效,
+# 一筛选/翻页网站自身就回退到time态。默认"按时间"保持原行为。
+_SORT_ROW = {"key": "sort", "name": "排序",
+             "value": [{"n": "按时间", "v": ""}, {"n": "按人气", "v": "hits"}]}
+
 FILTERS = {}
 for _tid in ("1", "2", "3", "4"):
     _rows = []
@@ -136,8 +142,10 @@ for _tid in ("1", "2", "3", "4"):
     _rows.append(_dim(_TYPES[_tid], "类型", "class"))
     _rows.append(_dim(_AREAS, "地区", "area"))
     _rows.append(_dim(_YEARS, "年份", "year"))
+    _rows.append(dict(_SORT_ROW))  # 排序: 按时间/按人气
     FILTERS[_tid] = _rows
-FILTERS["5"] = []  # 短剧无筛选区
+# 短剧页也有"按时间/按人气"排序tab(无其它筛选面板)
+FILTERS["5"] = [dict(_SORT_ROW)]
 
 # 页数兜底值(仅当分页器缺失时用作default); 正常情况一律实时从分页器读取,
 # 网站时时更新影片后自动同步(末页零头会随更新变化, 绝不硬编码数量)。
@@ -268,24 +276,29 @@ class Spider(Spider):
     # 正常分类不含理论片ID(实测交集0), 故无需抓ID黑名单拖慢冷启动。
 
     # ---------- 列表URL构造 ----------
-    def _build_list_url(self, tid, area, cls, year, page):
-        """10段: /vod/{tid}-{area}-time-{class}-----{year}-{page}.html
-        段0=tid 段1=地区 段2=时间(固定time) 段3=类型(class) 段4~7空 段8=年份 段9=页码
+    def _build_list_url(self, tid, area, cls, year, page, sort=""):
+        """10段: /vod/{tid}-{area}-{sort}-{class}-----{year}-{page}.html
+        段0=tid 段1=地区 段2=排序(time=按时间/hits=按人气) 段3=类型(class) 段4~7空 段8=年份 段9=页码
         实测:
-          /vod/1.html                         无筛选第1页(简写)
+          /vod/1.html                         无筛选第1页(简写,按时间)
           /vod/1-2.html                       无筛选翻页(简写)
           /vod/1-大陆-time------.html         地区
           /vod/1--time-喜剧-----.html         类型(class)
           /vod/1--time------2026.html         年份
-          /vod/1--time-喜剧-----2026.html     类型+年份
-          /vod/1--time-喜剧------2.html       类型筛选翻页(段9=page)
+          /vod/1--hits-----.html              按人气(段2=hits,无筛选第1页)
+          /vod/1--hits-喜剧-----.html         按人气+类型
+          /vod/1-大陆-hits------.html         按人气+地区
         """
+        order = "hits" if sort == "hits" else "time"
         if not area and not cls and not year:
-            # 无筛选: 网站用简写 /vod/{tid}.html 与 /vod/{tid}-{page}.html
+            if sort == "hits" and page == 1:
+                # 按人气无筛选: 网站用 /vod/{tid}--hits-----.html(段2=hits)
+                return "%s/vod/%s--hits-----.html" % (self.site_url, tid)
+            # 按时间无筛选: 简写 /vod/{tid}.html 与 /vod/{tid}-{page}.html
             return "%s/vod/%s%s.html" % (
                 self.site_url, tid, ("-%d" % page) if page > 1 else "")
         # 9段(第1页) / 10段(翻页)
-        segs = [tid, area or "", "time", cls or "", "", "", "", "", year or ""]
+        segs = [tid, area or "", order, cls or "", "", "", "", "", year or ""]
         if page > 1:
             segs.append(str(page))
         return "%s/vod/%s.html" % (self.site_url, "-".join(segs))
@@ -352,6 +365,9 @@ class Spider(Spider):
         area = str(extend.get("area", "") or "").strip()
         cls = str(extend.get("class", "") or "").strip()
         year = str(extend.get("year", "") or "").strip()
+        sort = str(extend.get("sort", "") or "").strip()
+        if sort not in ("", "hits"):
+            sort = ""
         # 选中子分类用子tid; 值合法性校验
         real_tid = sub if sub in [s for lst in SUBCATS.values() for s, _ in lst] else tid
         if area and area not in _AREAS:
@@ -368,7 +384,10 @@ class Spider(Spider):
         if real_tid == "5":
             area = year = cls = ""
 
-        url = self._build_list_url(real_tid, area, cls, year, page)
+        # 按人气仅在"无筛选+第1页"时用hits路由(与网站一致); 一筛选/翻页网站自身回退time
+        use_hits = (sort == "hits" and not area and not cls and not year and page == 1)
+        url = self._build_list_url(real_tid, area, cls, year, page,
+                                   sort="hits" if use_hits else "")
         self.log("category: %s" % url)
         html = self._fetch(url)
         videos = self._extract_videos(html)
