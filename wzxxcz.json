@@ -821,16 +821,15 @@
             "type": 3,
             "ext": {
                 "site": [
-                    "https://www.whhyn.com",
                     "https://www.zxfmj.com"
                 ]
             }
         },
         {
-            "key": "荐片123",
+            "key": "荐片P2P",
             "name": "🥇荐片影视",
             "type": 3,
-            "api": "./js/荐片.js"
+            "api": "./py/荐片P2P.py"
         },
         {
             "key": "移动",
