@@ -273,17 +273,6 @@
             }
         },
         {
-            "key": "hipy_js_好趣网",
-            "name": "🍊小橙子电视",
-            "type": 3,
-            "api": "https://gitee.com/wzbdyr/hqds/raw/master/lib/drpy_libs/drpy2.min.js",
-            "searchable": 1,
-            "quickSearch": 1,
-            "filterable": 1,
-            "order_num": 87,
-            "ext": "https://gitee.com/wzbdyr/hqds/raw/master/zbjs/好趣网.js"
-        },
-        {
             "key": "lf_live10_min",
             "name": "📺︎可欣电视",
             "type": 3,
