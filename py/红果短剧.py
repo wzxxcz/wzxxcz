@@ -3,7 +3,7 @@
 红果短剧 hongguoduanju.com | TVBox Python 爬虫 (字节系App接口版)
 关键:
   - 代码骨架：try/except 降级、常量集中、正则集中、self.log、homeContent
-    静态秒回、完整生命周期方法。
+    静态秒回、完整生命周期方法（照豆花 V6.x 门面规矩）。
   - 站点字节系（番茄系）：网页 /category/{route}/{cat}?page=N 的 _ROUTER_DATA
     自带实时 pagination（total/totalPages）——官方给什么我们显示什么，零快照
     零缓存，天然与网站时时同步（≥800 大类官方恒报 800 封顶，<800 小类报真值，
@@ -233,7 +233,7 @@ def _aes_cbc_decrypt(key, iv, data):
     return _pure_cbc_decrypt(key, iv, data)
 
 
-# ===================== 常量集中 =====================
+# ===================== 常量集中（照豆花） =====================
 SITE = "https://hongguoduanju.com"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 EPISODE_PREFIX = "hg-episode-v1:"
@@ -2078,10 +2078,72 @@ class _StreamHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def _serve_comic(self, body):
+        """漫画幻灯片路由：/hg_comic.mp4?vid=..。缓存命中直出，未命中等到
+        后台预热线程合成完（与 mp4 解密缓存同模式），绝不阻塞别的路由。"""
+        params = self._params()
+        vid = params.get("vid") or ""
+        if not str(vid).isdigit():
+            self._fail(400, b"missing vid")
+            return
+        data = _hg_cache_get(str(vid), "comic")
+        if data is None:
+            deadline = time.time() + 25
+            while data is None and time.time() < deadline:
+                time.sleep(0.6)
+                data = _hg_cache_get(str(vid), "comic")
+            if data is None:
+                try:
+                    _comic_build_and_cache(str(vid))
+                    data = _hg_cache_get(str(vid), "comic")
+                except Exception as exc:
+                    reason = str(exc or "").strip() or exc.__class__.__name__
+                    self._fail(502, ("comic build failed: " + reason).encode("utf-8"))
+                    return
+        total = len(data)
+        raw_range = self.headers.get("Range") or ""
+        requested = _parse_range(raw_range, total)
+        if requested is _RANGE_UNSATISFIABLE:
+            self.send_response(416)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Range", "bytes */%d" % total)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            return
+        start, end = requested if requested else (0, total - 1)
+        self.send_response(206 if requested else 200)
+        self.send_header("Content-Type", "video/x-msvideo")
+        self.send_header("Accept-Ranges", "bytes")
+        if requested:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if not body:
+            self.close_connection = True
+            return
+        step = 1 << 16
+        pos = start
+        try:
+            while pos <= end:
+                chunk = data[pos:min(pos + step, end + 1)]
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                pos += len(chunk)
+        except Exception:
+            pass
+        self.close_connection = True
+
     def _serve(self, body):
         route = urlparse(self.path).path
         if route.startswith("/hg_dm"):
             self._serve_danmaku(body)
+            return
+        if route.startswith("/hg_comic"):
+            self._serve_comic(body)
             return
         if not route.endswith(".mp4"):
             self._fail(404, b"not found")
@@ -2203,6 +2265,23 @@ def _start_stream_server():
             _STREAM_STATE["server"] = server
             return port
     return 0
+
+
+def _try_start_server(wait):
+    # 启本机服务对弹幕(直通路)/中转(CENC路)是加分项而非前提；宿主环境禁止
+    # bind 127.0.0.1 时 _start_stream_server 可能挂起，放线程里限时等，
+    # 拿不到端口就放弃，绝不让播放器干等。
+    box = {}
+
+    def _run():
+        try:
+            box["port"] = _start_stream_server()
+        except Exception:
+            pass
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    t.join(wait)
+    return box.get("port", 0)
 
 def _b64(value):
     text = _text(value)
@@ -6163,6 +6242,689 @@ def _dm_push_local(url, vid):
         pass
 
 
+# ==================== 漫画（图片章节）幻灯片播放 BOSS ====================
+# 红果「漫画」分类的章节是图片内容，不是视频：上游取流接口对漫画 vid 恒回
+# 空响应（HTTP 200 / Content-Length: 0，全 content_type 扫描均服务异常），
+# App 端也是阅读器形态。判定标志：专辑集目 真人剧 duration>0 / 漫画 duration=0。
+# 播放方案（官方同源链路）：
+#   ① 图片源走番茄官方阅读接口（与官方 App/网页同源）：
+#      GET reading.snssdk.com/reading/reader/full/v/?...&item_id={vid}
+#      → data.content = base64(IV16 + AES-128-CBC 密文)，密钥来自设备注册
+#        reading/crypt/registerkey（master key 解出 16 字节 secret_key）
+#        → PKCS7 去 padding → gzip 解压 → JSON：skeleton(顺序)+materials(web_uri)
+#        → https://p3-novel.byteimg.com/origin/{uri}
+#   ② 播放器只吃视频 → 本机流服务器把整话图片现场合成 MJPEG-AVI 幻灯片
+#      （每页停 6 秒；纯 Python 合成、零编码器依赖。ffmpeg/IJK 系播放器直接
+#      可播，不少盒子的系统播放器也支持 MJPEG；EXO 不支持时切 IJK 即可）。
+#   ③ 签名复用弹幕链 x-khronos/x-ladon/x-argus（aid=1967 novelapp、
+#      license_id=1611921764，ArgusBean551 布局逐字段一致），零新增密码学。
+COMIC_PREFIX = "hg-comic-v1:"
+_COMIC_AID = 1967
+_COMIC_LICENSE_ID = 1611921764
+_COMIC_UA = ("com.dragon.read/66732 (Linux; U; Android 10; zh_CN; Pixel 4 XL; "
+             "Build/QD1A.190821.007;tt-ok/3.12.13.4-tiktok)")
+_COMIC_PAGE_SECONDS = 6
+_COMIC_MASTER_KEY_HEX = "ac25c67ddd8f38c1b37a2348828e222e"
+_COMIC_REQ_KEY_B64 = "rCXGfd2POMGzeiNIgo4iLg=="
+_COMIC_TT_FIXED_B64 = ("TdTC5rgxYgkOUrPHpnM7pByyRiuCmrWKGWs521cXdST0m69/COjWjSan"
+                       "LjfBqVovHwWlGJKu8pSXMrYqOKrdWA==")
+_COMIC_STATE = {"identity": None}   # {device_id, install_id, secret_key, ts}
+_COMIC_LOCK = threading.Lock()
+_COMIC_IMG_CACHE = {}               # vid -> (时间戳, [图片URL,...])
+_COMIC_EK_CACHE = {}                # vid -> 图片 AES-256-GCM 密钥 hex（与 IMG_CACHE 同步过期）
+_COMIC_BUILD_MARK = set()           # 正在后台合成的 vid，防重复起线程
+
+
+def _comic_pkcs7_unpad(data):
+    if not data or len(data) % 16:
+        return b""
+    n = data[-1]
+    if n < 1 or n > 16:
+        return b""
+    if data[-n:] != bytes([n]) * n:
+        return b""
+    return data[:-n]
+
+
+class _ComicPureAES256:
+    """纯 Python AES-256（仅加密块），供漫画图片 GCM 解密在无三方库的壳里使用。"""
+
+    _S = _PureAES128._S
+    _RCON = (0x00, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40)
+
+    def __init__(self, key):
+        if len(key) != 32:
+            raise ValueError("AES-256 only")
+        self._rk = self._expand(key)
+
+    def _expand(self, key):
+        s = self._S
+        w = list(key)
+        for i in range(8, 60):
+            t0, t1, t2, t3 = w[-4], w[-3], w[-2], w[-1]
+            if i % 8 == 0:
+                t0, t1, t2, t3 = s[t1], s[t2], s[t3], s[t0]
+                t0 ^= self._RCON[i // 8]
+            elif i % 8 == 4:
+                t0, t1, t2, t3 = s[t0], s[t1], s[t2], s[t3]
+            base = (i - 8) * 4
+            w.extend((w[base] ^ t0, w[base + 1] ^ t1, w[base + 2] ^ t2, w[base + 3] ^ t3))
+        return w
+
+    def encrypt_block(self, block):
+        s = list(block)
+        rk = self._rk
+        for i in range(16):
+            s[i] ^= rk[i]
+        for rnd in range(1, 14):
+            s = [self._S[b] for b in s]
+            s = [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3],
+                 s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]]
+            for c in range(4):
+                i = c * 4
+                a, b, c0, d = s[i], s[i + 1], s[i + 2], s[i + 3]
+                t = a ^ b ^ c0 ^ d
+                u = a
+                a ^= t ^ _PureAES128._xtime(a ^ b)
+                b ^= t ^ _PureAES128._xtime(b ^ c0)
+                c0 ^= t ^ _PureAES128._xtime(c0 ^ d)
+                d ^= t ^ _PureAES128._xtime(d ^ u)
+                s[i], s[i + 1], s[i + 2], s[i + 3] = a, b, c0, d
+            off = rnd * 16
+            for i in range(16):
+                s[i] ^= rk[off + i]
+        s = [self._S[b] for b in s]
+        s = [s[0], s[5], s[10], s[15], s[4], s[9], s[14], s[3],
+             s[8], s[13], s[2], s[7], s[12], s[1], s[6], s[11]]
+        for i in range(16):
+            s[i] ^= rk[224 + i]
+        return bytes(s)
+
+
+def _comic_gcm_decrypt(key, blob):
+    """漫画图片 AES-256-GCM 解密：blob = 12字节nonce + 密文 + 16字节tag。"""
+    if not isinstance(key, bytes) or len(key) != 32:
+        raise HongguoPluginError("漫画图片密钥非 32 字节")
+    if len(blob) < 29:
+        raise HongguoPluginError("漫画图片密文过短")
+    nonce, body, tag = blob[:12], blob[12:-16], blob[-16:]
+    if AES_BACKEND == "cryptography":
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return AESGCM(key).decrypt(nonce, body + tag, None)
+    if AES_BACKEND == "pycryptodome":
+        cipher = CryptoAES.new(key, CryptoAES.MODE_GCM, nonce=nonce)
+        pt = cipher.decrypt(body)
+        cipher.verify(tag)
+        return pt
+
+    # 纯 Python：GCM 按指纹算法手搓（NIST SP 800-38D，96bit IV）
+    enc = _ComicPureAES256(key)
+    h = int.from_bytes(enc.encrypt_block(b"\x00" * 16), "big")
+
+    _GF_R = 0xE1000000000000000000000000000000
+
+    def _gmul(x, y):
+        """GF(2^128) 乘法（GHASH 核心，LSB-first 常量 R 折叠）。"""
+        z = 0
+        v = y
+        for i in range(128):
+            if (x >> (127 - i)) & 1:
+                z ^= v
+            if v & 1:
+                v = (v >> 1) ^ _GF_R
+            else:
+                v >>= 1
+        return z
+
+    def _ghash(data):
+        y = 0
+        for i in range(0, len(data), 16):
+            y = _gmul(y ^ int.from_bytes(data[i:i + 16], "big"), h)
+        return y
+
+    pad = (16 - len(body) % 16) % 16
+    gbuf = body + b"\x00" * pad + struct.pack(">Q", 0) + struct.pack(">Q", len(body) * 8)
+    s = _ghash(gbuf)
+    j0 = nonce + b"\x00\x00\x00\x01"
+    ek0 = int.from_bytes(enc.encrypt_block(j0), "big")
+    tag_expected = (ek0 ^ s).to_bytes(16, "big")
+    if tag != tag_expected:
+        raise HongguoPluginError("漫画图片 GCM 校验失败")
+    out = bytearray()
+    ctr = int.from_bytes(j0, "big")
+    for i in range(0, len(body), 16):
+        ctr += 1
+        ks = enc.encrypt_block(ctr.to_bytes(16, "big"))
+        chunk = body[i:i + 16]
+        out.extend(bytes(a ^ b for a, b in zip(chunk, ks)))
+    return bytes(out)
+
+
+def _comic_decrypt_image(data, ek_hex):
+    """下载的漫画图片字节 → 真 JPEG（AES-256-GCM，无 key 视为明文图）。"""
+    if not ek_hex:
+        return data if data[:3] == b"\xff\xd8\xff" else None
+    pt = _comic_gcm_decrypt(bytes.fromhex(ek_hex), data)
+    return pt if pt[:3] == b"\xff\xd8\xff" else None
+
+
+def _comic_reverse_hex(device_id):
+    """十进制 id 的 hex 左补齐 32 位后按字节对反转（registerkey 请求体规范）。"""
+    h = ("%032x" % int(str(device_id))).encode("utf-8")
+    out = bytearray()
+    i = len(h)
+    while i >= 2:
+        out.append(h[i - 2])
+        out.append(h[i - 1])
+        i -= 2
+    return bytes(out)
+
+
+def _comic_gorgon(param):
+    """registerkey 专用 legacy x-gorgon（与 _hgthl_public_gorgon 算法不同）。"""
+    ts = int(time.time())
+    data = bytearray(hashlib.md5(str(param).encode("utf-8")).digest()[:4]
+                     + bytes([0, 0, 0, 0, 0, 1, 7, 4])
+                     + struct.pack(">I", ts & 0xFFFFFFFF))
+    table = list(range(256))
+    rnd = (random.getrandbits(8), random.getrandbits(8))
+    r1, r2 = rnd
+    key = [74, 0, 22, r2, 71, 108, 0, r1]
+    j = 0
+    for i in range(256):
+        j = (j + table[i] + key[i & 7]) & 0xFFFFFFFF
+        j &= 255
+        table[i] = table[j]
+    dlen = len(data)
+    k = 0
+    for i in range(1, dlen + 1):
+        idx = (((((i - 1) ^ 1) + ((i - 1) & 1)) << 1) & 255)
+        tv = table[idx]
+        xv = k ^ tv
+        k = (((k | tv) << 1) - xv) & 0xFFFFFFFF
+        idx2 = k & 255
+        tv2 = table[idx2]
+        table[idx] = tv2
+        table[idx2] = tv2
+        enc_idx = ((tv2 | tv2) + (tv2 & tv2)) & 255
+        data[i - 1] = (data[i - 1] ^ table[enc_idx]) & 255
+    len_inv = (~dlen) & 0xFFFFFFFF
+    W2 = 0xFFFFFFAA
+    W3 = 85
+    W4 = 51
+    for i in range(1, dlen + 1):
+        val = data[i - 1]
+        val = ((val >> 4) & 15) | ((val & 15) << 4)
+        data[i - 1] = val & 255
+        if i == dlen:
+            data[i - 1] = (val ^ data[0]) & 255
+        else:
+            nxt = data[i]
+            data[i - 1] = ((val | nxt) - (val & nxt)) & 255
+        val = data[i - 1]
+        t1 = W2 & (val << 1)
+        t2 = W3 & (val >> 1)
+        val = t1 | t2
+        t3 = (val << 2) & 0xFFFFFFFF
+        t4 = W4 & (val >> 2)
+        mix = (t3 & 0xFFFFFFCF) | t4
+        mix = (((mix & 0x0FFFFFFF) << 4) | ((mix >> 4) & 15)) & 0xFFFFFFFF
+        data[i - 1] = (mix ^ len_inv) & 255
+    return (bytes([132, 4, rnd[0], rnd[1], 0, 0]) + bytes(data)).hex()
+
+
+def _comic_identity_file_path():
+    try:
+        return _identity_file_path("hg_comic_identity.json")
+    except Exception:
+        return ""
+
+
+def _comic_tt_encrypt(data):
+    """设备注册请求体加密：magic6 + random32 + AES-CBC(PKCS7(SHA512(data)+data))，
+    key/iv = SHA512(SHA512(random32) + fixedString) 前 32 字节。"""
+    rnd = bytes(random.getrandbits(8) for _ in range(32))
+    fixed = base64.b64decode(_COMIC_TT_FIXED_B64)
+    hv = hashlib.sha512(hashlib.sha512(rnd).digest() + fixed).digest()
+    hashed = hashlib.sha512(data).digest() + data
+    enc = _dm_aes_cbc_encrypt(hv[:16], hv[16:32], _dm_pkcs7(hashed))
+    return b"\x74\x63\x05\x10\x00\x00" + rnd + enc
+
+
+def _comic_register_identity():
+    """注册番茄小说(aid=1967)匿名设备，返回 (device_id, install_id)。
+    用站内已验证成功的注册模板（纯 JSON + 最小 query，与 _register_device_pair
+    同骨架，只换 aid/package/UA）；fqapp 式全参数注册实测被判空包回 0。"""
+    try:
+        import uuid as _uuid
+        openudid = "".join(random.choice("0123456789abcdef") for _ in range(16))
+        header = {"display_name": "番茄小说", "aid": 1967, "app_version": "6.5.1.32",
+                  "version_code": 65132, "manifest_version_code": 65132,
+                  "update_version_code": 65132, "channel": "update_64",
+                  "package": "com.dragon.read", "app_language": "zh", "os": "Android",
+                  "os_version": "16", "os_api": 36, "device_model": "25053RT47C",
+                  "device_brand": "Redmi", "device_manufacturer": "Xiaomi",
+                  "cpu_abi": "arm64-v8a", "density_dpi": 520, "display_density": "xxhdpi",
+                  "resolution": "2772x1280", "language": "zh", "timezone": 8,
+                  "access": "wifi", "openudid": openudid,
+                  "clientudid": str(_uuid.uuid4()), "cdid": str(_uuid.uuid4()),
+                  "region": "CN", "tz_name": "Asia/Shanghai", "tz_offset": 28800,
+                  "sim_region": "cn", "device_platform": "android",
+                  "not_request_sender": 0, "is_system_app": 0, "sdk_flavor": "china",
+                  "rom": "OS2.0", "rom_version": "BP2A.250605.031.A3"}
+        body = json.dumps({"magic_tag": "ss_app_log", "header": header,
+                           "_gen_time": int(time.time() * 1000)}).encode("utf-8")
+        qs = urlencode({"req_id": str(_uuid.uuid4()), "_rticket": int(time.time() * 1000)})
+        resp = requests.post(
+            "https://log.snssdk.com/service/2/device_register/?" + qs,
+            data=body,
+            headers={
+                "User-Agent": ("com.dragon.read/65132 (Linux; U; Android 16; zh_CN; "
+                               "25053RT47C; Build/BP2A.250605.031.A3; Cronet/"
+                               "TTNetVersion:9ac8d95c 2024-11-25 QuicVersion:3f326df4 2024-11-14)"),
+                "Accept": "application/json",
+                "Content-Type": "application/json; charset=utf-8",
+            },
+            timeout=20,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        did = str(data.get("device_id_str") or data.get("device_id") or "")
+        iid = str(data.get("install_id_str") or data.get("install_id") or "")
+        if did.isdigit() and iid.isdigit() and did != "0" and iid != "0":
+            return did, iid
+    except Exception:
+        pass
+    return None
+
+
+def _comic_activate_premium(did, iid):
+    """权益激活（registerkey 前置）：privilege_id 固定，结果不重要但缺它
+    registerkey 会 verify fail（fqapp 官方流程 register→激活→registerkey）。"""
+    try:
+        parts = sorted([
+            "aid=1967", "app_name=novelapp", "channel=0",
+            "device_id=%s" % did, "device_platform=android",
+            "device_type=25053RT47C", "iid=%s" % iid, "os_version=0",
+            "version_code=61532", "version_name=6.1.5.32",
+            "manifest_version_code=61532", "update_version_code=61532",
+        ])
+        url = ("https://api5-normal-sinfonlinea.fqnovel.com"
+               "/reading/user/privilege/add/v/?" + "&".join(parts))
+        body = json.dumps({
+            "add_count_daily": 0, "amount": 2592000,
+            "privilege_id": 7210376203117531962, "from": 8,
+            "unique_key": str(int(time.time() * 1000)),
+        }).encode("utf-8")
+        requests.post(url, data=body, headers={"User-Agent": _COMIC_UA}, timeout=15)
+    except Exception:
+        pass
+
+
+def _comic_register_key(did, iid):
+    """registerkey：解出 16 字节 secret_key（hex 字符串），解密正文用。"""
+    try:
+        req_key = base64.b64decode(_COMIC_REQ_KEY_B64)
+        iv = bytes(random.getrandbits(8) for _ in range(16))
+        enc = _dm_aes_cbc_encrypt(req_key, iv,
+                                  _dm_pkcs7(binascii.unhexlify(_comic_reverse_hex(did))))
+        content = base64.b64encode(iv + enc).decode()
+        parts = sorted([
+            "aid=1967", "app_name=novelapp", "channel=0",
+            "device_id=%s" % did, "device_platform=android", "iid=%s" % iid,
+            "os_version=0", "version_code=6.1.5.32", "version_name=6.1.5.32",
+        ])
+        param_string = "&".join(parts)
+        url = "https://reading.snssdk.com/reading/crypt/registerkey?" + param_string
+        compressed = gzip.compress(json.dumps({"content": content}).encode("utf-8"))
+        h = _dm_sign_headers(param_string, compressed, did, iid,
+                             aid=_COMIC_AID, license_id=_COMIC_LICENSE_ID)
+        h["User-Agent"] = "com.dragon.read"
+        h["Content-Encoding"] = "gzip"
+        # registerkey 专属：这个接口还吃 legacy x-gorgon（Registrar 开关实锤）
+        try:
+            h["x-gorgon"] = _comic_gorgon(param_string)
+        except Exception:
+            pass
+        last_err = ""
+        for _ in range(3):
+            try:
+                resp = requests.post(url, data=compressed, headers=h, timeout=20)
+                if resp.status_code != 200 or not resp.content:
+                    last_err = "registerkey HTTP %s" % resp.status_code
+                    time.sleep(1)
+                    continue
+                rd = resp.json()
+                key_b64 = ((rd.get("data") or {}).get("key")) or rd.get("key") or ""
+                if not key_b64:
+                    last_err = "registerkey 缺少 key 字段"
+                    time.sleep(1)
+                    continue
+                blob = base64.b64decode(key_b64)
+                if len(blob) < 32 or len(blob) % 16:
+                    last_err = "registerkey 密文异常"
+                    continue
+                pt = _comic_pkcs7_unpad(
+                    _aes_cbc_decrypt(bytes.fromhex(_COMIC_MASTER_KEY_HEX), blob[:16], blob[16:]))
+                if not pt or len(pt) != 16:
+                    last_err = "secret_key 解密异常"
+                    time.sleep(1)
+                    continue
+                return pt.hex()
+            except Exception as e:
+                last_err = str(e)[:100]
+                time.sleep(1)
+        raise HongguoPluginError(last_err or "registerkey 失败")
+    except HongguoPluginError:
+        raise
+    except Exception as e:
+        raise HongguoPluginError("registerkey 异常: %s" % str(e)[:100])
+
+
+def _comic_identity(fresh=False):
+    """漫画专用设备身份（aid=1967 + secret_key），注册一次落盘复用 1 小时。"""
+    with _COMIC_LOCK:
+        st = _COMIC_STATE.get("identity")
+        if st and not fresh and time.time() - float(st.get("ts") or 0) < 3600:
+            return st
+        if not fresh:
+            try:
+                p = _comic_identity_file_path()
+                if p and os.path.isfile(p):
+                    with open(p, "r", encoding="utf-8") as fh:
+                        d = json.load(fh)
+                    if (d.get("device_id") or "").isdigit() and d.get("secret_key"):
+                        d["ts"] = time.time()
+                        _COMIC_STATE["identity"] = d
+                        return d
+            except Exception:
+                pass
+        reg = _comic_register_identity()
+        if reg is None:
+            return st
+        did, iid = reg
+        try:
+            time.sleep(2)
+            _comic_activate_premium(did, iid)
+            sk = _comic_register_key(did, iid)
+        except Exception:
+            return st
+        ident = {"device_id": did, "install_id": iid, "secret_key": sk, "ts": time.time()}
+        _COMIC_STATE["identity"] = ident
+        try:
+            p = _comic_identity_file_path()
+            if p:
+                with open(p, "w", encoding="utf-8") as fh:
+                    json.dump(ident, fh)
+        except Exception:
+            pass
+        return ident
+
+
+def _comic_extract_images(text):
+    """从解密正文提取本话图片与图片密钥（新版 picInfos 优先，skeleton/materials 兜底）。"""
+    s = text.find("{")
+    e = text.rfind("}")
+    if s < 0 or e <= s:
+        return [], ""
+    try:
+        payload = json.loads(text[s:e + 1])
+    except Exception:
+        return [], ""
+    if not isinstance(payload, dict):
+        return [], ""
+    ek = str(payload.get("encrypt_key") or "")
+    # 新版漫画：picInfos[].picUrl 即带 CDN 签名的最终图片地址，顺序即页序
+    urls = []
+    for pi in (payload.get("picInfos") or []):
+        u = str((pi or {}).get("picUrl") or "").strip()
+        if u.startswith("http"):
+            urls.append(u)
+    if urls:
+        return urls, ek
+    urls = []
+    seen = set()
+
+    def _norm(uri):
+        uri = str(uri or "")
+        if not uri:
+            return ""
+        if uri.startswith("http://") or uri.startswith("https://"):
+            return uri
+        return "https://p3-novel.byteimg.com/origin/" + uri.lstrip("/")
+
+    def _add(key):
+        mat = (payload.get("materials") or {}).get(key) or {}
+        if not isinstance(mat, dict) or str(mat.get("material_type") or "") != "img":
+            return
+        d = mat.get("data") or {}
+        u = _norm(d.get("web_uri") or d.get("encrypt_web_uri"))
+        if u and u not in seen:
+            seen.add(u)
+            urls.append(u)
+
+    skeleton = payload.get("skeleton")
+    rows = skeleton.get("data") if isinstance(skeleton, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict):
+                _add(str(row.get("element_info") or ""))
+    if not urls:
+        for key in sorted(payload.get("materials") or {}):
+            _add(str(key))
+    return urls, ek
+
+
+def _comic_chapter_images(vid, fresh=False):
+    """取整话图片 URL 列表（官方阅读链路 + AES 解密）。"""
+    vid = str(vid)
+    if not fresh:
+        hit = _COMIC_IMG_CACHE.get(vid)
+        if hit and time.time() - hit[0] < 600:
+            return hit[1]
+    ident = _comic_identity()
+    if not ident or not ident.get("secret_key"):
+        raise HongguoPluginError("漫画设备身份未就绪")
+    did = ident["device_id"]
+    iid = ident["install_id"]
+    query = ("aid=1967&app_name=novelapp&channel=0&device_platform=android"
+             "&device_id=%s&device_type=Honor10&item_id=%s&os_version=0&version_code=66.9"
+             % (did, vid))
+    url = "https://reading.snssdk.com/reading/reader/full/v/?" + query
+    h = _dm_sign_headers(query, b"", did, iid,
+                         aid=_COMIC_AID, license_id=_COMIC_LICENSE_ID)
+    h["User-Agent"] = _COMIC_UA
+    last_err = ""
+    for _ in range(3):
+        try:
+            resp = requests.get(url, headers=h, timeout=20)
+            if resp.status_code != 200 or not resp.content:
+                last_err = "漫画正文接口空响应(HTTP %s)" % resp.status_code
+                _comic_identity(fresh=True)
+                ident = _COMIC_STATE.get("identity") or ident
+                if ident and ident.get("secret_key"):
+                    did = ident["device_id"]
+                    iid = ident["install_id"]
+                    query = ("aid=1967&app_name=novelapp&channel=0&device_platform=android"
+                             "&device_id=%s&device_type=Honor10&item_id=%s&os_version=0&version_code=66.9"
+                             % (did, vid))
+                    url = "https://reading.snssdk.com/reading/reader/full/v/?" + query
+                    h = _dm_sign_headers(query, b"", did, iid,
+                                         aid=_COMIC_AID, license_id=_COMIC_LICENSE_ID)
+                    h["User-Agent"] = _COMIC_UA
+                continue
+            rd = resp.json()
+            content_b64 = ((rd.get("data") or {}).get("content")) or rd.get("content") or ""
+            if not content_b64:
+                last_err = "漫画正文缺少content"
+                continue
+            raw = base64.b64decode(content_b64)
+            if len(raw) < 32:
+                last_err = "漫画密文过短"
+                continue
+            pt = _comic_pkcs7_unpad(
+                _aes_cbc_decrypt(bytes.fromhex(ident["secret_key"]), raw[:16], raw[16:]))
+            if not pt:
+                last_err = "漫画正文解密失败"
+                _comic_identity(fresh=True)
+                ident = _COMIC_STATE.get("identity") or ident
+                continue
+            if pt[:2] == b"\x1f\x8b":
+                pt = gzip.decompress(pt)
+            text = pt.decode("utf-8", "ignore")
+            urls, ek = _comic_extract_images(text)
+            if not urls:
+                last_err = "漫画正文未解析到图片"
+                continue
+            _COMIC_IMG_CACHE[vid] = (time.time(), urls)
+            _COMIC_EK_CACHE[vid] = ek
+            try:
+                _trim_store(_COMIC_IMG_CACHE, cap=64, max_age=1800)
+            except Exception:
+                pass
+            return urls
+        except HongguoPluginError:
+            raise
+        except Exception as e:
+            last_err = str(e)[:100]
+            time.sleep(1)
+    raise HongguoPluginError(last_err or "漫画取图失败")
+
+
+def _comic_fetch_image(url, ek_hex=""):
+    for _ in range(2):
+        try:
+            r = requests.get(url, headers={"User-Agent": UA}, timeout=20)
+            if r.status_code == 200 and r.content:
+                img = _comic_decrypt_image(r.content, ek_hex)
+                if img:
+                    return img
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return None
+
+
+def _comic_jpeg_size(jpeg):
+    """解析 JPEG SOF 段取宽高；解析不动按竖屏默认。"""
+    i = 2
+    n = len(jpeg)
+    while i + 9 < n:
+        if jpeg[i] != 0xFF:
+            i += 1
+            continue
+        m = jpeg[i + 1]
+        if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+                 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+            hh = (jpeg[i + 5] << 8) | jpeg[i + 6]
+            ww = (jpeg[i + 7] << 8) | jpeg[i + 8]
+            if ww > 0 and hh > 0:
+                return ww, hh
+            break
+        if m == 0xD8 or m == 0x01 or 0xD0 <= m <= 0xD7:
+            i += 2
+            continue
+        seg = (jpeg[i + 2] << 8) | jpeg[i + 3]
+        if seg < 2:
+            break
+        i += 2 + seg
+    return 720, 1280
+
+
+def _comic_u32(n):
+    return struct.pack("<I", n & 0xFFFFFFFF)
+
+
+def _comic_u16(n):
+    return struct.pack("<H", n & 0xFFFF)
+
+
+def _comic_build_avi(jpegs, sec=_COMIC_PAGE_SECONDS):
+    """整话图片 → MJPEG-AVI 幻灯片（RIFF/avih/strh/strf/movi/idx1 手工组装）。"""
+    if not jpegs:
+        raise HongguoPluginError("无图片可合成")
+    w, h = _comic_jpeg_size(jpegs[0])
+    maxsz = max(len(x) for x in jpegs)
+    n = len(jpegs)
+    # strh：dwScale=sec / dwRate=1 → 每帧停留 sec 秒
+    strh = (b"vidsMJPG" + _comic_u32(0) + _comic_u16(0) + _comic_u16(0)
+            + _comic_u32(0) + _comic_u32(sec) + _comic_u32(1)
+            + _comic_u32(0) + _comic_u32(n) + _comic_u32(maxsz)
+            + _comic_u32(0xFFFFFFFF) + _comic_u32(0)
+            + _comic_u16(0) + _comic_u16(0) + _comic_u16(w) + _comic_u16(h))
+    strh = b"strh" + _comic_u32(len(strh)) + strh
+    strf = (b"strf" + _comic_u32(40) + _comic_u32(40) + _comic_u32(w) + _comic_u32(h)
+            + _comic_u16(1) + _comic_u16(24) + b"MJPG" + _comic_u32(w * h * 3)
+            + _comic_u32(0) + _comic_u32(0) + _comic_u32(0) + _comic_u32(0))
+    strl = b"LIST" + _comic_u32(4 + len(strh) + len(strf)) + b"strl" + strh + strf
+    avih = (b"avih" + _comic_u32(56)
+            + _comic_u32(sec * 1000000) + _comic_u32(maxsz * 2) + _comic_u32(0)
+            + _comic_u32(0x10) + _comic_u32(n) + _comic_u32(0) + _comic_u32(1)
+            + _comic_u32(maxsz) + _comic_u32(w) + _comic_u32(h)
+            + _comic_u32(0) + _comic_u32(0) + _comic_u32(0) + _comic_u32(0))
+    hdrl = (b"LIST" + _comic_u32(4 + len(avih) + len(strl))
+            + b"hdrl" + avih + strl)
+    movi_parts = []
+    idx_entries = []
+    off = 4  # idx1 offset 相对 'movi' fourcc
+    for j in jpegs:
+        movi_parts.append(b"00dc" + _comic_u32(len(j)) + j)
+        idx_entries.append(b"00dc" + _comic_u32(0x10) + _comic_u32(off) + _comic_u32(len(j)))
+        off += 8 + len(j)
+        if len(j) % 2:
+            movi_parts.append(b"\x00")
+            off += 1
+    movi = b"LIST" + _comic_u32(4 + off - 4) + b"movi" + b"".join(movi_parts)
+    idx1 = b"idx1" + _comic_u32(16 * n) + b"".join(idx_entries)
+    body = hdrl + movi + idx1
+    return b"RIFF" + _comic_u32(4 + len(body)) + b"AVI " + body
+
+
+def _comic_build_and_cache(vid):
+    vid = str(vid)
+    cached = _hg_cache_get(vid, "comic")
+    if cached is not None:
+        return cached
+    urls = _comic_chapter_images(vid)
+    ek_hex = _COMIC_EK_CACHE.get(str(vid), "")
+    # 并行拉图（CDN 限速不敏感，42 页 15s 内拉齐；pool.map 保页序）
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        fetched = list(pool.map(lambda u: _comic_fetch_image(u, ek_hex), urls[:80]))
+    jpegs = [b for b in fetched if b]
+    if not jpegs:
+        raise HongguoPluginError("漫画图片下载为空")
+    avi = _comic_build_avi(jpegs)
+    _hg_cache_put(str(vid), "comic", avi)
+    return avi
+
+
+def _comic_warm(vid):
+    """后台预热线程：playerContent 返回 URL 的同时悄悄取图合成入缓存。
+    线程只做本机缓存构建（与 mp4 解密缓存同模式），绝不碰 TVBox 取数路径。"""
+    def _run():
+        try:
+            if _hg_cache_get(str(vid), "comic") is None:
+                _comic_build_and_cache(str(vid))
+        except Exception:
+            pass
+        finally:
+            try:
+                _COMIC_BUILD_MARK.discard(str(vid))
+            except Exception:
+                pass
+    try:
+        if str(vid) in _COMIC_BUILD_MARK:
+            return
+        _COMIC_BUILD_MARK.add(str(vid))
+        threading.Thread(target=_run, daemon=True, name="hg-comic").start()
+    except Exception:
+        try:
+            _COMIC_BUILD_MARK.discard(str(vid))
+        except Exception:
+            pass
+
+
 class Spider(_BaseSpider):
     def __init__(self):
         self.device_id = str(random.randint(10**17, 10**18 - 1))
@@ -6461,7 +7223,22 @@ class Spider(_BaseSpider):
             pass
         play_from = []
         play_url = []
-        if len(seasons) > 1:
+        # 漫画判定：专辑集目 duration=0（真人剧 >0，上游取流对漫画 vid 恒空响应）。
+        # 漫画走本机 MJPEG-AVI 幻灯片（见 COMIC_PREFIX 段说明）。
+        _is_comic = False
+        try:
+            _avl = (app_detail.get("video_list") or []) if isinstance(app_detail, dict) else []
+            if _avl and int((_avl[0] or {}).get("duration") or 0) == 0:
+                _is_comic = True
+        except Exception:
+            _is_comic = False
+        if _is_comic:
+            play_from.append(u"漫画")
+            play_url.append("#".join(
+                "%d$%s%s" % (i + 1, COMIC_PREFIX, str(v))
+                for i, v in enumerate(vids)
+            ))
+        elif len(seasons) > 1:
             # 多季：一季一条线路，线路名直接叫「第一季 / 第二季」，画质走 1080 token
             used = set()
             # 季号 → 线路名：按季号排位命名，没季号的按它在序列里的位次补
@@ -6541,6 +7318,27 @@ class Spider(_BaseSpider):
 
     def playerContent(self, flag, id, vipFlags=None):
         self._adopt_working_pair()
+        # 漫画章节 token（hg-comic-v1:vid）：上游对漫画 vid 无视频流（恒空响应），
+        # 走本机幻灯片合成：先起本机服务 + 后台预热线程取图合成，播放器连上来
+        # 直接读缓存好的 MJPEG-AVI（EXO 不支持 MJPEG 时壳里切 IJK 播放器即可）。
+        # 注意必须排在 _split_episode_token 之前：漫画 token 不含清晰度段，
+        # 会被后面的 vid 数字校验误拦。
+        raw_token = str(id or "")
+        if raw_token.startswith(COMIC_PREFIX):
+            comic_vid = raw_token[len(COMIC_PREFIX):].split(":")[0].strip()
+            if not comic_vid.isdigit():
+                return {"parse": 1, "jx": 0, "playUrl": "",
+                        "url": SITE + "/", "header": {"User-Agent": UA}}
+            port = _try_start_server(8.0)
+            if not port:
+                return {"parse": 1, "jx": 0, "playUrl": "",
+                        "url": SITE + "/", "header": {"User-Agent": UA}}
+            _comic_warm(comic_vid)
+            return {
+                "parse": 0, "jx": 0, "playUrl": "",
+                "url": "http://127.0.0.1:%d/hg_comic.mp4?vid=%s" % (port, comic_vid),
+                "header": {"User-Agent": UA},
+            }
         # 从线路名（flag，如“红果超清/红果高清”）与集 token 双路解析清晰度。
         # token 已是 'hg-episode-v1:<q>:<vid>'，flag 用于旧壳只传线路名时兜底。
         token_q, vid = _split_episode_token(id)
@@ -6574,21 +7372,6 @@ class Spider(_BaseSpider):
             session = _stream_session(vid, cfg, q)
         except Exception:
             session = None
-
-        def _try_start_server(wait):
-            # 启本机服务对弹幕(直通路)/中转(CENC路)是加分项而非前提；宿主环境禁止
-            # bind 127.0.0.1 时 _start_stream_server 可能挂起，放线程里限时等，
-            # 拿不到端口就放弃，绝不让播放器干等。
-            box = {}
-            def _run():
-                try:
-                    box["port"] = _start_stream_server()
-                except Exception:
-                    pass
-            t = threading.Thread(target=_run, daemon=True)
-            t.start()
-            t.join(wait)
-            return box.get("port", 0)
 
         # 直通流（上游本来就是标准 hvc1/avc1 未加密）：本机服务起不来时可以直接把
         # 上游 https 直链交给播放器，播放器自己发 Range，不会卡在“正在获取播放信息”。
