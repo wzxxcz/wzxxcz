@@ -78,13 +78,15 @@ INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的�
 PAGE_SIZE = 15                       # crumb/list 每页固定 15 条（实测）
 VERIFY_TTL = 600                     # 末页指纹校验节流秒数
 SHORT_DRAMA_TID = "67"               # 短剧：走 category_id=67（非 fcate_pid）
+DOCUMENTARY_TID = "50"               # 纪录片：走 fcate_pid=50（官方 H5 独立频道）
 
-# 一级分类：顺序与荐片官方一致（电影1/剧集2/动漫3/综艺4/短剧67）
+# 一级分类：顺序与荐片官方 H5 一致（电影/电视剧/动漫/综艺/纪录片/短剧）
 CLASSES = [
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "电视剧"},
     {"type_id": "3", "type_name": "动漫"},
     {"type_id": "4", "type_name": "综艺"},
+    {"type_id": DOCUMENTARY_TID, "type_name": "纪录片"},
     {"type_id": SHORT_DRAMA_TID, "type_name": "短剧"},
 ]
 
@@ -110,17 +112,18 @@ _FILTER_ITEM = [
         {"v": "update", "n": "最新"}, {"v": "hot", "n": "最热"}, {"v": "rating", "n": "评分"}]},
 ]
 FILTERS = {"1": _FILTER_ITEM, "2": _FILTER_ITEM, "3": _FILTER_ITEM,
-           "4": _FILTER_ITEM, SHORT_DRAMA_TID: _FILTER_ITEM}
+           "4": _FILTER_ITEM, DOCUMENTARY_TID: _FILTER_ITEM, SHORT_DRAMA_TID: _FILTER_ITEM}
 
 # 无筛选精确统计（2026-12-10 二分实测；tid -> (末页号, 精确总数)）。
 # 末页不满 15 条时 total=(pagecount-1)*15+末页零头；电影末页满 15。
 # 电影 1353*15=20295；剧集 757*15+9=11364；动漫 227*15+11=3416；
-# 综艺 75*15+3=1128；短剧 4*15+13=73（category_id=67）。
+# 综艺 75*15+3=1128；纪录片 148*15=2220；短剧 4*15+13=73（category_id=67）。
 SITE_STATS = {
     "1": (1353, 20295),
     "2": (758, 11364),
     "3": (228, 3416),
     "4": (76, 1128),
+    DOCUMENTARY_TID: (148, 2220),
     SHORT_DRAMA_TID: (5, 73),
 }
 
