@@ -68,18 +68,24 @@ UA = ("Mozilla/5.0 (Linux; Android 9; V2196A Build/PQ3A.190705.08211809; wv) "
       "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/91.0.4472.114 "
       "Mobile Safari/537.36;webank/h5face;webank/1.0;netType:NETWORK_WIFI;"
       "appVersion:416;packageName:com.jp3.xg3")
-# 图片域：内嵌默认值保证真机冷启动零网络；首次取图时懒加载官方 imgDomain 覆盖。
-DEFAULT_IMGHOST = "https://static.ztcuc.com"
+# 图片域：官方 imgDomain(static.ztcuc.com) 已整体下线(真机裂成首字色块)。
+# 【BOSS 攻克】从荐片官方 H5(h5.jianpian.tv) 前端白名单挖出仍在服务的图床
+# img.shanhuixiu.com —— 实测带 UA / 裸请求均 200 出真 JPEG，正是壳子取图方式。
+DEFAULT_IMGHOST = "https://img.shanhuixiu.com"
+# 备用图床池（H5 官方白名单，逐个轮换；主域失效时兜底）
+IMG_HOSTS = ["https://img.shanhuixiu.com", "https://static.szqng.com"]
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 PAGE_SIZE = 15                       # crumb/list 每页固定 15 条（实测）
 VERIFY_TTL = 600                     # 末页指纹校验节流秒数
+SHORT_DRAMA_TID = "67"               # 短剧：走 category_id=67（非 fcate_pid）
 
-# 一级分类：顺序与荐片官方一致（电影1/剧集2/动漫3/综艺4）
+# 一级分类：顺序与荐片官方一致（电影1/剧集2/动漫3/综艺4/短剧67）
 CLASSES = [
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "电视剧"},
     {"type_id": "3", "type_name": "动漫"},
     {"type_id": "4", "type_name": "综艺"},
+    {"type_id": SHORT_DRAMA_TID, "type_name": "短剧"},
 ]
 
 # 筛选模板（逐字照官方）：cateId 映射 API 的 type 参数；area/year/sort 同名。
@@ -103,16 +109,19 @@ _FILTER_ITEM = [
     {"key": "sort", "name": "排序", "value": [
         {"v": "update", "n": "最新"}, {"v": "hot", "n": "最热"}, {"v": "rating", "n": "评分"}]},
 ]
-FILTERS = {"1": _FILTER_ITEM, "2": _FILTER_ITEM, "3": _FILTER_ITEM, "4": _FILTER_ITEM}
+FILTERS = {"1": _FILTER_ITEM, "2": _FILTER_ITEM, "3": _FILTER_ITEM,
+           "4": _FILTER_ITEM, SHORT_DRAMA_TID: _FILTER_ITEM}
 
 # 无筛选精确统计（2026-12-10 二分实测；tid -> (末页号, 精确总数)）。
 # 末页不满 15 条时 total=(pagecount-1)*15+末页零头；电影末页满 15。
-# 电影 1353*15=20295；剧集 757*15+9=11364；动漫 227*15+11=3416；综艺 75*15+3=1128。
+# 电影 1353*15=20295；剧集 757*15+9=11364；动漫 227*15+11=3416；
+# 综艺 75*15+3=1128；短剧 4*15+13=73（category_id=67）。
 SITE_STATS = {
     "1": (1353, 20295),
     "2": (758, 11364),
     "3": (228, 3416),
     "4": (76, 1128),
+    SHORT_DRAMA_TID: (5, 73),
 }
 
 # ============================ 正则集中 ============================
@@ -205,18 +214,10 @@ class Spider(Spider):
         return None
 
     def _ensure_imghost(self):
-        """懒加载官方图片域（首次取图时一次请求，失败用内嵌默认）。"""
-        if self._img_ready:
-            return
+        """图床已内嵌为官方 H5 白名单中的活跃域名 img.shanhuixiu.com，零网络。
+        【不再用 appAuthConfig.imgDomain】它指向的 static.ztcuc.com 已下线，
+        真机会裂成首字色块。实测 img.shanhuixiu.com 裸请求/带 UA 均 200 出真图。"""
         self._img_ready = True
-        try:
-            j = self._api("/api/appAuthConfig")
-            d = (j or {}).get("data") or {}
-            dom = d.get("imgDomain")
-            if dom:
-                self.imghost = ("https://" + dom) if not _RE_PATH.match(dom) else dom
-        except Exception:
-            pass
 
     def _pic(self, p):
         if not p:
@@ -231,6 +232,11 @@ class Spider(Spider):
         area = ext.get("area", "") or ""
         year = ext.get("year", "") or ""
         sort = ext.get("sort", "") or ""
+        # 【短剧 BOSS】短剧走 category_id=67 + fcate_pid=0，其余分类走 fcate_pid=tid。
+        if str(tid) == SHORT_DRAMA_TID:
+            return ("/api/crumb/list?fcate_pid=0&category_id=%s&area=%s&year=%s"
+                    "&type=%s&sort=%s&page=%s" % (
+                        SHORT_DRAMA_TID, area, year, typ, sort, page))
         return ("/api/crumb/list?fcate_pid=%s&category_id=&area=%s&year=%s"
                 "&type=%s&sort=%s&page=%s" % (
                     tid, area, year, typ, sort, page))
