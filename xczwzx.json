@@ -485,15 +485,10 @@
             "filterable": 1
         },
         {
-            "key": "py_xiongdi",
+            "key": "兄弟影视",
             "name": "👨兄弟影视",
             "type": 3,
-            "api": "./py/兄弟影视.py",
-            "searchable": 1,
-            "quickSearch": 0,
-            "changeable": 0,
-            "filterable": 0,
-            "timeout": 60
+            "api": "./py/兄弟影视.py"
         },
         {
             "key": "大米电影网",
