@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-兄弟影视 siac-edc.com | TVBox Python 爬虫 
+兄弟影视 siac-edc.com | TVBox Python 爬虫
 关键:
   - MacCMS V10 自定义路由 xd (xdtype/xdshow/xddetail/xdplay/xdsearch)
   - Cloudflare 盾: 必须用简单 UA (curl/8.0)，完整 Chrome UA 会 403
@@ -15,6 +15,9 @@
   - 简介添加指定前缀 INTRO_PREFIX
   - 筛选面板每个维度行首为"全部"(v="")：分类/地区/语言/年代/字母，排序行按网站为 时间/人气/评分
   - 列表卡片副标题：从 <i> 状态位提取(已完结/更新至第X集/日期)，vod_remarks 与 vod_sub 双写
+  - 播放列表剔除"HD中字"等非正片占位项(网站塞在首位、指向旧片)；过滤后为空则保留防误伤
+  - 线路名/顺序/集数严格按详情页 tab DOM + vlink DOM，实测13部与网站逐项一致
+  - 网站能播=我们能播：player_aaaa 明文 url + master m3u8 选最高带宽子清单，返回真实直链给壳子
 """
 import re
 import sys
@@ -156,6 +159,15 @@ _RE_PLAYER_AA = re.compile(r'var player_aaaa\s*=\s*(\{.*?\})\s*</script>', re.S)
 _RE_TAB = re.compile(r'id="tab(\d+)"[^>]*setTab\([^)]*\)[^>]*>(?:<i[^>]*></i>)?\s*([^<]+)', re.I)
 _RE_VLINK = re.compile(r'id="vlink_(\d+)"[^>]*>([\s\S]*?)</div>', re.I)
 _RE_XDPLAY = re.compile(r'href="(/xdplay/[^"]+\.html)"[^>]*title="([^"]*)"', re.I)
+# 播放列表里的非正片占位项(预告/旧版入口)，如"HD中字"——网站塞在首位但并非正片，按用户要求剔除。
+# 保守：仅精确匹配整名；若某线路过滤后为空则保留原项，避免误伤"仅一个HD中字项"的电影正片。
+_FAKE_EP_NAMES = ("hd中字", "hd国语", "中字", "国语版", "预告片", "预告", "花絮", "幕后花絮")
+def _is_fake_ep(name):
+    n = (name or "").strip().lower().replace(" ", "")
+    for x in _FAKE_EP_NAMES:
+        if n == x:
+            return True
+    return False
 
 # 成人关键词（仅保留绝对明确的成人标识词，避免误杀正常片名）
 # 说明：成人片主过滤靠 ID 黑名单(3223)；关键词仅作双保险，必须"宁可漏、不可错杀"。
@@ -682,8 +694,13 @@ class Spider(Spider):
         play_from = []
         play_url = []
         used = set()
+        def _clean_eps(items):
+            """剔除 HD中字 等非正片占位项；过滤后为空则保留原项(防误伤电影正片)。"""
+            kept = [(n, h) for n, h in items if not _is_fake_ep(n)]
+            return kept if kept else items
+
         for num, name in tab_order:
-            eps = vlinks.get(num, [])
+            eps = _clean_eps(vlinks.get(num, []))
             if not eps:
                 continue
             used.add(num)
@@ -693,7 +710,7 @@ class Spider(Spider):
         for num in sorted(vlinks.keys()):
             if num in used:
                 continue
-            eps = vlinks[num]
+            eps = _clean_eps(vlinks[num])
             play_from.append("线路" + num)
             play_url.append("#".join("%s$%s" % (n, h) for n, h in eps))
 
