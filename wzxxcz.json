@@ -1170,15 +1170,6 @@
             }
         },
         {
-            "key": "还行",
-            "name": "🍊小橙子自营",
-            "type": 3,
-            "api": "csp_AppYs",
-            "searchable": 1,
-            "quickSearch": 1,
-            "ext": "http://m51.gotto.top/api.php/v1.vod"
-        },
-        {
             "key": "老丫",
             "name": "🍞老雅影视",
             "type": 3,
