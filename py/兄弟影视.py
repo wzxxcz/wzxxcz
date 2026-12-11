@@ -13,6 +13,8 @@
     (曾误杀《小姐不熙娣》《陆小姐高调离职》《女友的妹妹～充满诱惑…》等正常片)
   - 详情页副标题 = 类型/地区/年份/语言 + 状态，vod_sub 与 vod_remarks 双写兼容壳子
   - 简介添加指定前缀 INTRO_PREFIX
+  - 分类栏最左含"全部"(tid=0)：/xdshow/0-... 实时总数(全站178612)，筛选面板借电影维度
+  - 列表卡片副标题：从 <i> 状态位提取(已完结/更新至第X集/日期)，vod_remarks 与 vod_sub 双写
 """
 import re
 import sys
@@ -69,6 +71,7 @@ DEFAULT_PIC = HOST + "/template/xdyswa/images/nopic.gif"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 CLASSES = [
+    {"type_id": "0", "type_name": "全部"},
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "连续剧"},
     {"type_id": "3", "type_name": "综艺"},
@@ -112,13 +115,16 @@ _YEARS = [str(y) for y in range(2026, 2009, -1)]
 _LETTERS = [chr(c) for c in range(ord('A'), ord('Z') + 1)] + ["0-9"]
 _SORTS = [{"n": "按时间", "v": "time"}, {"n": "按人气", "v": "hits"}, {"n": "按评分", "v": "score"}]
 
+# "全部"(tid=0) 不设独立维度表，借用电影的全套维度，保证切到"全部"时筛选面板不为空
+_FILTER_SRC = {"0": "1"}
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
+    _src = _FILTER_SRC.get(_tid, _tid)
     FILTERS[_tid] = [
-        {"key": "class", "name": "分类", "value": [{"n": x, "v": x} for x in _CLASS_MAP.get(_tid, [])]},
-        {"key": "area", "name": "地区", "value": [{"n": x, "v": x} for x in _AREA_MAP.get(_tid, [])]},
-        {"key": "lang", "name": "语言", "value": [{"n": x, "v": x} for x in _LANG_MAP.get(_tid, [])]},
+        {"key": "class", "name": "分类", "value": [{"n": x, "v": x} for x in _CLASS_MAP.get(_src, [])]},
+        {"key": "area", "name": "地区", "value": [{"n": x, "v": x} for x in _AREA_MAP.get(_src, [])]},
+        {"key": "lang", "name": "语言", "value": [{"n": x, "v": x} for x in _LANG_MAP.get(_src, [])]},
         {"key": "year", "name": "年代", "value": [{"n": x, "v": x} for x in _YEARS]},
         {"key": "letter", "name": "字母", "value": [{"n": x, "v": x} for x in _LETTERS]},
         {"key": "by", "name": "排序", "value": _SORTS},
@@ -129,9 +135,15 @@ _RE_CARD = re.compile(
     r'href="(/xddetail/\d+\.html)"[^>]*title="([^"]*)"[^>]*>'
     r'[\s\S]{0,500}?<img[^>]*?(?:src|data-original)="([^"]*)"',
     re.S | re.I)
+# 整块卡片：一次抓 href/title/内部HTML，内部再提图片与副标题(<i>状态文字)
+_RE_CARD_BLOCK = re.compile(
+    r'<a[^>]*href="(/xddetail/\d+\.html)"[^>]*title="([^"]*)"[^>]*>'
+    r'([\s\S]{0,2000}?)</a>', re.S | re.I)
 _RE_CARD_SIMPLE = re.compile(
     r'href="(/xddetail/\d+\.html)"[^>]*title="([^"]*)"', re.I)
 _RE_IMG_IN = re.compile(r'<img[^>]*?(?:src|data-original)="([^"]*)"', re.S | re.I)
+# 副标题：卡片状态位 <i>已完结</i> / <i>更新至第07集</i> / <i>2026-11-29</i>
+_RE_REMARK = re.compile(r'<i>([^<]+)</i>', re.I)
 _RE_TOTAL = re.compile(r'共(\d+)条数据,?当前(\d+)/(\d+)页')
 _RE_TOTAL2 = re.compile(r'共(\d+)个数据')
 _RE_H1 = re.compile(r'<dt class="[^"]*name">([^<]+)</dt>', re.I)
@@ -452,6 +464,34 @@ class Spider(Spider):
         seen = set()
         if not html:
             return videos
+        # 整块解析：href/title/内部HTML -> 图片 + 副标题(<i>状态文字>)
+        for m in _RE_CARD_BLOCK.finditer(html):
+            href, title, inner = m.group(1), m.group(2), m.group(3)
+            vid = href.split("/")[-1].replace(".html", "")
+            if vid in seen:
+                continue
+            seen.add(vid)
+            if filter_adult and self._is_adult(vid, title):
+                continue
+            pic = ""
+            mp = _RE_IMG_IN.search(inner)
+            if mp:
+                pic = self._fix_url(mp.group(1))
+            # 副标题：状态位 <i>，如 已完结 / 更新至第07集 / 2026-11-29
+            remark = ""
+            mr = _RE_REMARK.search(inner)
+            if mr:
+                remark = self._clean(mr.group(1))
+            videos.append({
+                "vod_id": href,
+                "vod_name": self._clean(title)[:100],
+                "vod_pic": pic or self.default_pic,
+                "vod_remarks": remark,
+                "vod_sub": remark,
+            })
+        if videos:
+            return videos
+        # 兜底1：原切片正则(href/title/img)
         for m in _RE_CARD.finditer(html):
             href, title, pic = m.group(1), m.group(2), m.group(3)
             vid = href.split("/")[-1].replace(".html", "")
@@ -468,7 +508,7 @@ class Spider(Spider):
             })
         if videos:
             return videos
-        # 兜底：只取 href+title
+        # 兜底2：只取 href+title
         for m in _RE_CARD_SIMPLE.finditer(html):
             href, title = m.group(1), m.group(2)
             vid = href.split("/")[-1].replace(".html", "")
