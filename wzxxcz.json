@@ -1170,19 +1170,6 @@
             }
         },
         {
-            "key": "老丫",
-            "name": "🍞老雅影视",
-            "type": 3,
-            "searchable": 1,
-            "quickSearch": 1,
-            "filterable": 1,
-            "changeable": 1,
-            "api": "./js/lyys.js",
-            "ext": {
-                "host": "https://app2512.ystva.com"
-            }
-        },
-        {
             "key": "GZ",
             "name": "🍉瓜子影视",
             "type": 3,
