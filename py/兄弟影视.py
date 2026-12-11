@@ -8,7 +8,10 @@
   - 12段筛选路由: /xdshow/{tid}-{地区}-{排序}-{分类}-{语言}-{字母}-{}-{}-{页码}-{}-{}-{年份}.html
   - 线路名按 tab DOM 顺序，末尾数字对应 vlink_N
   - player_aaaa encrypt=0 明文 m3u8; master 选 BANDWIDTH 最大子清单
-  - 伦理片剔除 (ID 黑名单 + 成人关键词双保险)
+  - 伦理片剔除 (ID 黑名单为主 + 成人关键词仅绝对词兜底，宁可漏不可错杀)
+  - 关键词已去除"小姐/诱惑/情侣/写真/春光/出轨"等高误杀词
+    (曾误杀《小姐不熙娣》《陆小姐高调离职》《女友的妹妹～充满诱惑…》等正常片)
+  - 详情页副标题 = 类型/地区/年份/语言 + 状态，vod_sub 与 vod_remarks 双写兼容壳子
   - 简介添加指定前缀 INTRO_PREFIX
 """
 import re
@@ -141,11 +144,13 @@ _RE_TAB = re.compile(r'id="tab(\d+)"[^>]*setTab\([^)]*\)[^>]*>(?:<i[^>]*></i>)?\
 _RE_VLINK = re.compile(r'id="vlink_(\d+)"[^>]*>([\s\S]*?)</div>', re.I)
 _RE_XDPLAY = re.compile(r'href="(/xdplay/[^"]+\.html)"[^>]*title="([^"]*)"', re.I)
 
-# 成人关键词（双保险，短词避免误杀正常片名）
-_ADULT_WORDS = ["伦理片", "成人", "三级", "情色", "色情", "成人片", "AV", "无码", "有码", "偷拍", "自拍",
-                "艳照", "性爱", "做爱", "艳妇", "熟女", "少妇", "巨乳", "美腿", "内衣", "强奸", "轮奸",
-                "乱伦", "继母", "人妻", "妓", "小姐", "东莞", "按摩", "一夜情", "成人小说", "限制级",
-                "18禁", "R18", "成人漫画", "情侣", "快感", "高潮", "春光", "写真", "诱惑", "出轨"]
+# 成人关键词（仅保留绝对明确的成人标识词，避免误杀正常片名）
+# 说明：成人片主过滤靠 ID 黑名单(3223)；关键词仅作双保险，必须"宁可漏、不可错杀"。
+# 已从旧表移除的高误杀词：小姐(误杀《小姐不熙娣》等)、诱惑、情侣、写真、春光、出轨、
+#   高潮、快感、内衣、按摩、一夜情、自拍、美腿、东莞、妓、少妇 —— 这些在正常剧名/综艺里常见。
+_ADULT_WORDS = ["伦理片", "成人片", "成人小说", "成人漫画", "色情", "情色", "三级片",
+                "无码", "有码", "艳照", "性爱", "做爱", "艳妇", "熟女", "巨乳",
+                "强奸", "轮奸", "乱伦", "人妻", "限制级", "18禁", "R18"]
 
 # 伦理片 ID 黑名单（从官网 tid=20 全部 108 页采集，3223 部）
 _ADULT_IDS_RAW = (
@@ -605,14 +610,20 @@ class Spider(Spider):
         content = re.sub(r">{2,}更多关于[\s\S]*?$", "", content).strip()
         content = INTRO_PREFIX + ("\n" + content if content else "")
 
-        # 副标题：优先"又名/别名"，否则用 类型+地区+年份 拼（与网站元信息一致）
+        # 副标题：与网站详情页元信息一致（类型/地区/年份/语言）
+        # 注意：多数 TVBox 壳详情页副标题读 vod_remarks，少数读 vod_sub，故双写兼容。
+        # 不再用"备注：完结"当副标题——那是状态，不是副标题。
         sub = meta.get("又名") or meta.get("别名") or ""
         if not sub:
             parts = []
-            for k in ("类型", "地区", "年份"):
+            for k in ("类型", "地区", "年份", "语言"):
                 if meta.get(k):
                     parts.append(meta[k])
             sub = " / ".join(parts)
+        # 状态备注（完结/更新至X集）并入副标题尾部，保证信息不丢
+        status = meta.get("备注") or meta.get("更新") or ""
+        if status:
+            sub = (sub + " " + status) if sub else status
 
         # 线路：tab DOM 顺序，末尾数字对应 vlink_N
         vlinks = {}
@@ -658,7 +669,8 @@ class Spider(Spider):
             "vod_director": meta.get("导演", ""),
             "vod_area": meta.get("地区", ""),
             "vod_year": meta.get("年份", ""),
-            "vod_remarks": meta.get("备注") or meta.get("更新") or ("%d条线路" % len(play_from)),
+            # 该壳详情页副标题位读 vod_remarks，故与 vod_sub 同值；不再只显示"完结"
+            "vod_remarks": sub or ("%d条线路" % len(play_from)),
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url),
         }]}
