@@ -9778,13 +9778,6 @@
             "ext": "https://cdn.jsdmirror.com/gh/wzxxcz/tvbox@main/js/采集之王.js?type=url&params=https://cdn.jsdmirror.com/gh/wzxxcz/tvbox@main/json/采集静态.json$1$1"
         },
         {
-            "key": "骚火影视",
-            "name": "🔥骚火影视",
-            "type": 3,
-            "api": "csp_SaoHuo",
-            "ext": "https://shdy5.us"
-        },
-        {
             "key": "骚火电影",
             "name": "🔥骚火电影",
             "type": 3,
