@@ -13,7 +13,7 @@
     (曾误杀《小姐不熙娣》《陆小姐高调离职》《女友的妹妹～充满诱惑…》等正常片)
   - 详情页副标题 = 类型/地区/年份/语言 + 状态，vod_sub 与 vod_remarks 双写兼容壳子
   - 简介添加指定前缀 INTRO_PREFIX
-  - 分类栏最左含"全部"(tid=0)：/xdshow/0-... 实时总数(全站178612)，筛选面板借电影维度
+  - 筛选面板每个维度行首为"全部"(v="")：分类/地区/语言/年代/字母，排序行按网站为 时间/人气/评分
   - 列表卡片副标题：从 <i> 状态位提取(已完结/更新至第X集/日期)，vod_remarks 与 vod_sub 双写
 """
 import re
@@ -71,7 +71,6 @@ DEFAULT_PIC = HOST + "/template/xdyswa/images/nopic.gif"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 CLASSES = [
-    {"type_id": "0", "type_name": "全部"},
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "连续剧"},
     {"type_id": "3", "type_name": "综艺"},
@@ -115,18 +114,20 @@ _YEARS = [str(y) for y in range(2026, 2009, -1)]
 _LETTERS = [chr(c) for c in range(ord('A'), ord('Z') + 1)] + ["0-9"]
 _SORTS = [{"n": "按时间", "v": "time"}, {"n": "按人气", "v": "hits"}, {"n": "按评分", "v": "score"}]
 
-# "全部"(tid=0) 不设独立维度表，借用电影的全套维度，保证切到"全部"时筛选面板不为空
-_FILTER_SRC = {"0": "1"}
+# 筛选面板每行第一项均为"全部"(v="" 表示不筛选)；排序行按网站为 时间/人气/评分，不加"全部"
+_ALL = {"n": "全部", "v": ""}
+def _with_all(items):
+    return [_ALL] + [{"n": x, "v": x} for x in items]
+
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
-    _src = _FILTER_SRC.get(_tid, _tid)
     FILTERS[_tid] = [
-        {"key": "class", "name": "分类", "value": [{"n": x, "v": x} for x in _CLASS_MAP.get(_src, [])]},
-        {"key": "area", "name": "地区", "value": [{"n": x, "v": x} for x in _AREA_MAP.get(_src, [])]},
-        {"key": "lang", "name": "语言", "value": [{"n": x, "v": x} for x in _LANG_MAP.get(_src, [])]},
-        {"key": "year", "name": "年代", "value": [{"n": x, "v": x} for x in _YEARS]},
-        {"key": "letter", "name": "字母", "value": [{"n": x, "v": x} for x in _LETTERS]},
+        {"key": "class", "name": "分类", "value": _with_all(_CLASS_MAP.get(_tid, []))},
+        {"key": "area", "name": "地区", "value": _with_all(_AREA_MAP.get(_tid, []))},
+        {"key": "lang", "name": "语言", "value": _with_all(_LANG_MAP.get(_tid, []))},
+        {"key": "year", "name": "年代", "value": _with_all(_YEARS)},
+        {"key": "letter", "name": "字母", "value": _with_all(_LETTERS)},
         {"key": "by", "name": "排序", "value": _SORTS},
     ]
 
