@@ -108,27 +108,51 @@ _TYPE_TID = {
     "60": {"全部": "60", "自制剧": "61", "电影": "62"},
 }
 
-_AREAS = ["全部", "大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国",
-          "德国", "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"]
-_LANGS = ["全部", "国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语", "其它"]
+# 地区/语言维度按分类各不同（从网站筛选面板逐项实测）；短剧(47)无此两维
+_AREAS_BY_TID = {
+    "60": ["全部", "大陆", "香港", "台湾", "韩国", "美国", "法国", "英国", "日本", "德国", "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"],
+    "1":  ["全部", "大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国", "德国", "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"],
+    "15": ["全部", "内地", "韩国", "香港", "台湾", "日本", "美国", "泰国", "英国", "新加坡", "其他"],
+    "30": ["全部", "内地", "日本", "欧美", "其他"],
+    "24": ["全部", "内地", "港台", "日韩", "欧美"],
+    "63": ["全部", "大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国", "德国", "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"],
+}
+_LANGS_BY_TID = {
+    "60": ["全部", "国语", "英语", "韩语", "日语", "法语", "德语", "其它"],
+    "1":  ["全部", "国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语", "其它"],
+    "15": ["全部", "国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
+    "30": ["全部", "国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
+    "24": ["全部", "国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
+    "63": ["全部", "国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语", "其它"],
+}
 _YEARS = ["全部"] + [str(y) for y in range(2026, 2013, -1)]
-_LETTERS = ["全部"] + [chr(c) for c in range(ord('A'), ord('Z') + 1)] + ["0-9"]
+_LETTERS = ["字母"] + [chr(c) for c in range(ord('A'), ord('Z') + 1)] + ["0-9"]
 _SORTS = [{"n": "时间排序", "v": "time"},
           {"n": "人气排序", "v": "hits"},
           {"n": "评分排序", "v": "score"}]
 
+
+def _filter_opts(names):
+    """把维度选项名转成筛选 value；「全部」「字母」=空值。"""
+    return [{"n": x, "v": "" if x in ("全部", "字母") else x} for x in names]
+
+
 FILTERS = {}
 for c in CLASSES:
     tid = c["type_id"]
-    type_vals = [{"n": x, "v": x} for x in _TYPE_MAP.get(tid, ["全部"])]
-    FILTERS[tid] = [
-        {"key": "class",  "name": "类型", "value": type_vals},
-        {"key": "area",   "name": "地区", "value": [{"n": x, "v": "" if x == "全部" else x} for x in _AREAS]},
-        {"key": "lang",   "name": "语言", "value": [{"n": x, "v": "" if x == "全部" else x} for x in _LANGS]},
-        {"key": "year",   "name": "年份", "value": [{"n": x, "v": "" if x == "全部" else x} for x in _YEARS]},
-        {"key": "letter", "name": "字母", "value": [{"n": x, "v": "" if x == "全部" else x} for x in _LETTERS]},
-        {"key": "by",     "name": "排序", "value": _SORTS},
-    ]
+    fl = []
+    types = _TYPE_MAP.get(tid, ["全部"])
+    if types != ["全部"]:                       # 纪录片无「类型」维度
+        fl.append({"key": "class", "name": "类型",
+                   "value": [{"n": x, "v": x} for x in types]})
+    if tid in _AREAS_BY_TID:                    # 短剧无「地区」维度
+        fl.append({"key": "area", "name": "地区", "value": _filter_opts(_AREAS_BY_TID[tid])})
+    if tid in _LANGS_BY_TID:                    # 短剧无「语言」维度
+        fl.append({"key": "lang", "name": "语言", "value": _filter_opts(_LANGS_BY_TID[tid])})
+    fl.append({"key": "year", "name": "年份", "value": _filter_opts(_YEARS)})
+    fl.append({"key": "letter", "name": "字母", "value": _filter_opts(_LETTERS)})
+    fl.append({"key": "by", "name": "排序", "value": _SORTS})
+    FILTERS[tid] = fl
 
 
 # ===================== 正则 =====================
@@ -142,9 +166,22 @@ _RE_PIC = re.compile(r'(?:data-original|data-src|src)="([^"]+)"', re.I)
 _RE_NOTE = re.compile(r'module-item-note"[^>]*>([^<]*)</div>', re.I)
 _RE_POSTER_TITLE = re.compile(r'module-poster-item-title"[^>]*>([^<]*)</div>', re.I)
 
-# 分页：尾页链接 /vodshow/{tid}--------{N}---.html
-_RE_TAIL_PAGE = re.compile(r'href="/vodshow/\d+-{8}(\d+)---\.html"[^>]*title="尾页"', re.I)
-_RE_ANY_PAGE = re.compile(r'/vodshow/\d+-{8}(\d+)---\.html', re.I)
+# 分页：尾页链接通用提取（兼容筛选态，如 /vodshow/15-内地-------20---.html）
+# 页码是 12 段路由的第 9 段（segs[8]），前面地区/语言/年份等中文不影响
+_RE_TAIL_PAGE = re.compile(r'href="(/vodshow/[^"]+)"[^>]*title="尾页"', re.I)
+_RE_PAGELINK = re.compile(r'href="(/vodshow/[^"]+)"[^>]*title="尾页"', re.I)
+
+
+def _page_no_from_show_url(url):
+    """从 12 段 vodshow 路由取页码（第9段 segs[8]）；失败返回 0。"""
+    try:
+        core = url.split("/vodshow/", 1)[1].split(".html", 1)[0]
+        segs = core.split("-")
+        if len(segs) >= 12 and segs[8].isdigit():
+            return int(segs[8])
+    except Exception:
+        pass
+    return 0
 
 # 详情
 _RE_H1 = re.compile(r'<h1[^>]*>([\s\S]*?)</h1>', re.I)
@@ -323,33 +360,36 @@ class Spider(Spider):
         return {"list": self._extract_videos(html)}
 
     def _detect_count(self, cache_key, url, html):
-        """明文实时数量：尾页链接 + 每页45 + 末页实际卡片数。返回 (pagecount, total)。"""
+        """明文实时数量：尾页链接 + 每页45 + 末页实际卡片数。返回 (pagecount, total)。
+        兼容筛选态：尾页链接页码藏在第9段（前面带地区/语言中文），不再只认纯数字链接。"""
         now = int(time.time())
         cached = self._page_meta.get(cache_key)
         if cached and (now - cached[2] < PAGE_META_TTL):
             return cached[0], cached[1]
-        # 1) 从当前页读尾页（明文总页数）
+        # 1) 从当前页读尾页（明文总页数）——通用取第9段页码
         pagecount = 0
         mtail = _RE_TAIL_PAGE.search(html)
         if mtail:
-            pagecount = int(mtail.group(1))
+            pagecount = _page_no_from_show_url(mtail.group(1))
+        # 兜底：从页面任意分页链接取最大页码
         if not pagecount:
-            pages = [int(x) for x in _RE_ANY_PAGE.findall(html)]
-            pagecount = max(pages) if pages else 0
-        # 2) 末页实际卡片数
+            nums = [_page_no_from_show_url(u) for u in _RE_PAGELINK.findall(html)]
+            nums = [n for n in nums if n > 0]
+            pagecount = max(nums) if nums else 0
+        # 2) 抓末页拿实际卡片数（末页一定有效）——基于当前 URL 的 12 段改 segs[8]
         last_n = 0
         if pagecount > 0:
-            if html.count('module-item') and ('title="尾页"' in html):
-                # 当前页即含尾页信息，需抓末页确认零头
-                pass
-            # 抓末页拿实际卡片数（末页一定有效）
-            import re as _re
-            segs = url.split("/vodshow/")[1].replace(".html", "").split("-")
-            segs[8] = str(pagecount)
-            last_url = "%s/vodshow/%s.html" % (self.site_url, "-".join(segs))
-            last_html = self._fetch(last_url)
-            last_n = last_html.count('module-poster-item module-item') or \
-                     last_html.count('module-card-item module-item')
+            try:
+                core = url.split("/vodshow/", 1)[1].split(".html", 1)[0]
+                segs = core.split("-")
+                if len(segs) >= 12:
+                    segs[8] = str(pagecount)
+                    last_url = "%s/vodshow/%s.html" % (self.site_url, "-".join(segs))
+                    last_html = self._fetch(last_url)
+                    last_n = last_html.count('module-poster-item module-item') or \
+                             last_html.count('module-card-item module-item')
+            except Exception as e:
+                self.log("  末页抓取失败: %s" % e)
         if pagecount <= 0:
             pagecount = 1
         if last_n <= 0:
@@ -464,9 +504,12 @@ class Spider(Spider):
                 p = p.strip()
                 if not year and re.fullmatch(r"19\d{2}|20\d{2}", p):
                     year = p
-                if not area and p in ("大陆", "香港", "台湾", "美国", "韩国", "日本",
-                                      "英国", "法国", "德国", "泰国", "印度", "意大利", "其他"):
+                if not area and p in ("大陆", "中国大陆", "内地", "香港", "中国香港", "台湾", "中国台湾",
+                                      "美国", "韩国", "日本", "英国", "法国", "德国", "泰国",
+                                      "印度", "意大利", "西班牙", "加拿大", "新加坡", "其他"):
                     area = p
+        # 演员末尾清理（meta description 提取常残留尾逗号/空格）
+        actor = re.sub(r"[,，、\s]+$", "", actor).strip()
         # meta description 兜底主演：「...,主演：A,B,C。...」
         mdesc = _RE_META_DESC.search(html)
         if mdesc and not actor:
