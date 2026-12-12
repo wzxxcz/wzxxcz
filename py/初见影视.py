@@ -578,6 +578,40 @@ class Spider(Spider):
         }]}
 
     # ---------- 播放 ----------
+    def _resolve_master_m3u8(self, url):
+        """若 url 是 master m3u8（含 #EXT-X-STREAM-INF），跟随第一个/最高带宽子流
+        拼成绝对地址返回；已是子 m3u8 或抓取失败则返回原 url。真机 TVBox 对
+        master 嵌套 m3u8 支持差，必须解析到子 m3u8 才能播放。"""
+        if not url or not url.lower().split("?")[0].endswith(".m3u8"):
+            return url
+        try:
+            h = self._fetch(url)
+        except Exception:
+            return url
+        if not h or "#EXTM3U" not in h or "#EXT-X-STREAM-INF" not in h:
+            return url                      # 已是子 m3u8 或直链，无需再解
+        lines = [ln.strip() for ln in h.splitlines() if ln.strip()]
+        best_url, best_bw = "", -1
+        for i, line in enumerate(lines):
+            if line.startswith("#EXT-X-STREAM-INF"):
+                bw = 0
+                mb = re.search(r"BANDWIDTH=(\d+)", line)
+                if mb:
+                    bw = int(mb.group(1))
+                # 紧随其后的非注释行即子 m3u8 地址
+                for j in range(i + 1, min(i + 4, len(lines))):
+                    nxt = lines[j]
+                    if nxt.startswith("#"):
+                        continue
+                    if bw > best_bw:
+                        best_bw, best_url = bw, nxt
+                    break
+        if best_url:
+            sub = urllib.parse.urljoin(url, best_url.replace("&amp;", "&"))
+            self.log("  master→子m3u8: %s" % sub[:160])
+            return sub
+        return url
+
     def playerContent(self, flag, id, vipFlags):
         play_page = id if id.startswith("http") else self._fix_url(id)
         self.log("player: %s" % play_page)
@@ -602,6 +636,8 @@ class Spider(Spider):
                         m3u8 = m2.group(1)
         if m3u8:
             m3u8 = m3u8.replace("\\/", "/").replace("&amp;", "&")
+            # 关键：master m3u8 解析成子 m3u8，否则 TVBox 无法播放
+            m3u8 = self._resolve_master_m3u8(m3u8)
             self.log("  直链: %s" % m3u8[:160])
             res = {
                 "parse": 0, "playUrl": "", "url": m3u8,
