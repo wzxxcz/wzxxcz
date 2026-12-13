@@ -72,17 +72,26 @@ CLASSES = [
     {"type_id": "44", "type_name": "短剧"},
 ]
 
-# 子分类(tid) —— 苹果CMS 的"类型"维度是切 tid, 各主分类子分类不同
+# 子分类(tid) —— 与网站 search.php?searchtype=5&tid=N 的"按类型"维度逐项一致
+# 全部来自真实页面 href 的 tid 参数 (v=子tid; 主分类 tid 见 CLASSES)
 _SUB_TYPES = {
-    "1":  [("全部", ""), ("动作片", "5"), ("喜剧片", "10"), ("科幻片", "7"),
-           ("恐怖片", "8"), ("战争片", "9"), ("爱情片", "6"), ("动画片", "41"),
-           ("剧情片", "12"), ("纪录片", "11")],
-    "2":  [("全部", ""), ("大陆剧", "13"), ("港台剧", "14"), ("欧美剧", "15"),
+    "1":  [("全部", "1"), ("动作片", "5"), ("科幻片", "7"), ("恐怖片", "8"),
+           ("战争片", "9"), ("喜剧片", "10"), ("动画片", "41"), ("剧情片", "12"),
+           ("爱情片", "6"), ("纪录片", "11")],
+    "2":  [("全部", "2"), ("国产剧", "13"), ("港台剧", "14"), ("欧美剧", "15"),
            ("日韩剧", "16"), ("海外剧", "42")],
-    "3":  [("全部", "")],
-    "4":  [("全部", ""), ("动画片", "41")],
-    "44": [("全部", "")],
+    "3":  [("全部", "3"), ("内地综艺", "29"), ("港台综艺", "30"),
+           ("欧美综艺", "32"), ("日韩综艺", "33")],
+    "4":  [("全部", "4"), ("国产动漫", "34"), ("日韩动漫", "35"),
+           ("欧美动漫", "36")],
+    "44": [("全部", "44"), ("短剧", "28"), ("微电影", "39"), ("AI漫剧", "45")],
 }
+
+# 按剧情 (jq) —— 网站每个分类都有此维度, 参数 jq=<中文剧情名>
+_JQ = ["剧情", "喜剧", "动作", "爱情", "科幻", "动画", "悬疑", "惊悚", "恐怖",
+       "犯罪", "同性", "音乐", "歌舞", "传记", "历史", "西部", "奇幻", "冒险",
+       "灾难", "武侠", "情色", "旅游"]
+_JQ_VALUES = [("全部", "")] + [(x, x) for x in _JQ]
 
 _AREAS = [
     ("全部", ""), ("大陆", "大陆"), ("香港", "香港"), ("台湾", "台湾"),
@@ -97,6 +106,8 @@ _LANGS = [
     ("日语", "日语"), ("韩语", "韩语"), ("泰语", "泰语"), ("法语", "法语"),
     ("西班牙语", "西班牙语"),
 ]
+# 字母维度 letter: A-Z + 0-9 (网站"全部"项 class=hide, 折叠时不显示)
+_LETTERS = [("全部", "")] + [(chr(c), chr(c)) for c in range(65, 91)] + [("0-9", "0-9")]
 _SORTS = [("按时间", "time"), ("按人气", "hit"), ("按推荐", "commend"),
           ("按评分", "douban")]
 
@@ -105,13 +116,17 @@ for _c in CLASSES:
     _tid = _c["type_id"]
     FILTERS[_tid] = [
         {"key": "class", "name": "类型",
-         "value": [{"n": n, "v": v} for n, v in _SUB_TYPES.get(_tid, [("全部", "")])]},
+         "value": [{"n": n, "v": v} for n, v in _SUB_TYPES.get(_tid, [])]},
+        {"key": "jq", "name": "剧情",
+         "value": [{"n": n, "v": v} for n, v in _JQ_VALUES]},
         {"key": "area", "name": "地区",
          "value": [{"n": n, "v": v} for n, v in _AREAS]},
         {"key": "year", "name": "年份",
          "value": [{"n": n, "v": v} for n, v in _YEARS]},
         {"key": "yuyan", "name": "语言",
          "value": [{"n": n, "v": v} for n, v in _LANGS]},
+        {"key": "letter", "name": "字母",
+         "value": [{"n": n, "v": v} for n, v in _LETTERS]},
         {"key": "order", "name": "排序",
          "value": [{"n": n, "v": v} for n, v in _SORTS]},
     ]
@@ -136,16 +151,21 @@ _RE_DETAIL_PIC = re.compile(r'<dt[\s\S]{0,400}?data-original="([^"]+)"', re.I)
 _RE_NOTE = re.compile(r'<span class="note[^"]*">([\s\S]*?)</span>', re.I)
 _RE_META_DESC = re.compile(
     r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
+# 完整简介: <div class="video-section-body video-plot" data-video-plot>正文</div>
+# (meta description 是截断版, 不可用; 注意排除 data-video-plot-section/panel 等父容器)
+_RE_PLOT = re.compile(
+    r'<div[^>]*\bdata-video-plot\s*>([\s\S]*?)</div>', re.I)
 _RE_META_ITEM = re.compile(
     r'<li[^>]*>(?:<span class="text-muted">([^<：]+)[：:]?</span>)([\s\S]*?)</li>', re.I)
 _RE_META_DATA = re.compile(r'data-video-meta="([^"]*)"', re.I)
 _RE_SCORE = re.compile(r'data-ai-score="([\d.]+)"', re.I)
 
-# 线路面板: DOM 顺序即显示顺序
+# 线路面板: DOM 顺序即显示顺序; 完整匹配 panel 起始标签(含默认展开标记 in)
 _RE_PANEL = re.compile(
+    r'<div\s+class="panel[^"]*"\s+'
     r'data-playlist-index="(\d+)"\s+'
     r'data-playlist-name="([^"]+)"\s+'
-    r'data-playlist-line="(\d+)"', re.I)
+    r'data-playlist-line="(\d+)"([^>]*)>', re.I)
 _RE_EP = re.compile(r'<a[^>]*href="(/play/[^"]+)"[^>]*>([\s\S]*?)</a>', re.I)
 
 # 播放页 var now="...m3u8"
@@ -273,21 +293,21 @@ class Spider(Spider):
             except Exception:
                 extend = {}
         extend = extend or {}
-        # 类型(class) -> 子分类tid; 若选了子分类, 覆盖主tid
+        # 类型(class) -> 子分类tid; value 即真实子tid(全部=主tid)
         real_tid = str(tid)
         sub = extend.get("class", "")
-        if sub:
+        if sub and str(sub) != str(tid):
             real_tid = str(sub)
         params = {
             "searchtype": "5",
             "tid": real_tid,
             "page": page,
         }
-        for k, src in (("area", "area"), ("year", "year"),
-                       ("yuyan", "yuyan"), ("order", "order")):
+        # 与网站筛选URL逐项一致: area/year/yuyan/jq/letter/order
+        for k in ("area", "year", "yuyan", "jq", "letter", "order"):
             v = extend.get(k, "")
             if v and v != "全部":
-                params[src] = v
+                params[k] = v
         url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
         self.log("category: %s" % url)
         html = self._fetch(url)
@@ -341,15 +361,19 @@ class Spider(Spider):
         note = _RE_NOTE.search(html)
         remark = self._clean(note.group(1)) if note else ""
 
-        # 简介: meta description (优先) — 本站详情无独立正文容器
+        # 简介: 完整正文在 <div data-video-plot>...</div>; meta description 是截断版
         content = ""
-        m = _RE_META_DESC.search(html)
+        m = _RE_PLOT.search(html)
         if m:
             content = self._clean(m.group(1))
+        if not content:
+            m = _RE_META_DESC.search(html)
+            if m:
+                content = self._clean(m.group(1))
         content = (INTRO_PREFIX + "\n" + content) if content else INTRO_PREFIX
 
-        # 元信息: li label + data-video-meta
-        director = actor = area = year = lang = score = type_name = ""
+        # 元信息: li label + data-video-meta (与网站详情页字段一一对应)
+        director = actor = area = year = lang = score = type_name = alias = ""
         for m in _RE_META_ITEM.finditer(html):
             label = self._clean(m.group(1))
             body = m.group(2)
@@ -369,11 +393,14 @@ class Spider(Spider):
                 type_name = val
             elif label.startswith("豆瓣"):
                 score = val.replace("暂无评分", "").strip()
+            elif label.startswith("又名"):
+                alias = val
         sm = _RE_SCORE.search(html)
         if sm and not score and float(sm.group(1) or 0) > 0:
             score = sm.group(1)
 
-        # 线路: div.panel DOM 顺序 = 显示顺序; 集数链接用 data-playlist-line
+        # 线路: 严格按 div.panel 的 DOM 顺序 = 网站显示顺序, 绝不重排
+        # 网贴铁律: 线路顺序无条件与网站完全一致; 集数链接用 data-playlist-line
         play_from, play_url = [], []
         seen_line = set()
         for pm in _RE_PANEL.finditer(html):
@@ -381,18 +408,15 @@ class Spider(Spider):
             if line_no in seen_line:
                 continue
             seen_line.add(line_no)
-            # panel 块到下一个 data-playlist-index
             nxt = html.find("data-playlist-index=", pm.end())
             seg = html[pm.end(): nxt if nxt > 0 else len(html)]
-            eps = []
-            seen_ep = set()
+            eps, seen_ep = [], set()
             for em in _RE_EP.finditer(seg):
                 href, name = em.group(1), self._clean(em.group(2))
                 if href in seen_ep:
                     continue
                 seen_ep.add(href)
-                ep_url = self._fix_url(href)
-                eps.append("%s$%s" % (name or "正片", ep_url))
+                eps.append("%s$%s" % (name or "正片", self._fix_url(href)))
             if eps:
                 play_from.append(self._clean(line_name))
                 play_url.append("#".join(eps))
