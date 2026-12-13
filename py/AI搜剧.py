@@ -349,41 +349,71 @@ class Spider(Spider):
         }
 
     # ===================== 搜索 =====================
-    def searchContent(self, key, quick, pg="1"):
-        """搜索走站内 search.php 的前端逻辑: datail_proxy.php 代理聚合14个上游API.
-        为控制首屏耗时, 用低并发串行请求前N个源, 聚合去重。"""
-        page = int(pg) if pg else 1
-        videos = []
-        seen = set()
-        kw_q = urllib.parse.quote(key)
-        # 站内代理接口: url=上游API?ac=detail&wd=关键词&pg=页
-        for src, name, api in _API_SITES[:8]:
+    def _search_one(self, src, sname, api, kw_q, page):
+        """单源搜索, 供并发调用。返回 [(vod_id, name, pic, 源名)]。
+        角标=来源名(与网站search.php卡片一致), 非上游vod_remarks。"""
+        out = []
+        try:
             upstream = "%s?ac=detail&wd=%s&pg=%d" % (api, kw_q, page)
             proxy = "%s/datail_proxy.php?url=%s" % (
                 self.site_url, urllib.parse.quote(upstream, safe=""))
-            data = self._fetch_json(proxy, timeout=12)
+            data = self._fetch_json(proxy, timeout=8)
             if not data or not isinstance(data, dict):
-                continue
+                return out
             lst = data.get("list") or []
             if not isinstance(lst, list):
-                continue
+                return out
             for it in lst:
                 if not isinstance(it, dict):
                     continue
                 nm = self._clean(it.get("vod_name", ""))
-                if not nm or nm in seen:
+                if not nm:
                     continue
-                seen.add(nm)
-                # 搜索结果 vod_id 带 source+上游id
-                vod_id = "%s|%s|%s" % (nm, src, it.get("vod_id", ""))
-                videos.append({
-                    "vod_id": vod_id,
-                    "vod_name": nm,
-                    "vod_pic": self._pic_url(it.get("vod_pic", "")),
-                    "vod_remarks": self._clean(it.get("vod_remarks", "")) or name,
-                })
-            if len(videos) >= 60:
-                break
+                up_id = str(it.get("vod_id", ""))
+                vod_id = "%s|%s|%s" % (nm, src, up_id)
+                out.append((vod_id, nm, self._pic_url(it.get("vod_pic", "")),
+                            sname, up_id))
+        except Exception as e:
+            self.log("  search source %s fail: %s" % (src, e))
+        return out
+
+    def searchContent(self, key, quick, pg="1"):
+        """搜索走站内 search.php 前端逻辑: datail_proxy.php 并发聚合上游API。
+        并发请求(网站本身并发)把耗时从串行10s压到<4s, 杜绝真机搜索超时。
+        去重键=(片名,源) 而非片名: 网站同名不同源都显示(如"老舅"两条),
+        角标=来源名(360资源/豪华HD/西瓜HD)。"""
+        page = int(pg) if pg else 1
+        videos = []
+        seen = set()
+        kw_q = urllib.parse.quote(key)
+        results = []
+        try:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            with ThreadPoolExecutor(max_workers=14) as ex:
+                futs = [ex.submit(self._search_one, src, sname, api, kw_q, page)
+                        for src, sname, api in _API_SITES]
+                for fu in as_completed(futs, timeout=15):
+                    try:
+                        results.extend(fu.result())
+                    except Exception:
+                        pass
+        except Exception as e:
+            self.log("  concurrent search fail, fallback serial: %s" % e)
+            for src, sname, api in _API_SITES[:8]:
+                results.extend(self._search_one(src, sname, api, kw_q, page))
+
+        # 按(片名,源,上游id)去重, 保持片名优先; 角标=来源名
+        for vod_id, nm, pic, sname, up_id in results:
+            dk = (nm, sname, up_id)
+            if dk in seen:
+                continue
+            seen.add(dk)
+            videos.append({
+                "vod_id": vod_id,
+                "vod_name": nm,
+                "vod_pic": pic,
+                "vod_remarks": sname.replace(" ", ""),  # 网站搜索角标无空格(豪华HD)
+            })
         self.log("search '%s': %d results" % (key, len(videos)))
         return {"list": videos, "page": page, "pagecount": 1,
                 "limit": len(videos) or 24, "total": len(videos)}
