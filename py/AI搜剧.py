@@ -514,8 +514,8 @@ class Spider(Spider):
             remarks_parts.append(update_time)
         remarks = " ".join(remarks_parts) or (cur_type or "查看详情")
 
-        # 2) 线路: api/source_concurrent.php (带vod_id才拿全)
-        play_from, play_url = self._get_lines(cur_name, cur_id, src, up_id)
+        # 2) 线路: api/source_concurrent.php (必须同时带 vod_id + type 才拿全源)
+        play_from, play_url = self._get_lines(cur_name, cur_id, src, up_id, cur_type)
 
         vod = {
             "vod_id": vod_id,
@@ -531,24 +531,32 @@ class Spider(Spider):
         }
         return {"list": [vod]}
 
-    def _get_lines(self, name, site_id, src, up_id):
-        """返回 [(线路名, 集url#拼接)], 顺序=网站source_concurrent返回顺序(过滤m3u8源)"""
-        cache_key = "%s|%s|%s|%s" % (name, site_id, src, up_id)
+    def _get_lines(self, name, site_id, src, up_id, vtype=""):
+        """返回 [(线路名, 集url#拼接)], 顺序=网站source_concurrent返回顺序(过滤m3u8源)。
+        关键: 必须同时传 vod_name + vod_id + type 三参数(与网站完全一致)。
+        实测漏传 type 只返回1个源(交锋2026只剩wujin), 带 type 才返回全部线路。"""
+        cache_key = "%s|%s|%s|%s|%s" % (name, site_id, src, up_id, vtype)
         now = int(time.time())
         cached = self._detail_cache.get(cache_key)
         if cached and now - cached[0] < 300:
             return cached[1]
 
-        api = "%s/api/source_concurrent.php?vod_name=%s&vod_id=%s" % (
+        api = "%s/api/source_concurrent.php?vod_name=%s&vod_id=%s&type=%s" % (
             self.site_url, urllib.parse.quote(name),
-            urllib.parse.quote(str(site_id or "")))
-        if src and up_id:
-            # 搜索结果: 直接用上游源, 优先精确
-            pass
+            urllib.parse.quote(str(site_id or "")),
+            urllib.parse.quote(str(vtype or "")))
         data = self._fetch_json(api, timeout=25)
         play_from, play_url = [], []
         if data and isinstance(data, dict) and data.get("code") == 200:
             d = data.get("data") or {}
+            # 并发API偶发只回部分源: 少于2源时补一次(空id)取并集, 保持原顺序
+            if len(d) < 2:
+                alt = ("%s/api/source_concurrent.php?vod_name=%s&vod_id="
+                       % (self.site_url, urllib.parse.quote(name)))
+                d2 = self._fetch_json(alt, timeout=25)
+                for k, v in ((d2 or {}).get("data") or {}).items():
+                    if k not in d:
+                        d[k] = v
             # 与网站 filterM3u8Sources 一致: 只保留含m3u8的源, 保持key顺序
             for skey in d.keys():
                 sdata = d.get(skey) or {}
