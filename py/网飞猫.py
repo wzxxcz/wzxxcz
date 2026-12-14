@@ -494,7 +494,7 @@ _SITE_STATS = {
     "2": (38119, 1816, 4),    # 连续剧
     "3": (19735, 940, 16),    # 动漫
     "4": (23331, 1111, 21),   # 综艺纪录
-    "6": (92098, 4386, 13),   # 短剧
+    "6": (92119, 4387, 13),   # 短剧
 }
 # 增量自愈探测节流: 各分类上次"末页快检"时间戳 (秒), 120s 内不重复
 _QUICK_TS = {}
@@ -885,10 +885,21 @@ class Spider(Spider):
                 _TOTAL_CACHE[key] = (int(now), new_total, old_pc)
                 self.log("quick %s: %d -> %d (尾%d)" % (tid, old_total, new_total, tail))
             else:
-                # 有增长: 末页已溢出, 触发全量二分并更新快照
-                total, pc = self._probe_total({"channelId": tid}, force=True,
-                                              upper=old_pc * 2)
-                _SITE_STATS[tid] = (total, pc, total - (pc - 1) * per)
+                # 有增长: 末页已溢出. 线性小步快探(最多8页), 绝不全量二分
+                # (二分4000+页要十几轮请求, 后台线程慢且浪费).
+                pc = old_pc + 1
+                last_tail = 0
+                for _ in range(8):
+                    dd = self._channel_page({"channelId": tid,
+                                             "next": "page=%d" % pc})
+                    tt = len(dd.get("items") or [])
+                    if not tt:
+                        pc -= 1
+                        break
+                    last_tail = tt
+                    pc += 1
+                total = (pc - 1) * per + (last_tail or tail)
+                _SITE_STATS[tid] = (total, pc, last_tail or tail)
                 key = json.dumps({"channelId": tid}, sort_keys=True)
                 _TOTAL_CACHE[key] = (int(now), total, pc)
                 self.log("quick %s 增长: %d -> %d (%d页)" % (tid, old_total, total, pc))
@@ -1116,12 +1127,17 @@ class Spider(Spider):
         ent = _TOTAL_CACHE.get(key)
         hit_cache = bool(ent and time.time() - ent[0] < 600)
         if not subset and tid in _SITE_STATS:
-            # 无筛选/纯sort: sort不改集合, 用实测快照(数量以APP为准).
-            # 首页同步秒级增量快检(节流120s, 约1s)感知网站增删片, 真机可靠,
-            # 取代失效的后台全量探测线程 —— 用户看到的数量永远最及时.
-            if page == 1:
-                self._quick_total(tid)
+            # 无筛选/纯sort: sort不改集合, 用实测快照秒回(数量以APP为准).
+            # 【铁律】列表返回绝不能被数量探测阻塞! 增量快检放后台线程,
+            # 真机子线程失效也无妨——快照已保底, 数量不会少; 同步探测会让
+            # 短剧等大分类(二分4000+页)超时被壳子判空("这里什么都没有").
             total, pagecount, _tail = _SITE_STATS[tid]
+            if page == 1 and not hit_cache:
+                try:
+                    threading.Thread(target=self._quick_total,
+                                     args=(tid,), daemon=True).start()
+                except Exception:
+                    pass
         elif hit_cache:
             total, pagecount = ent[1], ent[2]
         elif subset:
