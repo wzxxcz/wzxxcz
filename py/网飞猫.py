@@ -1,0 +1,845 @@
+# coding=utf-8
+"""
+网飞猫 www.ncat21.com | TVBox Python 爬虫 
+====================================================================
+架构: 双通道
+  A. APP API 通道 (KKYS 体系, 与网站 APP 同源同数据):
+     - 网关 cache=vcache.qvfic.com / logic=vlogic.qvfic.com
+     - 匿名登录 /user/anonymous -> userId/x-token
+     - 分类+筛选+翻页 /vod/channel/list.capi (21条/页, next 游标, 筛选实时)
+     - 详情 /v2/vod/detail.capi (简介/演员/导演/副标题/线路与网站同源)
+     - 换线路剧集 /v2/vod/episodes.capi -> playUrls 真实 m3u8
+     - 搜索 /vod/search/query (total 实时总数, next 游标)
+     - 签名: msg=method|path|params|ts|extra| -> HmacSHA1(key='a1id2db7ced05pwnc323gezxyb')
+       params=合并参数键名字典序+原样值(无URL编码); extra含 st=2
+     - 响应 AES-256-CBC 解密 (key/iv 见 _RESP_KEY/_RESP_IV)
+  B. PC SSR 通道 (www.ncat21.com, cdndefend PoW 盾自动解盾):
+     - 筛选选项实时同步 (filter-row 7段路由反解, 600s 缓存)
+     - 详情页线路顺序/剧集与网站 DOM 完全一致 (source-item + episode-list)
+     - 影片总数实时: next 游标倍增+二分探测真实页数 (缓存 600s)
+关键:
+  - 数量实时: 分类总数由游标页数现算(缓存600s), 搜索 total 直接用网站实时值, 零写死
+  - 线路播放顺序 = 网站 DOM 顺序 (SSR source-item), 副标题=网站同源 bottomLabel
+  - 播放: playUrls 直链 m3u8 (与网站 APP 端完全一致, 网站能播我们无条件能播)
+  - 简介添加指定前缀
+"""
+import re
+import sys
+import json
+import time
+import random
+import string
+import hashlib
+import hmac as _hmac
+import urllib.parse
+
+sys.path.append('..')
+
+try:
+    from base.spider import Spider
+except ImportError:
+    import requests as _rq
+    try:
+        import urllib3
+        urllib3.disable_warnings()
+    except Exception:
+        pass
+
+    class _BaseSpider:
+        def __init__(self):
+            self._session = None
+
+        @property
+        def _sess(self):
+            if self._session is None:
+                self._session = _rq.Session()
+                self._session.verify = False
+                adapter = _rq.adapters.HTTPAdapter(
+                    pool_connections=10, pool_maxsize=10, max_retries=0)
+                self._session.mount('https://', adapter)
+                self._session.mount('http://', adapter)
+            return self._session
+
+        def fetch(self, url, headers=None, **kw):
+            timeout = kw.pop('timeout', 15)
+            r = self._sess.get(url, headers=headers, timeout=timeout, **kw)
+            r.encoding = 'utf-8'
+            return r
+
+        def log(self, *a, **kw):
+            try:
+                print("[ncat]", *a)
+            except Exception:
+                pass
+
+    Spider = _BaseSpider
+
+
+# ===================== 常量 =====================
+HOST = "https://www.ncat21.com"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+
+INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
+
+# ---- APP API (KKYS) ----
+CACHE_GW = "https://vcache.qvfic.com"     # detail/episodes/channel-list
+LOGIC_GW = "https://vlogic.qvfic.com"     # anonymous/search
+APP_ID = "ncat"
+APP_VER = "2.5.32"
+CHANNEL_ID = "c200000"
+SIGN_KEY = b"a1id2db7ced05pwnc323gezxyb"          # APP 端 HmacSHA1 密钥
+_RESP_KEY = b"ayt5wy5afwmwrpb19k9s3psx3dymyd0n"   # 响应 AES-256-CBC
+_RESP_IV = b"b3t069ijy7pirw0j"
+
+# ---- 资源图 CDN (imageGroup=vod1) ----
+_PIC_CDNS = ["https://vsres.qbhxzmv.cn", "https://vsres.jijkzla.cn",
+             "https://vsres.mlnegvs.cn", "https://vsres.mqnqrdg.cn",
+             "https://vsres.dsty25.com", "https://vsres.kvod7.com"]
+
+# ---- 分类: 与网站导航完全一致 ----
+CLASSES = [
+    {"type_id": "1", "type_name": "电影"},
+    {"type_id": "2", "type_name": "连续剧"},
+    {"type_id": "3", "type_name": "动漫"},
+    {"type_id": "4", "type_name": "综艺纪录"},
+    {"type_id": "6", "type_name": "短剧"},
+]
+
+# ---- 排序: 与网站一致 (SSR href 数字即 APP sort 值) ----
+_SORTS = [("综合", "1"), ("最新", "2"), ("最热", "3"), ("评分", "4")]
+
+# ---- 内置筛选兜底 (来源: 网站 /show/{tid}---.html filter-row 实测; 运行时会被实时解析覆盖) ----
+_FALLBACK_TYPES = {
+    "1": ["剧情", "喜剧", "动作", "爱情", "恐怖", "惊悚", "犯罪", "科幻", "悬疑",
+          "奇幻", "冒险", "战争", "历史", "古装", "家庭", "传记", "武侠", "歌舞",
+          "短片", "动画", "儿童", "职场"],
+    "2": ["爱情", "科幻", "悬疑", "剧情", "古装", "家庭", "犯罪", "奇幻", "动作"],
+    "3": [],
+    "4": [],
+    "6": [],
+}
+_FALLBACK_AREAS = {
+    "1": ["中国大陆", "中国香港", "中国台湾", "美国", "日本", "韩国", "英国",
+          "法国", "德国", "泰国", "印度", "西班牙", "意大利", "俄罗斯", "其它"],
+    "2": ["中国大陆", "中国香港", "中国台湾", "美国", "韩国", "日本", "英国", "其它"],
+    "3": ["中国大陆", "日本", "美国", "韩国", "其它"],
+    "4": ["中国大陆", "其它"],
+    "6": ["中国大陆", "其它"],
+}
+_FALLBACK_LANGS = {
+    "1": ["国语", "粤语", "英语", "日语", "韩语", "其它"],
+    "2": ["国语", "粤语", "英语", "韩语", "日语", "其它"],
+    "3": ["国语", "日语", "英语", "其它"],
+    "4": ["国语", "英语", "其它"],
+    "6": ["国语", "其它"],
+}
+
+
+def _years(tid):
+    return [str(y) for y in range(2026, 2012, -1)]
+
+
+# ---- 正则 ----
+_RE_CARD = re.compile(
+    r'<a href="(/detail/(\d+)\.html)" class="v-item">([\s\S]{0,1800}?)</a>', re.I)
+_RE_COVER = re.compile(r'data-original="(/vod1/[^"]+)"', re.I)
+_RE_ITEM_BOTTOM = re.compile(
+    r'<div class="v-item-bottom">\s*<span>\s*([^<]*?)\s*</span>', re.I)
+_RE_ITEM_TOPLEFT = re.compile(
+    r'<div class="v-item-top-left">\s*<span>([^<]*)</span>', re.I)
+_RE_TITLE = re.compile(
+    r'<div class="v-item-footer">\s*<div class="v-item-title"[^>]*>[^<]*</div>\s*'
+    r'<div class="v-item-title">([^<]+)</div>', re.I)
+_RE_FILTER_LABEL = re.compile(r'filter-row-side">\s*<strong>([^<]+):</strong>', re.I)
+_RE_FILTER_OPT = re.compile(r'<a href="([^"]+)"\s+class="filter-item[^"]*">([^<]+)</a>', re.I)
+_RE_SOURCE_LABEL = re.compile(
+    r'<a href="#" class="source-item[^"]*">\s*'
+    r'<span class="source-item-label">([^<]+)</span>\s*'
+    r'<span class="source-item-sublabel">([^<]*)</span>\s*'
+    r'<i class="source-item-num">(\d+)</i>\s*</a>', re.I)
+_RE_EPISODE_LIST = re.compile(
+    r'<div class="episode-list"[^>]*>([\s\S]*?)</div>', re.I)
+_RE_EP_ITEM = re.compile(
+    r'<a href="/play/\d+-(\d+)-(\d+)\.html"\s+class="episode-item"\s+'
+    r'data-index="[^"]*"><span>([^<]+)</span></a>', re.I)
+_RE_DETAIL_ROW = re.compile(
+    r'<div class="detail-info-row">\s*'
+    r'<div class="detail-info-row-side">([^<]+):</div>\s*'
+    r'<div class="detail-info-row-main">([\s\S]*?)</div>', re.I)
+_RE_A_TXT = re.compile(r'<a[^>]*>([^<]+)</a>', re.I)
+_RE_SUMMARY = re.compile(
+    r'<div class="detail-desc[^"]*"[^>]*>([\s\S]*?)</div>', re.I)
+_RE_H1 = re.compile(r'<h1[^>]*>([\s\S]*?)</h1>', re.I)
+_RE_PAGINATION = re.compile(r'class="page-item-(?:next|last)"[^>]*href="([^"]+)"', re.I)
+_RE_NEXT_PAGE = re.compile(r'class="page-item-next"[^>]*href="([^"]+)"', re.I)
+
+# 屏蔽 SSR 卡片中的水印标题
+_WATERMARK = ("可可影视", "kekys")
+
+
+def _y4(params):
+    """KKYS Y4: 键字典序 + 原样值拼接 (无 URL 编码) —— 签名用"""
+    return "&".join("%s=%s" % (k, params[k]) for k in sorted(params.keys()))
+
+
+def _uq(params):
+    """URL query 序列化 (axios 风格, URL 编码)"""
+    return "&".join("%s=%s" % (urllib.parse.quote(str(k), safe=""),
+                               urllib.parse.quote(str(v), safe=""))
+                    for k, v in params.items())
+
+
+# 缓存
+_ANON_CACHE = {"user": None, "ts": 0}
+_FILTERS_CACHE = {"data": None, "ts": 0}
+_TOTAL_CACHE = {}      # {(key): (ts, total, pagecount)}
+_EP_CACHE = {}         # {(siteId, episodeVodId): (ts, episodes[])}
+_URL_CACHE = {}        # {epId: (ts, playUrl)}
+
+
+class Spider(Spider):
+
+    def getName(self):
+        return "网飞猫"
+
+    def init(self, extend=""):
+        try:
+            self.extend = json.loads(extend) if extend else {}
+        except Exception:
+            self.extend = {}
+        self.site_url = (self.extend.get("site") or HOST).rstrip("/")
+        self.headers = {
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Referer": self.site_url + "/",
+        }
+        # 解盾会话
+        self._ss = None
+        self._dev = "".join(random.choices(string.ascii_lowercase + string.digits, k=21))
+        self._devts = int(time.time() * 1000)
+        self.log("init: site=%s" % self.site_url)
+
+    # =========================================================
+    # A. PC SSR 通道 (cdndefend PoW 盾自动解盾)
+    # =========================================================
+    def _ss_session(self):
+        if self._ss is None:
+            import requests as _rq2
+            s = _rq2.Session()
+            s.verify = False
+            s.headers.update({"User-Agent": UA,
+                              "Accept-Language": "zh-CN,zh;q=0.9"})
+            self._ss = s
+        return self._ss
+
+    def _solve_pow(self, html):
+        """cdndefend HTTP 850 挑战页 -> cookie 值 (常量每次请求变化, 动态解析)"""
+        m = re.search(r"const a0_0x2a54=(\[.*?\]);", html)
+        rm = re.search(r"\}\(a0_0x2a54,0x([0-9a-f]+)\)\);", html)
+        if not m or not rm:
+            return None
+        arr = re.findall(r"'([^']*)'", m.group(1))
+        n = len(arr)
+        if n < 3:
+            return None
+        rot = int(rm.group(1), 16) % n
+        arr2 = arr[rot:] + arr[:rot]
+        prefix, const = arr2[0], arr2[2]
+        cm = re.search(r"s\[n1\]===0x([0-9a-f]+)&&s\[n1\+0x1\]===0x([0-9a-f]+)", html)
+        b0 = int(cm.group(1), 16) if cm else 0xb0
+        b1 = int(cm.group(2), 16) if cm else 0xb
+        try:
+            n1 = int(const[0], 16)
+        except Exception:
+            return None
+        for i in range(5000000):
+            h = hashlib.sha1((const + str(i)).encode()).digest()
+            if h[n1] == b0 and h[n1 + 1] == b1:
+                val = prefix.split("=", 1)[1] + const + str(i) if "=" in prefix \
+                    else prefix + const + str(i)
+                return val
+        return None
+
+    def _ssr_get(self, url, timeout=20, max_round=6):
+        """带自动解盾的 GET (最多 max_round 轮)"""
+        s = self._ss_session()
+        r = None
+        for _ in range(max_round):
+            try:
+                r = s.get(url, timeout=timeout,
+                          headers={"Referer": self.site_url + "/"})
+            except Exception as e:
+                self.log("ssr fetch FAIL %s -> %s" % (url, e))
+                return ""
+            if r.status_code == 200 and "cdndefend" not in r.text[:3000]:
+                return r.text
+            ck = self._solve_pow(r.text) if r.text else None
+            if ck:
+                s.cookies.set("cdndefend_js_cookie", ck, domain="www.ncat21.com")
+                continue
+            time.sleep(0.3)
+        return r.text if (r is not None and r.status_code == 200) else ""
+
+    def _clean(self, s):
+        if not s:
+            return ""
+        s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+        s = re.sub(r"<[^>]+>", "", s)
+        s = (s.replace("&nbsp;", " ").replace("\xa0", " ")
+              .replace("&amp;", "&").replace("&quot;", '"')
+              .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
+        s = re.sub(r"[ \t\r\f\v]+", " ", s)
+        s = re.sub(r"\n{2,}", "\n", s)
+        return s.strip()
+
+    # =========================================================
+    # B. APP API 通道 (KKYS)
+    # =========================================================
+    def _anon(self, force=False):
+        """匿名登录 (缓存12h)"""
+        now = int(time.time())
+        if not force and _ANON_CACHE["user"] and now - _ANON_CACHE["ts"] < 43200:
+            return _ANON_CACHE["user"]
+        try:
+            import requests as _rq2
+            ts = int(time.time() * 1000)
+            merged = {"appId": APP_ID, "os": "webapp", "userLevel": "0"}
+            sp = _y4(merged)
+            extra = "appId=%s&deviceCreatedAt=%d&deviceId=%s&st=2" % (
+                APP_ID, self._devts, self._dev)
+            sign = _hmac.new(SIGN_KEY,
+                             ("post|/user/anonymous||%d|%s|" % (ts, extra)).encode(),
+                             hashlib.sha1).hexdigest()
+            h = {"os": "webapp", "appId": APP_ID, "appVersion": APP_VER,
+                 "channelId": CHANNEL_ID, "package": "ncat",
+                 "deviceId": self._dev, "deviceCreatedAt": str(self._devts),
+                 "st": "2", "userId": "", "x-token": "", "ts": str(ts),
+                 "sign": sign, "apiVer": "v2", "User-Agent": UA,
+                 "Content-Type": "application/json"}
+            r = _rq2.post(LOGIC_GW + "/user/anonymous", headers=h,
+                          verify=False, timeout=15)
+            obj = self._resp_dec(r.content)
+            user = (obj or {}).get("data") or {}
+            if user.get("id") and user.get("token"):
+                _ANON_CACHE["user"] = user
+                _ANON_CACHE["ts"] = now
+                self.log("anon ok: id=%s" % user["id"])
+                return user
+            # 40105 重登录一次
+            r = _rq2.post(LOGIC_GW + "/user/anonymous", headers=h,
+                          verify=False, timeout=15)
+            obj = self._resp_dec(r.content)
+            user = (obj or {}).get("data") or {}
+            if user.get("id"):
+                _ANON_CACHE["user"] = user
+                _ANON_CACHE["ts"] = now
+                return user
+        except Exception as e:
+            self.log("anon FAIL: %s" % e)
+        return _ANON_CACHE["user"] or {}
+
+    def _resp_dec(self, data):
+        """KKYS 响应 AES-256-CBC 解密"""
+        try:
+            from Crypto.Cipher import AES as _A
+            from Crypto.Util.Padding import unpad as _up
+        except ImportError:
+            try:
+                from Cryptodome.Cipher import AES as _A
+                from Cryptodome.Util.Padding import unpad as _up
+            except ImportError:
+                self.log("无 AES 库!")
+                return None
+        try:
+            pt = _up(_A.new(_RESP_KEY, _A.MODE_CBC, _RESP_IV).decrypt(data), 16)
+            return json.loads(pt.decode("utf-8"))
+        except Exception:
+            return None
+
+    def _api(self, path, biz=None, gw=None, method="get", user_level="2"):
+        """KKYS 标准 GET+JSON body 请求 (签名=合并参数字典序)"""
+        import requests as _rq2
+        user = self._anon()
+        biz = biz or {}
+        merged = {"appId": APP_ID, "os": "webapp", "userLevel": user_level}
+        merged.update({k: str(v) for k, v in biz.items()})
+        sp = _y4(merged)
+        ts = int(time.time() * 1000)
+        uid = user.get("id", "")
+        extra = "appId=%s&deviceCreatedAt=%d&deviceId=%s&st=2" % (
+            APP_ID, self._devts, self._dev)
+        if uid:
+            extra += "&userId=%s" % uid
+        sign = _hmac.new(SIGN_KEY,
+                         ("%s|%s|%s|%d|%s|" % (method, path, sp, ts, extra)).encode(),
+                         hashlib.sha1).hexdigest()
+        h = {"os": "webapp", "appId": APP_ID, "appVersion": APP_VER,
+             "channelId": CHANNEL_ID, "package": "ncat",
+             "deviceId": self._dev, "deviceCreatedAt": str(self._devts),
+             "st": "2", "userId": uid, "x-token": user.get("token", ""),
+             "ts": str(ts), "sign": sign, "User-Agent": UA,
+             "Content-Type": "application/json"}
+        url = "%s%s?%s" % (gw or CACHE_GW, path, _uq(merged))
+        try:
+            if method == "get":
+                r = _rq2.get(url, headers=h, json=biz, verify=False, timeout=15)
+            else:
+                r = _rq2.post(url, headers=h, json=biz, verify=False, timeout=15)
+            obj = self._resp_dec(r.content) or {}
+        except Exception as e:
+            self.log("api FAIL %s -> %s" % (path, e))
+            return {}
+        if obj.get("code") != 200:
+            self.log("api %s code=%s msg=%s" % (path, obj.get("code"), obj.get("message")))
+        return obj
+
+    # =========================================================
+    # 分类列表 + 筛选 (channel/list.capi, next 游标)
+    # =========================================================
+    def _channel_page(self, biz):
+        obj = self._api("/vod/channel/list.capi", biz, gw=CACHE_GW)
+        return obj.get("data") or {}
+
+    def _pic_url(self, it):
+        """资源图: imagePath + imageGroup(vod1) -> CDN"""
+        p = it.get("imagePath") or ""
+        if not p:
+            return ""
+        g = it.get("imageGroup") or "vod1"
+        for cd in _PIC_CDNS:
+            return "%s/%s%s" % (cd, g, p)
+        return p
+
+    def _card(self, it):
+        """APP item -> TVBox 卡片 (角标与网站同源: bottomLabel)"""
+        rm = it.get("bottomLabel") or it.get("topLeftLabel") or ""
+        return {
+            "vod_id": str(it.get("id", "")),
+            "vod_name": (it.get("title") or "").strip()[:100],
+            "vod_pic": self._pic_url(it),
+            "vod_remarks": str(rm or "").strip(),
+        }
+
+    def _probe_total(self, biz_base):
+        """影片总数实时探测: next 游标倍增+二分找真实页数 (缓存600s)
+        total = (pagecount-1)*21 + 末页条数, 与网站库实时一致
+        """
+        now = int(time.time())
+        key = json.dumps(biz_base, sort_keys=True, ensure_ascii=False)
+        if key in _TOTAL_CACHE:
+            ts, total, pc = _TOTAL_CACHE[key]
+            if now - ts < 600:
+                return total, pc
+        per = 21
+        # 倍增找上界
+        lo, hi = 1, 2
+        while True:
+            d = self._channel_page(dict(biz_base, next="page=%d" % hi))
+            if d.get("items"):
+                lo = hi
+                hi *= 2
+                if hi > 4096:
+                    break
+            else:
+                break
+        # 二分收缩
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            d = self._channel_page(dict(biz_base, next="page=%d" % mid))
+            if d.get("items"):
+                lo = mid
+            else:
+                hi = mid
+        pagecount = max(lo, 1)
+        d = self._channel_page(dict(biz_base, next="page=%d" % pagecount))
+        tail = len(d.get("items") or [])
+        total = (pagecount - 1) * per + tail if pagecount > 1 else tail
+        _TOTAL_CACHE[key] = (now, total, pagecount)
+        self.log("probe total: %s -> %d 条 / %d 页" % (key[:60], total, pagecount))
+        return total, pagecount
+
+    # -------- 筛选选项: SSR 实时解析 (600s 缓存), 失败用内置兜底 --------
+    def _build_filters_live(self):
+        now = int(time.time())
+        if _FILTERS_CACHE["data"] and now - _FILTERS_CACHE["ts"] < 600:
+            return _FILTERS_CACHE["data"]
+        result = {}
+        try:
+            for c in CLASSES:
+                tid = c["type_id"]
+                html = self._ssr_get("%s/show/%s------1.html" % (self.site_url, tid))
+                if not html:
+                    return None
+                dims = []
+                labels = [m for m in _RE_FILTER_LABEL.finditer(html)]
+                for idx, lm in enumerate(labels):
+                    label = lm.group(1).strip()
+                    start = lm.end()
+                    end = labels[idx + 1].start() if idx + 1 < len(labels) else \
+                        min(len(html), start + 60000)
+                    seg = html[start:end]
+                    seg = seg.split("v-item")[0] if "v-item" in seg else seg
+                    opts = []
+                    for om in _RE_FILTER_OPT.finditer(seg):
+                        name = om.group(2).strip()
+                        href = om.group(1)
+                        v = self._opt_value(label, href)
+                        opts.append({"n": name, "v": v})
+                    if not opts:
+                        continue
+                    key = {"类型": "category", "地区": "area", "语言": "language",
+                           "年份": "year", "排序": "sort"}.get(label)
+                    if not key:
+                        continue
+                    dims.append({"key": key, "name": label, "value": opts})
+                if len(dims) >= 4:
+                    result[tid] = dims
+            if len(result) == len(CLASSES):
+                _FILTERS_CACHE["data"] = result
+                _FILTERS_CACHE["ts"] = now
+                self.log("filters: SSR 实时同步完成 (%d 分类)" % len(result))
+                return result
+        except Exception as e:
+            self.log("filters live FAIL: %s" % e)
+        return None
+
+    def _opt_value(self, label, href):
+        """从 7 段路由 href 反解对应段值: tid-类型-地区-语言-年份-排序-页"""
+        try:
+            body = href.split("/", 3)[-1].replace(".html", "")
+            f = body.split("-")
+            idx = {"类型": 1, "地区": 2, "语言": 3, "年份": 4, "排序": 5}.get(label)
+            if idx is None or len(f) <= idx:
+                return ""
+            return urllib.parse.unquote(f[idx])
+        except Exception:
+            return ""
+
+    def _fallback_filters(self):
+        result = {}
+        for c in CLASSES:
+            tid = c["type_id"]
+            fs = []
+            fs.append({"key": "category", "name": "类型",
+                       "value": [{"n": "全部", "v": ""}] +
+                                [{"n": x, "v": x} for x in _FALLBACK_TYPES.get(tid, [])]})
+            fs.append({"key": "area", "name": "地区",
+                       "value": [{"n": "全部", "v": ""}] +
+                                [{"n": x, "v": x} for x in _FALLBACK_AREAS.get(tid, [])]})
+            fs.append({"key": "language", "name": "语言",
+                       "value": [{"n": "全部", "v": ""}] +
+                                [{"n": x, "v": x} for x in _FALLBACK_LANGS.get(tid, [])]})
+            fs.append({"key": "year", "name": "年份",
+                       "value": [{"n": "全部", "v": ""}] +
+                                [{"n": x, "v": x} for x in _years(tid)]})
+            fs.append({"key": "sort", "name": "排序", "value":
+                       [{"n": n, "v": v} for n, v in _SORTS]})
+            result[tid] = fs
+        return result
+
+    # ===================== 生命周期 =====================
+    def homeContent(self, filter=False):
+        fl = None
+        try:
+            fl = self._build_filters_live()
+        except Exception:
+            fl = None
+        return {"class": CLASSES, "filters": fl or self._fallback_filters()}
+
+    def homeVideoContent(self):
+        """首页推荐: 各分类最新一页聚合 (与网站首页同源数据)"""
+        videos = []
+        seen = set()
+        for c in CLASSES:
+            try:
+                d = self._channel_page({"channelId": c["type_id"], "next": "page=1"})
+                for it in (d.get("items") or []):
+                    if it.get("id") in seen:
+                        continue
+                    seen.add(it.get("id"))
+                    videos.append(self._card(it))
+            except Exception:
+                continue
+            if len(videos) >= 40:
+                break
+        return {"list": videos[:60]}
+
+    def categoryContent(self, tid, pg, filter, extend):
+        page = int(pg) if pg else 1
+        if isinstance(extend, str):
+            try:
+                extend = json.loads(extend)
+            except Exception:
+                extend = {}
+        if not isinstance(extend, dict):
+            extend = {}
+        for k in list(extend.keys()):
+            if extend[k] in ("", None, "全部"):
+                extend.pop(k, None)
+        tid = str(tid)
+        biz = {"channelId": tid, "next": "page=%d" % page}
+        for k in ("category", "area", "language", "year", "sort"):
+            if extend.get(k):
+                biz[k] = extend[k]
+        d = self._channel_page(biz)
+        items = d.get("items") or []
+        videos = [self._card(it) for it in items]
+        # 总数实时探测 (page=1 才做, 缓存600s)
+        total, pagecount = 0, 1
+        if page == 1:
+            probe_biz = {k: v for k, v in biz.items() if k != "next"}
+            try:
+                total, pagecount = self._probe_total(probe_biz)
+            except Exception:
+                total, pagecount = len(videos), 1
+        else:
+            key = json.dumps({k: v for k, v in biz.items() if k != "next"},
+                             sort_keys=True, ensure_ascii=False)
+            if key in _TOTAL_CACHE:
+                total, pagecount = _TOTAL_CACHE[key][1], _TOTAL_CACHE[key][2]
+        return {
+            "list": videos, "page": page, "pagecount": max(pagecount, 1),
+            "limit": len(videos) or 21, "total": max(total, len(videos)),
+        }
+
+    def searchContent(self, key, quick, pg="1"):
+        return self.searchContentPage(key, quick, pg)
+
+    def searchContentPage(self, key, quick, pg="1"):
+        page = int(pg) if pg else 1
+        biz = {"next": "page=%d" % page, "k": str(key), "type": 1, "channelId": 0}
+        obj = self._api("/vod/search/query", biz, gw=LOGIC_GW)
+        d = obj.get("data") or {}
+        items = d.get("items") or []
+        videos = []
+        for it in items:
+            t = re.sub(r"</?font[^>]*>", "", it.get("title") or "")
+            videos.append({
+                "vod_id": str(it.get("id", "")),
+                "vod_name": self._clean(t)[:100],
+                "vod_pic": self._pic_url(it),
+                "vod_remarks": str(it.get("bottomLabel") or it.get("topLeftLabel") or "").strip(),
+            })
+        # total 为网站实时总数; next 游标翻页
+        total = d.get("total") or len(videos)
+        nxt = str(d.get("next") or "")
+        pagecount = page + 1 if nxt else page
+        try:
+            m = re.search(r"page=(\d+)", nxt)
+            if m:
+                pagecount = max(pagecount, int(m.group(1)))
+        except Exception:
+            pass
+        return {
+            "list": videos, "page": page, "pagecount": pagecount,
+            "limit": len(videos) or 22, "total": total,
+        }
+
+    # =========================================================
+    # 详情: SSR(线路顺序/剧集=网站DOM) + APP(简介/副标题/播放数据)
+    # =========================================================
+    def _line_eps(self, vod_id, site_id, episode_vod_id):
+        """拉取某线路完整剧集列表(含 playUrls), 5分钟缓存"""
+        now = int(time.time())
+        ckey = (str(site_id), str(episode_vod_id))
+        if ckey in _EP_CACHE and now - _EP_CACHE[ckey][0] < 300:
+            return _EP_CACHE[ckey][1]
+        obj = self._api("/v2/vod/episodes.capi",
+                        {"vodId": int(vod_id), "siteId": str(site_id),
+                         "episodeVodId": int(episode_vod_id)},
+                        gw=CACHE_GW)
+        eps = (obj.get("data") or []) if obj.get("code") == 200 else []
+        if eps:
+            _EP_CACHE[ckey] = (now, eps)
+        return eps
+
+    def detailContent(self, ids):
+        if not ids:
+            return {"list": []}
+        vod_id = str(ids[0]).split("/")[-1].replace(".html", "")
+        self._cur_vod = vod_id
+        self.log("detail: vodId=%s" % vod_id)
+
+        # --- APP 数据 (与网站同源: 简介/演员/导演/副标题/线路) ---
+        obj = self._api("/v2/vod/detail.capi", {"vodId": int(vod_id)}, gw=CACHE_GW)
+        d = (obj.get("data") or {}) if obj.get("code") == 200 else {}
+        name = self._clean(d.get("title") or "") or vod_id
+        pic = self._pic_url(d)
+        content = self._clean(d.get("summary") or "")
+        actor = ", ".join(a.get("name", "") for a in (d.get("actors") or []) if a.get("name"))
+        director = ", ".join(a.get("name", "") for a in (d.get("directors") or []) if a.get("name"))
+        vod_year = str(d.get("year") or "")
+        vod_area = " ".join(a.get("name", "") for a in (d.get("area") or []))
+        vod_lang = " ".join(a.get("name", "") for a in (d.get("language") or []))
+        vod_type = " ".join(l.get("name", "") for l in (d.get("labels") or []))
+        score = str(d.get("score") or d.get("scoreText") or "")
+        vod_alias = self._clean(d.get("shareText") or "")
+        remark = str(d.get("bottomLabel") or d.get("topLeftLabel") or "").strip()
+
+        # 拉取全部线路完整剧集: epId -> 直链 (playUrls 与网站 APP 端完全一致)
+        ps = d.get("playSources") or []
+        ep_url = {}
+        for s in ps:
+            eps = (s.get("list") or []) or \
+                self._line_eps(vod_id, s.get("siteId"), s.get("episodeVodId"))
+            for e in eps:
+                for x in (e.get("playUrls") or []):
+                    if x.get("url"):
+                        _URL_CACHE[str(e.get("id"))] = (int(time.time()), x["url"])
+                        ep_url[str(e.get("id"))] = x["url"]
+                        break
+
+        # --- SSR: 线路顺序 + 剧集 (与网站 DOM 完全一致) ---
+        play_from, play_url = [], []
+        html = self._ssr_get("%s/detail/%s.html" % (self.site_url, vod_id))
+        matched = 0
+        if html:
+            labels = [m for m in _RE_SOURCE_LABEL.finditer(html)]
+            ep_lists = [_RE_EP_ITEM.findall(x.group(1))
+                        for x in _RE_EPISODE_LIST.finditer(html)]
+            if labels and ep_lists and len(labels) == len(ep_lists):
+                for lm, eps in zip(labels, ep_lists):
+                    lb = lm.group(1).strip()
+                    eps_out = []
+                    ok = True
+                    for site_num, ep_id, ep_name in eps:
+                        ep_id = str(ep_id)
+                        if ep_id in ep_url:
+                            matched += 1
+                            eps_out.append("%s$%s" % (ep_name or "正片", ep_id))
+                        else:
+                            ok = False
+                            break
+                    if ok and eps_out:
+                        play_from.append(lb)
+                        play_url.append("#".join(eps_out))
+        self.log("  SSR线路%d个, ep匹配%d" % (len(play_from), matched))
+
+        if not play_from:
+            # SSR 失败兜底: APP playSources 顺序 (同一后端同源数据)
+            for s in ps:
+                eps = (s.get("list") or []) or \
+                    self._line_eps(vod_id, s.get("siteId"), s.get("episodeVodId"))
+                eps_out = []
+                for e in eps:
+                    if str(e.get("id")) in ep_url:
+                        eps_out.append("%s$%s" % (e.get("title") or "正片", e.get("id")))
+                if eps_out:
+                    play_from.append(s.get("name") or "默认线路")
+                    play_url.append("#".join(eps_out))
+        if not play_from:
+            return {"list": []}
+
+        # 简介前置 (铁律: 前缀一字不改)
+        if content:
+            content = re.sub(r"\s*\n\s*", "\n", content)
+            content = re.sub(r"\n{2,}", "\n", content).strip()
+        content = (INTRO_PREFIX + "\n" + content) if content else INTRO_PREFIX
+
+        # 副标题: 网站同源 bottomLabel(如"HD中字"/"更新至第N集"); 兜底组合
+        vod_sub = remark
+        if not vod_sub:
+            parts = [x for x in (vod_area.split(" ")[0], vod_year, vod_type.split(" ")[0]) if x]
+            vod_sub = " · ".join(parts)
+
+        vod = {
+            "vod_id": vod_id,
+            "vod_name": name,
+            "vod_pic": pic,
+            "vod_content": content,
+            "vod_actor": actor,
+            "vod_director": director,
+            "vod_score": score,
+            "vod_year": vod_year,
+            "vod_area": vod_area,
+            "vod_type": vod_type,
+            "vod_lang": vod_lang,
+            "vod_alias": vod_alias,
+            "vod_class": vod_type,
+            "vod_sub": vod_sub,
+            "vod_remarks": remark or vod_alias,
+            "vod_play_from": "$$$".join(play_from),
+            "vod_play_url": "$$$".join(play_url),
+        }
+        return {"list": [vod]}
+
+    # =========================================================
+    # 播放: APP playUrls 真实直链 (与网站 APP 端完全一致)
+    # =========================================================
+    def playerContent(self, flag, id, vipFlags):
+        ep_id = str(id).split("$")[-1].split("|")[-1]
+        self.log("player: epId=%s" % ep_id)
+        now = int(time.time())
+        if ep_id in _URL_CACHE and now - _URL_CACHE[ep_id][0] < 900:
+            url = _URL_CACHE[ep_id][1]
+            if url:
+                return {"parse": 0, "playUrl": "", "url": url,
+                        "header": {"User-Agent": UA}}
+        # 兜底: 重拉详情 (选中线路 playUrls 内嵌于 detail.capi)
+        url = ""
+        try:
+            vod_id = getattr(self, "_cur_vod", "") or ""
+            if vod_id:
+                obj = self._api("/v2/vod/detail.capi", {"vodId": int(vod_id)},
+                                gw=CACHE_GW)
+                d = (obj.get("data") or {}) if obj.get("code") == 200 else {}
+                for s in (d.get("playSources") or []):
+                    eps = (s.get("list") or []) or \
+                        self._line_eps(vod_id, s.get("siteId"), s.get("episodeVodId"))
+                    for e in eps:
+                        if str(e.get("id")) == ep_id:
+                            for x in (e.get("playUrls") or []):
+                                if x.get("url"):
+                                    url = x["url"]
+                                    break
+                            break
+                    if url:
+                        break
+        except Exception:
+            pass
+        if url:
+            _URL_CACHE[ep_id] = (now, url)
+            return {"parse": 0, "playUrl": "", "url": url,
+                    "header": {"User-Agent": UA}}
+        self.log("player: 未取得直链")
+        return {"parse": 1, "playUrl": "", "url": "",
+                "header": {"User-Agent": UA}}
+
+    def localProxy(self, param):
+        try:
+            url = ""
+            if isinstance(param, dict):
+                url = param.get("url", "")
+            else:
+                for pair in str(param).split("&"):
+                    if "=" in pair:
+                        k, v = pair.split("=", 1)
+                        if k == "url":
+                            url = v
+            if not url:
+                return [200, "image/jpeg", b"", ""]
+            url = urllib.parse.unquote(url) if "%" in url else url
+            rsp = self.fetch(url, headers={"User-Agent": UA,
+                                           "Referer": self.site_url + "/"},
+                             timeout=15)
+            content = rsp.content
+            ctype = rsp.headers.get("Content-Type", "image/jpeg")
+            if not ctype.startswith("image/"):
+                ctype = "image/jpeg"
+            return [200, ctype, content, ""]
+        except Exception:
+            return [200, "image/jpeg", b"", ""]
+
+    def isVideoFormat(self, url):
+        return ".m3u8" in url or ".mp4" in url
+
+    def manualVideoCheck(self):
+        return False
+
+    def destroy(self):
+        pass
+
+    def close(self):
+        self.destroy()
