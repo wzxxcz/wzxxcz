@@ -356,6 +356,8 @@ _FILTERS_CACHE = {"data": None, "ts": 0}
 _TOTAL_CACHE = {}      # {(key): (ts, total, pagecount)}
 _EP_CACHE = {}         # {(siteId, episodeVodId): (ts, episodes[])}
 _URL_CACHE = {}        # {epId: (ts, playUrl)}
+_DIAG = {}             # 黑匣子: 最后一次失败原因 (真机显示在诊断卡里)
+_API_DEAD_UNTIL = {"ts": 0}   # API 全挂后 5 分钟内直走 SSR, 免超时等待
 
 
 class Spider(Spider):
@@ -386,12 +388,24 @@ class Spider(Spider):
     # =========================================================
     def _ss_session(self):
         if self._ss is None:
-            import requests as _rq2
-            s = _rq2.Session()
-            s.verify = False
-            s.headers.update({"User-Agent": UA,
-                              "Accept-Language": "zh-CN,zh;q=0.9"})
-            self._ss = s
+            try:
+                import requests as _rq2
+                s = _rq2.Session()
+                s.verify = False
+                s.headers.update({"User-Agent": UA,
+                                  "Accept-Language": "zh-CN,zh;q=0.9"})
+                self._ss = s
+            except ImportError:  # 真机缺 requests: urllib+CookieJar 兜底
+                import urllib.request as _ur
+                import http.cookiejar as _cj
+                import ssl as _ssl
+                ctx = _ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = _ssl.CERT_NONE
+                cj = _cj.CookieJar()
+                op = _ur.build_opener(_ur.HTTPCookieProcessor(cj),
+                                      _ur.HTTPSHandler(context=ctx))
+                self._ss = ("urlopen", op, cj)
         return self._ss
 
     def _solve_pow(self, html):
@@ -425,12 +439,15 @@ class Spider(Spider):
     def _ssr_get(self, url, timeout=20, max_round=6):
         """带自动解盾的 GET (最多 max_round 轮)"""
         s = self._ss_session()
+        if isinstance(s, tuple):  # urllib 兜底会话
+            return self._ssr_get_urllib(s, url, timeout, max_round)
         r = None
         for _ in range(max_round):
             try:
                 r = s.get(url, timeout=timeout,
                           headers={"Referer": self.site_url + "/"})
             except Exception as e:
+                _DIAG["ssr"] = repr(e)[:120]
                 self.log("ssr fetch FAIL %s -> %s" % (url, e))
                 return ""
             if r.status_code == 200 and "cdndefend" not in r.text[:3000]:
@@ -440,7 +457,43 @@ class Spider(Spider):
                 s.cookies.set("cdndefend_js_cookie", ck, domain="www.ncat21.com")
                 continue
             time.sleep(0.3)
-        return r.text if (r is not None and r.status_code == 200) else ""
+        ok = r is not None and r.status_code == 200
+        if not ok:
+            _DIAG["ssr"] = "HTTP%s" % (getattr(r, "status_code", "?") if r is not None else "无响应")
+        return r.text if ok else ""
+
+    def _ssr_get_urllib(self, sess, url, timeout, max_round):
+        """urllib 会话版解盾 GET (真机缺 requests 时)"""
+        _tag, op, cj = sess
+        import urllib.request as _ur
+        for _ in range(max_round):
+            try:
+                req = _ur.Request(url, headers={"User-Agent": UA,
+                                                "Referer": self.site_url + "/"})
+                try:
+                    resp = op.open(req, timeout=timeout)
+                    status = resp.getcode()
+                    text = resp.read().decode("utf-8", "ignore")
+                except _ur.HTTPError as e2:  # 850 挑战页以异常形式抛出
+                    status = e2.code
+                    text = (e2.read() or b"").decode("utf-8", "ignore")
+            except Exception as e:
+                _DIAG["ssr"] = repr(e)[:120]
+                self.log("ssr urllib FAIL %s -> %s" % (url, e))
+                return ""
+            if status == 200 and "cdndefend" not in text[:3000]:
+                return text
+            ck = self._solve_pow(text) if text else None
+            if ck:
+                import http.cookiejar as _cj
+                cj.set_cookie(_cj.Cookie(
+                    None, "cdndefend_js_cookie", ck, None, False,
+                    "www.ncat21.com", False, False, "/", False,
+                    False, None, False, None, None, {}))
+                continue
+            time.sleep(0.3)
+        _DIAG["ssr"] = "解盾失败"
+        return ""
 
     def _clean(self, s):
         if not s:
@@ -490,6 +543,7 @@ class Spider(Spider):
                         continue  # 时钟偏差 -> 校准后重签
                     break
             except Exception as e:
+                _DIAG["anon"] = repr(e)[:120]
                 self.log("anon FAIL %s -> %s" % (g, e))
         return _ANON_CACHE["user"] or {}
 
@@ -552,18 +606,21 @@ class Spider(Spider):
                     url = "%s%s?%s" % (g, path, _uq(merged))
                     r = _req(method, url, h, json.dumps(biz).encode())
                 except Exception as e:
+                    _DIAG["api"] = repr(e)[:120]
                     self.log("api FAIL %s@%s -> %s" % (path, g, e))
                     obj = None
                     break  # 换下一个网关
                 _sync_ts(r)
                 obj = self._resp_dec(r.content)
                 if obj is None:
+                    _DIAG["api"] = "解密失败@%s len=%s" % (g, len(r.content or b""))
                     self.log("api %s@%s 解密失败 len=%s" % (path, g, len(r.content or b"")))
                     break  # 换下一个网关
                 if obj.get("code") == 200:
                     return obj
                 if obj.get("code") == 40105 and attempt == 0:
                     continue  # 时钟偏差 -> 校准后重签一次
+                _DIAG["api"] = "code=%s msg=%s" % (obj.get("code"), obj.get("message"))
                 self.log("api %s@%s code=%s msg=%s" % (
                     path, g, obj.get("code"), obj.get("message")))
                 return obj
@@ -740,6 +797,47 @@ class Spider(Spider):
                 break
         return {"list": videos[:60]}
 
+    def _parse_ssr_cards(self, h):
+        """SSR show 页 -> TVBox 卡片"""
+        videos = []
+        for _href, vid, blk in _RE_CARD.findall(h):
+            t = _RE_TITLE.search(blk)
+            cov = _RE_COVER.search(blk)
+            rm = _RE_ITEM_BOTTOM.search(blk)
+            pic = ""
+            if cov:
+                for cd in _PIC_CDNS:
+                    pic = cd + cov.group(1)
+                    break
+            videos.append({
+                "vod_id": str(vid),
+                "vod_name": self._clean(t.group(1)) if t else "",
+                "vod_pic": pic,
+                "vod_remarks": rm.group(1).strip() if rm else "",
+            })
+        return videos
+
+    def _ssr_category(self, tid, page, extend):
+        """SSR 网页兜底: /show/{tid}-{类型}-{地区}-{语言}-{年份}-{排序}-{页}.html
+        (API 通道全挂时; 18卡/页, 站点钳制20页)"""
+        def seg(k):
+            v = str(extend.get(k) or "")
+            return urllib.parse.quote(v, safe="") if v else ""
+        sort = str(extend.get("sort") or "")
+        if sort not in ("1", "2", "3", "4"):
+            sort = "3"
+        path = "-".join([tid, seg("category"), seg("area"), seg("language"),
+                         seg("year"), sort, str(page)])
+        h = self._ssr_get("%s/show/%s.html" % (self.site_url, path))
+        return self._parse_ssr_cards(h) if h else []
+
+    def _diag_cards(self):
+        """黑匣子诊断卡: API 与 SSR 都挂时, 把失败原因直接显示到屏幕上"""
+        info = " | ".join("%s=%s" % (k, v) for k, v in sorted(_DIAG.items()))
+        self.log("DIAG: %s" % info)
+        return [{"vod_id": "ncat_diag", "vod_name": "【诊断】%s" % (info or "API与SSR均无数据"),
+                 "vod_pic": "", "vod_remarks": "ncat21"}]
+
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if pg else 1
         if isinstance(extend, str):
@@ -757,22 +855,36 @@ class Spider(Spider):
         for k in ("category", "area", "language", "year", "sort"):
             if extend.get(k):
                 biz[k] = extend[k]
-        d = self._channel_page(biz)
-        items = d.get("items") or []
-        videos = [self._card(it) for it in items]
-        # 总数实时探测 (page=1 才做, 缓存600s)
-        total, pagecount = 0, 1
-        if page == 1:
-            probe_biz = {k: v for k, v in biz.items() if k != "next"}
-            try:
-                total, pagecount = self._probe_total(probe_biz)
-            except Exception:
-                total, pagecount = len(videos), 1
-        else:
-            key = json.dumps({k: v for k, v in biz.items() if k != "next"},
-                             sort_keys=True, ensure_ascii=False)
-            if key in _TOTAL_CACHE:
-                total, pagecount = _TOTAL_CACHE[key][1], _TOTAL_CACHE[key][2]
+        # ---- 通道1: APP API (三网关+时间校准+纯AES兜底) ----
+        videos, total, pagecount = [], 0, 1
+        if time.time() >= _API_DEAD_UNTIL["ts"]:
+            d = self._channel_page(biz)
+            if d:  # API 通道正常
+                videos = [self._card(it) for it in (d.get("items") or [])]
+            else:
+                _DIAG["api"] = "三网关均失败/解密失败"
+                _API_DEAD_UNTIL["ts"] = time.time() + 300  # 5分钟内直走SSR
+        # ---- 通道2: PC SSR 网页解析 ----
+        if not videos:
+            videos = self._ssr_category(tid, page, extend)
+            total, pagecount = 360, 20  # SSR 钳制值 (降级模式)
+        # ---- 通道3: 诊断卡 (把失败原因亮到屏幕上) ----
+        if not videos:
+            return {"list": self._diag_cards(), "page": page, "pagecount": 1,
+                    "limit": 1, "total": 1}
+        # 总数实时探测 (API 通道 page=1 才做, 缓存600s)
+        if total == 0:
+            if page == 1:
+                probe_biz = {k: v for k, v in biz.items() if k != "next"}
+                try:
+                    total, pagecount = self._probe_total(probe_biz)
+                except Exception:
+                    total, pagecount = len(videos), 1
+            else:
+                key = json.dumps({k: v for k, v in biz.items() if k != "next"},
+                                 sort_keys=True, ensure_ascii=False)
+                if key in _TOTAL_CACHE:
+                    total, pagecount = _TOTAL_CACHE[key][1], _TOTAL_CACHE[key][2]
         return {
             "list": videos, "page": page, "pagecount": max(pagecount, 1),
             "limit": len(videos) or 21, "total": max(total, len(videos)),
@@ -833,6 +945,10 @@ class Spider(Spider):
         if not ids:
             return {"list": []}
         vod_id = str(ids[0]).split("/")[-1].replace(".html", "")
+        if not vod_id.isdigit():
+            return {"list": [{"vod_id": vod_id, "vod_name": "【诊断卡】分类页无数据, 详见卡片标题",
+                              "vod_pic": "", "vod_remarks": "ncat21",
+                              "vod_play_from": "", "vod_play_url": ""}]}
         self._cur_vod = vod_id
         self.log("detail: vodId=%s" % vod_id)
 
