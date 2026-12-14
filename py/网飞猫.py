@@ -491,11 +491,13 @@ _HOME_VOD_CACHE = {"data": None, "warming": False}   # 首页推荐流后台预�
 # 后台探测成功会自动更新, 网站增删片实时自愈): {tid: (total, pagecount, tail)}
 _SITE_STATS = {
     "1": (90316, 4301, 16),   # 电影
-    "2": (38118, 1816, 3),    # 连续剧
+    "2": (38119, 1816, 4),    # 连续剧
     "3": (19735, 940, 16),    # 动漫
     "4": (23331, 1111, 21),   # 综艺纪录
     "6": (92098, 4386, 13),   # 短剧
 }
+# 增量自愈探测节流: 各分类上次"末页快检"时间戳 (秒), 120s 内不重复
+_QUICK_TS = {}
 
 _TOTAL_CACHE = {}      # {(key): (ts, total, pagecount)}
 _EP_CACHE = {}         # {(siteId, episodeVodId): (ts, episodes[])}
@@ -815,10 +817,10 @@ class Spider(Spider):
             "vod_remarks": str(rm or "").strip(),
         }
 
-    def _probe_total(self, biz_base, force=False):
+    def _probe_total(self, biz_base, force=False, upper=None):
         """影片总数实时探测: next 游标倍增+二分找真实页数 (缓存600s)
         total = (pagecount-1)*21 + 末页条数, 与网站库实时一致
-        force=True 时忽略缓存强制重探 (用于无筛选快照的后台自愈)
+        force=True 时忽略缓存强制重探; upper=已知上界页数(子集筛选<=无筛选页数, 省倍增)
         """
         now = int(time.time())
         key = json.dumps(biz_base, sort_keys=True, ensure_ascii=False)
@@ -827,17 +829,21 @@ class Spider(Spider):
             if now - ts < 600:
                 return total, pc
         per = 21
-        # 倍增找上界
-        lo, hi = 1, 2
-        while True:
-            d = self._channel_page(dict(biz_base, next="page=%d" % hi))
-            if d.get("items"):
-                lo = hi
-                hi *= 2
-                if hi > 4096:
+        if upper and upper > 1:
+            # 已知上界: 子集筛选页数必然 <= 无筛选页数, 直接从 [1, upper+1] 二分, 省倍增
+            lo, hi = 1, upper + 1
+        else:
+            # 倍增找上界
+            lo, hi = 1, 2
+            while True:
+                d = self._channel_page(dict(biz_base, next="page=%d" % hi))
+                if d.get("items"):
+                    lo = hi
+                    hi *= 2
+                    if hi > 4096:
+                        break
+                else:
                     break
-            else:
-                break
         # 二分收缩
         while hi - lo > 1:
             mid = (lo + hi) // 2
@@ -853,6 +859,42 @@ class Spider(Spider):
         _TOTAL_CACHE[key] = (now, total, pagecount)
         self.log("probe total: %s -> %d 条 / %d 页" % (key[:60], total, pagecount))
         return total, pagecount
+
+    def _quick_total(self, tid):
+        """秒级增量自愈: 只探快照末页+末页+1(约1s)即可发现网站增删片.
+        未增长->精确更新尾页总数; 有增长->触发全量二分. 节流120s避免重复.
+        数量以 APP(channel API)为准 —— 实测 APP 列表比网页 SSR 缓存更新更及时."""
+        now = time.time()
+        if now - _QUICK_TS.get(tid, 0) < 120:
+            return  # 节流期内跳过
+        _QUICK_TS[tid] = now
+        if tid not in _SITE_STATS:
+            return
+        old_total, old_pc, old_tail = _SITE_STATS[tid]
+        per = 21
+        try:
+            d1 = self._channel_page({"channelId": tid, "next": "page=%d" % old_pc})
+            tail = len(d1.get("items") or [])
+            d2 = self._channel_page({"channelId": tid, "next": "page=%d" % (old_pc + 1)})
+            grew = bool(d2.get("items"))
+            if not grew:
+                # 无增长: 按当前尾页精确刷新(修复增删片导致的尾数偏差)
+                new_total = (old_pc - 1) * per + tail if old_pc > 1 else tail
+                _SITE_STATS[tid] = (max(new_total, 0), old_pc, tail)
+                key = json.dumps({"channelId": tid}, sort_keys=True)
+                _TOTAL_CACHE[key] = (int(now), new_total, old_pc)
+                self.log("quick %s: %d -> %d (尾%d)" % (tid, old_total, new_total, tail))
+            else:
+                # 有增长: 末页已溢出, 触发全量二分并更新快照
+                total, pc = self._probe_total({"channelId": tid}, force=True,
+                                              upper=old_pc * 2)
+                _SITE_STATS[tid] = (total, pc, total - (pc - 1) * per)
+                key = json.dumps({"channelId": tid}, sort_keys=True)
+                _TOTAL_CACHE[key] = (int(now), total, pc)
+                self.log("quick %s 增长: %d -> %d (%d页)" % (tid, old_total, total, pc))
+        except Exception as e:
+            _QUICK_TS[tid] = 0  # 失败则下次重试
+            self.log("quick %s FAIL: %s" % (tid, e))
 
     # -------- 筛选选项: SSR 实时解析 (600s 缓存), 失败用内置兜底 --------
     def _build_filters_live(self):
@@ -1063,30 +1105,36 @@ class Spider(Spider):
         if not videos:
             return {"list": self._diag_cards(), "page": page, "pagecount": 1,
                     "limit": 1, "total": 1}
-        # ---- 总数: 快照/缓存秒回 + 后台探测自愈 ----
-        # 无筛选: 直接用实测快照(真机零网络秒回精确值, 杜绝"数量只有21");
-        # 带筛选: 缓存优先, 未命中后台探测(筛选组合无法预置快照).
+        # ---- 总数: 快照秒回 + 同步探测, 真机绝不依赖后台线程出数量 ----
+        # 关键实测: sort(排序)不改变影片集合(连续剧默认/最新/最热末页均1816页),
+        #   故"纯sort筛选"数量 == 无筛选快照, 直接秒回精确值;
+        # 真实子集筛选(category/area/language/year)会减少影片:
+        #   缓存优先; 未命中则同步二分探测(已知上界=无筛选页数, 省倍增, 真机可靠).
         key = json.dumps({k: v for k, v in biz.items() if k != "next"},
                          sort_keys=True, ensure_ascii=False)
-        has_filter = any(k in biz for k in ("category", "area", "language",
-                                            "year", "sort"))
+        subset = any(k in biz for k in ("category", "area", "language", "year"))
         ent = _TOTAL_CACHE.get(key)
         hit_cache = bool(ent and time.time() - ent[0] < 600)
-        if hit_cache:
-            total, pagecount = ent[1], ent[2]
-        elif not has_filter and tid in _SITE_STATS:
-            # 无筛选: 实测快照秒回精确值 (真机零网络, 杜绝"数量只有21")
+        if not subset and tid in _SITE_STATS:
+            # 无筛选/纯sort: sort不改集合, 用实测快照(数量以APP为准).
+            # 首页同步秒级增量快检(节流120s, 约1s)感知网站增删片, 真机可靠,
+            # 取代失效的后台全量探测线程 —— 用户看到的数量永远最及时.
+            if page == 1:
+                self._quick_total(tid)
             total, pagecount, _tail = _SITE_STATS[tid]
-        # 后台探测: 无筛选每600s自愈一次(网站增删片); 带筛选未命中则探测.
-        # 真机子线程 fetch 失效也无妨——快照/缓存已保底, 数量不会少.
-        if not hit_cache:
+        elif hit_cache:
+            total, pagecount = ent[1], ent[2]
+        elif subset:
+            # 真实子集筛选: 同步二分探测(上界=无筛选页数), 写缓存600s.
+            # 真机子线程 fetch 不可靠, 故同步做, 保证数量与网站一致.
             probe_biz = {k: v for k, v in biz.items() if k != "next"}
-            force = (not has_filter and tid in _SITE_STATS)
+            upper = _SITE_STATS.get(tid, (0, 4096, 0))[1]
             try:
-                threading.Thread(target=self._probe_total,
-                                 args=(probe_biz, force), daemon=True).start()
+                total, pagecount = self._probe_total(probe_biz, force=True,
+                                                     upper=upper)
             except Exception:
-                pass
+                # 探测失败: 用当前页条数兜底, 至少不崩
+                total, pagecount = len(videos), 1
         return {
             "list": videos, "page": page, "pagecount": max(pagecount, 1),
             "limit": len(videos) or 21, "total": max(total, len(videos)),
