@@ -31,7 +31,9 @@ import random
 import string
 import hashlib
 import hmac as _hmac
+import threading
 import urllib.parse
+from html import unescape
 
 sys.path.append('..')
 
@@ -83,16 +85,32 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
 # ---- APP API (KKYS) ----
-CACHE_GW = "https://vcache.qvfic.com"     # detail/episodes/channel-list
-LOGIC_GW = "https://vlogic.qvfic.com"     # anonymous/search
+# 【真机关键·根因】qvfic.com 的 DNS 在部分网络只返回 IPv6 或被污染 -> 电视盒子无 IPv6
+# 时 login/内容 API 全挂 => 分类空列表。解法: 用 qvfic 的 IPv4 地址直连 + Host 头路由。
+# 网关格式 "URL@HOST": _req() 会用 URL 连接、HOST 作 Host 头, 绕过 DNS/IPv6/污染。
+_QV_IPS = ["43.137.229.34", "43.141.70.102"]     # vlogic/vcache.qvfic.com 的 A 记录
+LOGIC_HOST = "vlogic.qvfic.com"                   # 登录/搜索服务
+CACHE_HOST = "vcache.qvfic.com"                   # 详情/剧集/列表服务
+
+def _mk_gws(host):
+    """生成 IPv4直连@Host 网关列表 + 原域名兜底"""
+    return (["https://%s@%s" % (ip, host) for ip in _QV_IPS] +
+            ["https://" + host])                  # 域名兜底(有IPv6/正常DNS时)
+
+# CACHE/LOGIC 都是同一批 IP, 仅 Host 头不同(服务端据此路由到不同服务)
+CACHE_GW = "https://%s@%s" % (_QV_IPS[0], CACHE_HOST)
+LOGIC_GW = "https://%s@%s" % (_QV_IPS[0], LOGIC_HOST)
 APP_ID = "ncat"
 APP_VER = "2.5.32"
 CHANNEL_ID = "c200000"
 SIGN_KEY = b"a1id2db7ced05pwnc323gezxyb"          # APP 端 HmacSHA1 密钥
 _RESP_KEY = b"ayt5wy5afwmwrpb19k9s3psx3dymyd0n"   # 响应 AES-256-CBC
 _RESP_IV = b"b3t069ijy7pirw0j"
-PC_GW = "https://vajax.wxin31.com"                # PC 备用网关
-_API_GWS = [CACHE_GW, LOGIC_GW, PC_GW]
+PC_GW = "https://vajax.wxin31.com"                # PC 域名兜底
+# 网关池: 登录域(CACHE/LOGIC)的 IPv4 直连 + IP:51080 内容备用 + 域名兜底
+_API_GWS = (_mk_gws(CACHE_HOST) + _mk_gws(LOGIC_HOST) +
+            ["https://43.248.103.33:51080", "https://103.39.111.180:51080"] +
+            [PC_GW])
 
 # ---- 服务器时间校准 (电视盒子时钟常不准, 签名 ts 以服务器 Date 头为准) ----
 _TS_OFF = {"ms": 0}
@@ -226,15 +244,34 @@ def _aes_cbc_decrypt(key, iv, data):
     return bytes(out)
 
 
-def _req(method, url, headers, body=None, timeout=15):
-    """HTTP 请求: 优先 requests, 缺库时用标准库 urllib 兜底"""
+def _parse_gw(url):
+    """URL@HOST/path?query -> (真实URL, Host头); 无@则 Host=None
+    例: https://1.2.3.4@vlogic.qvfic.com/user/anonymous -> (https://1.2.3.4/user/anonymous, vlogic.qvfic.com)"""
+    if "@" in url:
+        scheme_ip, rest = url.split("@", 1)   # scheme_ip = "https://1.2.3.4"
+        slash = rest.find("/")
+        if slash >= 0:
+            host, tail = rest[:slash], rest[slash:]   # host + "/path?query"
+        else:
+            host, tail = rest, ""
+        return scheme_ip + tail, host
+    return url, None
+
+
+def _req(method, url, headers, body=None, timeout=8):
+    """HTTP 请求: 优先 requests, 缺库时用标准库 urllib 兜底
+    支持 URL@HOST 语法: 用 URL 连接, HOST 作 Host 头 (IPv4直连绕DNS)"""
     data = body if isinstance(body, (bytes, type(None))) else body.encode()
+    headers = dict(headers or {})
+    real_url, gw_host = _parse_gw(url)
+    if gw_host:
+        headers["Host"] = gw_host
     try:
         import requests as _rq2
         if method == "get":
-            return _rq2.get(url, headers=headers, data=data,
+            return _rq2.get(real_url, headers=headers, data=data,
                             verify=False, timeout=timeout)
-        return _rq2.post(url, headers=headers, data=data,
+        return _rq2.post(real_url, headers=headers, data=data,
                          verify=False, timeout=timeout)
     except ImportError:
         pass
@@ -243,7 +280,7 @@ def _req(method, url, headers, body=None, timeout=15):
     ctx = _ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = _ssl.CERT_NONE
-    req = _ur.Request(url, data=data, headers=headers, method=method.upper())
+    req = _ur.Request(real_url, data=data, headers=headers, method=method.upper())
     resp = _ur.urlopen(req, timeout=timeout, context=ctx)
 
     class _R:
@@ -251,6 +288,71 @@ def _req(method, url, headers, body=None, timeout=15):
         status_code = getattr(resp, "status", 200)
         headers = resp.headers
     return _R()
+
+
+def _rank_gws(force=False):
+    """网关/域名自动测速择优: 并发打明文 /config/units, 快且返回真JSON的排前。
+    结果缓存 300s。返回按延迟升序的网关列表 (URL@HOST 格式)。"""
+    now = time.time()
+    if not force and _GW_SPEED["rank"] and now - _GW_SPEED["ts"] < 300:
+        return _GW_SPEED["rank"]
+    direct = []   # qvfic IPv4 直连 (@HOST): 已验证 hosting 全部业务接口, 免测优先
+    probes = []
+    for g in _API_GWS:
+        if "@" in g and "qvfic" in g:
+            direct.append(g)   # 直连免测, 排最前 (探测路径 /config/units 在 APP 网关是盾页, 会误判)
+            continue
+        try:
+            real, host = _parse_gw(g + "/config/units?os=pc&appId=ncat&userChannel=c200000&userLevel=1")
+            h = {"User-Agent": UA}
+            if host:
+                h["Host"] = host
+            probes.append((g, real, h))
+        except Exception:
+            continue
+
+    def _one(t):
+        g, real, h = t
+        t0 = time.time()
+        try:
+            r = _req("get", real, h, timeout=4)
+            txt = r.content[:200]
+            if r.status_code == 200 and (txt[:1] in (b"{", b"[") or len(r.content) > 400):
+                return (g, time.time() - t0)
+        except Exception:
+            pass
+        return (g, 999.0)
+
+    ranked = []
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(probes) or 1) as ex:
+            ranked = list(ex.map(_one, probes))
+    except Exception:
+        ranked = [(p[0], 999.0) for p in probes]
+    ranked.sort(key=lambda x: x[1])
+    rank = direct + [g for g, lat in ranked if lat < 999.0]
+    for g in _API_GWS:  # 全部兜底
+        if g not in rank:
+            rank.append(g)
+    _GW_SPEED["rank"] = rank
+    _GW_SPEED["ts"] = now
+    return rank
+
+
+def _ordered_gws(prefer=None):
+    """按测速结果排序的网关列表; prefer 指定的排最前"""
+    rank = _rank_gws()
+    out = []
+    if prefer:
+        out.append(prefer)
+    for g in rank:
+        if g not in out:
+            out.append(g)
+    for g in _API_GWS:
+        if g not in out:
+            out.append(g)
+    return out
 
 # ---- 资源图 CDN (imageGroup=vod1) ----
 _PIC_CDNS = ["https://vsres.qbhxzmv.cn", "https://vsres.jijkzla.cn",
@@ -356,6 +458,8 @@ _FILTERS_CACHE = {"data": None, "ts": 0}
 _TOTAL_CACHE = {}      # {(key): (ts, total, pagecount)}
 _EP_CACHE = {}         # {(siteId, episodeVodId): (ts, episodes[])}
 _URL_CACHE = {}        # {epId: (ts, playUrl)}
+_EP_META = {}          # {epId: (vodId, siteNum)} 播放页 SSR 直链构造用
+_GW_SPEED = {"rank": [], "ts": 0}   # 网关测速排序 [(url, latency), ...]
 _DIAG = {}             # 黑匣子: 最后一次失败原因 (真机显示在诊断卡里)
 _API_DEAD_UNTIL = {"ts": 0}   # API 全挂后 5 分钟内直走 SSR, 免超时等待
 
@@ -428,12 +532,15 @@ class Spider(Spider):
             n1 = int(const[0], 16)
         except Exception:
             return None
+        t0 = time.time()
         for i in range(5000000):
             h = hashlib.sha1((const + str(i)).encode()).digest()
             if h[n1] == b0 and h[n1 + 1] == b1:
                 val = prefix.split("=", 1)[1] + const + str(i) if "=" in prefix \
                     else prefix + const + str(i)
                 return val
+            if time.time() - t0 > 2.0:  # 真机弱CPU限时, 防拖死请求
+                return None
         return None
 
     def _ssr_get(self, url, timeout=20, max_round=6):
@@ -486,10 +593,18 @@ class Spider(Spider):
             ck = self._solve_pow(text) if text else None
             if ck:
                 import http.cookiejar as _cj
-                cj.set_cookie(_cj.Cookie(
-                    None, "cdndefend_js_cookie", ck, None, False,
-                    "www.ncat21.com", False, False, "/", False,
-                    False, None, False, None, None, {}))
+                try:
+                    c = _cj.Cookie(
+                        version=0, name="cdndefend_js_cookie", value=ck,
+                        port=None, port_specified=False,
+                        domain="www.ncat21.com", domain_specified=True,
+                        domain_initial_dot=False, path="/", path_specified=True,
+                        secure=False, expires=None, discard=True,
+                        comment=None, comment_url=None, rest={}, rfc2109=False)
+                    cj.set_cookie(c)
+                except Exception:
+                    # 极端兜底: 直接给请求头塞 Cookie
+                    req.add_header("Cookie", "cdndefend_js_cookie=" + ck)
                 continue
             time.sleep(0.3)
         _DIAG["ssr"] = "解盾失败"
@@ -517,7 +632,11 @@ class Spider(Spider):
             return _ANON_CACHE["user"]
         extra = "appId=%s&deviceCreatedAt=%d&deviceId=%s&st=2" % (
             APP_ID, self._devts, self._dev)
-        for g in (LOGIC_GW, CACHE_GW):
+        # anon 只在 qvfic 域(logic/cache)上 hosting; 从测速排序里滤出这些
+        _anon_order = [g for g in _ordered_gws(LOGIC_GW)
+                       if ("qvfic" in g or g == LOGIC_GW or g == CACHE_GW)] or \
+                      [LOGIC_GW, CACHE_GW]
+        for g in _anon_order:
             try:
                 for attempt in (0, 1):
                     ts = _now_ms()
@@ -578,7 +697,8 @@ class Spider(Spider):
         """KKYS 标准 GET+JSON body 请求
         签名=合并参数字典序; 三网关轮询(CACHE/LOGIC/PC) + 服务器时间校准重签"""
         biz = biz or {}
-        gws = ([gw] if gw else []) + [g for g in _API_GWS if g != gw]
+        # 网关自动择优: 显式 gw 优先, 其余按测速延迟升序
+        gws = _ordered_gws(gw)
         obj = None
         for g in gws:
             for attempt in (0, 1):  # 第2次 = 按服务器时间校准后重签
@@ -838,7 +958,7 @@ class Spider(Spider):
         return [{"vod_id": "ncat_diag", "vod_name": "【诊断】%s" % (info or "API与SSR均无数据"),
                  "vod_pic": "", "vod_remarks": "ncat21"}]
 
-    def categoryContent(self, tid, pg, filter, extend):
+    def _categoryContent_inner(self, tid, pg, filter, extend):
         page = int(pg) if pg else 1
         if isinstance(extend, str):
             try:
@@ -872,23 +992,37 @@ class Spider(Spider):
         if not videos:
             return {"list": self._diag_cards(), "page": page, "pagecount": 1,
                     "limit": 1, "total": 1}
-        # 总数实时探测 (API 通道 page=1 才做, 缓存600s)
-        if total == 0:
-            if page == 1:
-                probe_biz = {k: v for k, v in biz.items() if k != "next"}
-                try:
-                    total, pagecount = self._probe_total(probe_biz)
-                except Exception:
-                    total, pagecount = len(videos), 1
+        # 总数实时探测 (API 通道): 缓存优先; 未命中时后台线程探测, 列表秒开
+        if total == 0 and pagecount == 1:
+            key = json.dumps({k: v for k, v in biz.items() if k != "next"},
+                             sort_keys=True, ensure_ascii=False)
+            ent = _TOTAL_CACHE.get(key)
+            if ent and time.time() - ent[0] < 600:
+                total, pagecount = ent[1], ent[2]
             else:
-                key = json.dumps({k: v for k, v in biz.items() if k != "next"},
-                                 sort_keys=True, ensure_ascii=False)
-                if key in _TOTAL_CACHE:
-                    total, pagecount = _TOTAL_CACHE[key][1], _TOTAL_CACHE[key][2]
+                probe_biz = {k: v for k, v in biz.items() if k != "next"}
+                threading.Thread(target=self._probe_total, args=(probe_biz,),
+                                 daemon=True).start()
         return {
             "list": videos, "page": page, "pagecount": max(pagecount, 1),
             "limit": len(videos) or 21, "total": max(total, len(videos)),
         }
+
+    def categoryContent(self, tid, pg, filter, extend):
+        """顶层兜底: 任何异常都强制变成可见诊断卡, 绝不静默空屏"""
+        try:
+            return self._categoryContent_inner(tid, pg, filter, extend)
+        except Exception as e:
+            _DIAG["category异常"] = repr(e)[:150]
+            self.log("categoryContent EXCEPTION: %s" % e)
+            try:
+                cards = self._diag_cards()
+            except Exception:
+                cards = [{"vod_id": "ncat_diag",
+                          "vod_name": "【诊断】" + repr(e)[:120],
+                          "vod_pic": "", "vod_remarks": "ncat21"}]
+            return {"list": cards, "page": 1, "pagecount": 1,
+                    "limit": 1, "total": 1}
 
     def searchContent(self, key, quick, pg="1"):
         return self.searchContentPage(key, quick, pg)
@@ -941,6 +1075,39 @@ class Spider(Spider):
             _EP_CACHE[ckey] = (now, eps)
         return eps
 
+    def _ssr_meta(self, html, vod_id):
+        """从 SSR 详情页解析元数据 (APP API 失败时兜底, 与网页显示完全一致)"""
+        out = {}
+        if not html:
+            return out
+        def clean(x):
+            x = re.sub(r"<[^>]+>", " ", x)
+            return re.sub(r"\s+", " ", unescape(x)).strip()
+        hm = _RE_H1.search(html)
+        if hm:
+            out["name"] = clean(hm.group(1))
+        sm = _RE_SUMMARY.search(html)
+        if sm:
+            out["content"] = clean(sm.group(1))
+        pm = re.search(r'data-original="([^"]+)"', html)
+        if pm:
+            p = pm.group(1)
+            if p.startswith("/"):
+                p = "https://www.ncat21.com" + p  # SSR 相对路径 -> 绝对
+            out["pic"] = p
+        for side, main in _RE_DETAIL_ROW.findall(html):
+            s, v = clean(side), clean(main)
+            if s == "导演":
+                out["director"] = v
+            elif s == "演员":
+                out["actor"] = v
+            elif s == "首映":
+                out["year"] = v[:4]
+                out["pubdate"] = v
+            elif s == "备注":
+                out["remark"] = v
+        return out
+
     def detailContent(self, ids):
         if not ids:
             return {"list": []}
@@ -952,38 +1119,44 @@ class Spider(Spider):
         self._cur_vod = vod_id
         self.log("detail: vodId=%s" % vod_id)
 
-        # --- APP 数据 (与网站同源: 简介/演员/导演/副标题/线路) ---
+        # --- SSR 详情页 (网页同源: 元数据 + 线路 + 剧集, 零加密, 真机稳) ---
+        html = self._ssr_get("%s/detail/%s.html" % (self.site_url, vod_id), timeout=12)
+        smeta = self._ssr_meta(html, vod_id)
+
+        # --- APP 数据 (优先, 补充 score/area/lang 等 SSR 无的字段) ---
         obj = self._api("/v2/vod/detail.capi", {"vodId": int(vod_id)}, gw=CACHE_GW)
         d = (obj.get("data") or {}) if obj.get("code") == 200 else {}
-        name = self._clean(d.get("title") or "") or vod_id
-        pic = self._pic_url(d)
-        content = self._clean(d.get("summary") or "")
-        actor = ", ".join(a.get("name", "") for a in (d.get("actors") or []) if a.get("name"))
-        director = ", ".join(a.get("name", "") for a in (d.get("directors") or []) if a.get("name"))
-        vod_year = str(d.get("year") or "")
+
+        # APP 失败时全部回落 SSR (真机 APP 网关不通也能出详情)
+        name = self._clean(d.get("title") or "") or smeta.get("name") or vod_id
+        pic = self._pic_url(d) or smeta.get("pic", "")
+        content = self._clean(d.get("summary") or "") or smeta.get("content", "")
+        actor = ", ".join(a.get("name", "") for a in (d.get("actors") or []) if a.get("name")) \
+            or smeta.get("actor", "")
+        director = ", ".join(a.get("name", "") for a in (d.get("directors") or []) if a.get("name")) \
+            or smeta.get("director", "")
+        vod_year = str(d.get("year") or "") or smeta.get("year", "")
         vod_area = " ".join(a.get("name", "") for a in (d.get("area") or []))
         vod_lang = " ".join(a.get("name", "") for a in (d.get("language") or []))
         vod_type = " ".join(l.get("name", "") for l in (d.get("labels") or []))
         score = str(d.get("score") or d.get("scoreText") or "")
         vod_alias = self._clean(d.get("shareText") or "")
-        remark = str(d.get("bottomLabel") or d.get("topLeftLabel") or "").strip()
+        remark = str(d.get("bottomLabel") or d.get("topLeftLabel") or "").strip() \
+            or smeta.get("remark", "")
 
-        # 拉取全部线路完整剧集: epId -> 直链 (playUrls 与网站 APP 端完全一致)
+        # 仅缓存 detail 内嵌的直链 (零额外请求, 详情页秒开; 其余播放时按需并发解析)
         ps = d.get("playSources") or []
-        ep_url = {}
+        _now_ts = int(time.time())
         for s in ps:
-            eps = (s.get("list") or []) or \
-                self._line_eps(vod_id, s.get("siteId"), s.get("episodeVodId"))
-            for e in eps:
+            for e in (s.get("list") or []):
                 for x in (e.get("playUrls") or []):
                     if x.get("url"):
-                        _URL_CACHE[str(e.get("id"))] = (int(time.time()), x["url"])
-                        ep_url[str(e.get("id"))] = x["url"]
+                        _URL_CACHE[str(e.get("id"))] = (_now_ts, x["url"])
                         break
 
         # --- SSR: 线路顺序 + 剧集 (与网站 DOM 完全一致) ---
+        # epId 全局唯一, 播放时按需解析直链 (并发), 详情页不再预取全部线路
         play_from, play_url = [], []
-        html = self._ssr_get("%s/detail/%s.html" % (self.site_url, vod_id))
         matched = 0
         if html:
             labels = [m for m in _RE_SOURCE_LABEL.finditer(html)]
@@ -993,29 +1166,24 @@ class Spider(Spider):
                 for lm, eps in zip(labels, ep_lists):
                     lb = lm.group(1).strip()
                     eps_out = []
-                    ok = True
                     for site_num, ep_id, ep_name in eps:
-                        ep_id = str(ep_id)
-                        if ep_id in ep_url:
-                            matched += 1
-                            eps_out.append("%s$%s" % (ep_name or "正片", ep_id))
-                        else:
-                            ok = False
-                            break
-                    if ok and eps_out:
+                        # 缓存 epId -> (vodId, siteNum), 供播放页 SSR 直链构造
+                        _EP_META[str(ep_id)] = (str(vod_id), str(site_num))
+                        eps_out.append("%s$%s" % (self._clean(ep_name) or "正片",
+                                                  str(ep_id)))
+                    if eps_out:
+                        matched += len(eps_out)
                         play_from.append(lb)
                         play_url.append("#".join(eps_out))
-        self.log("  SSR线路%d个, ep匹配%d" % (len(play_from), matched))
+        self.log("  SSR线路%d个, 共%d集" % (len(play_from), matched))
 
         if not play_from:
             # SSR 失败兜底: APP playSources 顺序 (同一后端同源数据)
             for s in ps:
                 eps = (s.get("list") or []) or \
                     self._line_eps(vod_id, s.get("siteId"), s.get("episodeVodId"))
-                eps_out = []
-                for e in eps:
-                    if str(e.get("id")) in ep_url:
-                        eps_out.append("%s$%s" % (e.get("title") or "正片", e.get("id")))
+                eps_out = ["%s$%s" % (e.get("title") or "正片", e.get("id"))
+                           for e in eps if e.get("id")]
                 if eps_out:
                     play_from.append(s.get("name") or "默认线路")
                     play_url.append("#".join(eps_out))
@@ -1056,37 +1224,94 @@ class Spider(Spider):
         return {"list": [vod]}
 
     # =========================================================
-    # 播放: APP playUrls 真实直链 (与网站 APP 端完全一致)
+    # 播放: SSR 播放页内嵌 m3u8 为主 (与网页完全一致, 零签名加密)
+    #       APP playUrls 真链兜底 (与 APP 端完全一致)
     # =========================================================
+    _RE_PLAYER_M3U8 = re.compile(r'src:\s*"(https?://[^"]+?\.m3u8[^"]*)"', re.I)
+
+    def _ssr_play_url(self, vod_id, site_num, ep_id):
+        """抓网页播放页, 抠出内嵌 m3u8 直链 (网页能播=此链能播)。返回 url 或 ''"""
+        try:
+            page = "%s/play/%s-%s-%s.html" % (
+                self.site_url, vod_id, site_num, ep_id)
+            html = self._ssr_get(page, timeout=10)
+            if not html:
+                return ""
+            mm = self._RE_PLAYER_M3U8.search(html)
+            return mm.group(1) if mm else ""
+        except Exception as e:
+            self.log("ssr play FAIL: %s" % e)
+            return ""
+
     def playerContent(self, flag, id, vipFlags):
         ep_id = str(id).split("$")[-1].split("|")[-1]
-        self.log("player: epId=%s" % ep_id)
+        self.log("player: epId=%s flag=%s" % (ep_id, flag))
         now = int(time.time())
-        if ep_id in _URL_CACHE and now - _URL_CACHE[ep_id][0] < 900:
+        if ep_id in _URL_CACHE and now - _URL_CACHE[ep_id][0] < 420:
             url = _URL_CACHE[ep_id][1]
             if url:
                 return {"parse": 0, "playUrl": "", "url": url,
                         "header": {"User-Agent": UA}}
-        # 兜底: 重拉详情 (选中线路 playUrls 内嵌于 detail.capi)
+
         url = ""
-        try:
+        # --- 通道1: 网页播放页内嵌直链 (与网页播放完全一致, 零签名/加密/登录) ---
+        meta = _EP_META.get(ep_id)
+        vod_id, site_num = "", ""
+        if meta:
+            vod_id, site_num = meta[0], meta[1]
+        else:
             vod_id = getattr(self, "_cur_vod", "") or ""
+            # siteNum 兜底: 从 flag(线路名) 反查该片线路表
+            try:
+                html = self._ssr_get("%s/detail/%s.html" % (self.site_url, vod_id),
+                                     timeout=10)
+                if html:
+                    labels = [x.group(1).strip() for x in _RE_SOURCE_LABEL.finditer(html)]
+                    ep_lists = [_RE_EP_ITEM.findall(x.group(1))
+                                for x in _RE_EPISODE_LIST.finditer(html)]
+                    for lb, eps in zip(labels, ep_lists):
+                        for sn, eid, nm in eps:
+                            _EP_META[str(eid)] = (str(vod_id), str(sn))
+                            if str(eid) == ep_id:
+                                site_num = str(sn)
+            except Exception:
+                pass
+        if vod_id and site_num:
+            url = self._ssr_play_url(vod_id, site_num, ep_id)
+            if url:
+                self.log("player: SSR直链 OK site=%s" % site_num)
+                _URL_CACHE[ep_id] = (now, url)
+                return {"parse": 0, "playUrl": "", "url": url,
+                        "header": {"User-Agent": UA}}
+
+        # --- 通道2: APP playUrls 兜底 (并发拉全部线路, epId 全局唯一必中) ---
+        try:
             if vod_id:
-                obj = self._api("/v2/vod/detail.capi", {"vodId": int(vod_id)},
-                                gw=CACHE_GW)
-                d = (obj.get("data") or {}) if obj.get("code") == 200 else {}
-                for s in (d.get("playSources") or []):
-                    eps = (s.get("list") or []) or \
-                        self._line_eps(vod_id, s.get("siteId"), s.get("episodeVodId"))
-                    for e in eps:
-                        if str(e.get("id")) == ep_id:
+                obj = self._api("/v2/vod/detail.capi", {"vodId": int(vod_id)}, gw=CACHE_GW)
+                ps = ((obj.get("data") or {}).get("playSources") or []) \
+                    if obj.get("code") == 200 else []
+                if ps:
+                    line_eps = []
+                    try:
+                        from concurrent.futures import ThreadPoolExecutor
+                        with ThreadPoolExecutor(max_workers=10) as ex:
+                            line_eps = list(ex.map(
+                                lambda s: (s.get("list") or []) or
+                                self._line_eps(vod_id, s.get("siteId"),
+                                               s.get("episodeVodId")), ps))
+                    except Exception:
+                        line_eps = [(s.get("list") or []) or
+                                    self._line_eps(vod_id, s.get("siteId"),
+                                                   s.get("episodeVodId"))
+                                    for s in ps]
+                    for eps in line_eps:
+                        for e in eps:
+                            eid = str(e.get("id"))
                             for x in (e.get("playUrls") or []):
                                 if x.get("url"):
-                                    url = x["url"]
+                                    _URL_CACHE[eid] = (now, x["url"])
                                     break
-                            break
-                    if url:
-                        break
+                    url = (_URL_CACHE.get(ep_id) or (0, ""))[1]
         except Exception:
             pass
         if url:
