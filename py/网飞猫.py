@@ -376,9 +376,12 @@ def _ordered_gws(prefer=None):
     return out
 
 # ---- 资源图 CDN (imageGroup=vod1) ----
-_PIC_CDNS = ["https://vsres.qbhxzmv.cn", "https://vsres.jijkzla.cn",
-             "https://vsres.mlnegvs.cn", "https://vsres.mqnqrdg.cn",
-             "https://vsres.dsty25.com", "https://vsres.kvod7.com"]
+# 【真机裂图根因】旧版用 APP 里的 vsres.* 随机域名, 真机 DNS 污染/不可达 -> 首字色块.
+# 网站前端 resourceDomainChecker.js 真实图床 = vres.jzxjlj.com + IP 备胎(心跳 /vod1/heartbeat.check 择优),
+# 裸请求返回标准 image/jpeg, 真机网络可达. 路径拼法: CDN + /vod1 + imagePath(/vod/cover/...).
+_PIC_CDNS = ["https://vres.jzxjlj.com", "https://103.39.111.180:51050",
+             "https://vsres.qbhxzmv.cn", "https://vsres.jijkzla.cn",
+             "https://vsres.mlnegvs.cn", "https://vsres.dsty25.com"]
 
 # ---- 分类: 与网站导航完全一致 ----
 CLASSES = [
