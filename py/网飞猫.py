@@ -33,40 +33,61 @@ import hashlib
 import hmac as _hmac
 import threading
 import urllib.parse
-from html import unescape
+
+# 自带 HTML 反转义 (不依赖 html 模块, 真机精简 Python 环境更稳)
+import re as _re_ent
+_ENT = {"&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
+        "&quot;": '"', "&apos;": "'", "&#39;": "'", "&middot;": "·"}
+
+
+def unescape(s):
+    if not s or "&" not in s:
+        return s
+    for k, v in _ENT.items():
+        s = s.replace(k, v)
+    def _num(m):
+        try:
+            code = m.group(1)
+            return chr(int(code[1:], 16) if code[:1].lower() == "x" else int(code))
+        except Exception:
+            return m.group(0)
+    return _re_ent.sub(r"&#(x[0-9a-fA-F]+|\d+);", _num, s)
 
 sys.path.append('..')
 
 try:
     from base.spider import Spider
 except ImportError:
-    import requests as _rq
-    try:
-        import urllib3
-        urllib3.disable_warnings()
-    except Exception:
-        pass
+    # 零依赖兜底基类: 仅用标准库, 真机缺 requests/base 也能加载本文件
+    import urllib.request as _ur
+    import ssl as _ssl
+
+    class _Resp:
+        def __init__(self, content, status_code=200, headers=None):
+            self.content = content
+            self.status_code = status_code
+            self.headers = headers or {}
+
+        @property
+        def text(self):
+            return self.content.decode("utf-8", "ignore")
 
     class _BaseSpider:
         def __init__(self):
-            self._session = None
-
-        @property
-        def _sess(self):
-            if self._session is None:
-                self._session = _rq.Session()
-                self._session.verify = False
-                adapter = _rq.adapters.HTTPAdapter(
-                    pool_connections=10, pool_maxsize=10, max_retries=0)
-                self._session.mount('https://', adapter)
-                self._session.mount('http://', adapter)
-            return self._session
+            pass
 
         def fetch(self, url, headers=None, **kw):
-            timeout = kw.pop('timeout', 15)
-            r = self._sess.get(url, headers=headers, timeout=timeout, **kw)
-            r.encoding = 'utf-8'
-            return r
+            timeout = kw.pop("timeout", 15)
+            ctx = _ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = _ssl.CERT_NONE
+            req = _ur.Request(url, headers=headers or {"User-Agent": UA}
+                              if "UA" in globals() else headers or {})
+            try:
+                resp = _ur.urlopen(req, timeout=timeout, context=ctx)
+                return _Resp(resp.read(), getattr(resp, "status", 200), resp.headers)
+            except Exception as e:
+                return _Resp(b"", 0, {})
 
         def log(self, *a, **kw):
             try:
@@ -455,6 +476,7 @@ def _uq(params):
 # 缓存
 _ANON_CACHE = {"user": None, "ts": 0}
 _FILTERS_CACHE = {"data": None, "ts": 0}
+_HOME_VOD_CACHE = {"data": None, "warming": False}   # 首页推荐流后台预热缓存
 _TOTAL_CACHE = {}      # {(key): (ts, total, pagecount)}
 _EP_CACHE = {}         # {(siteId, episodeVodId): (ts, episodes[])}
 _URL_CACHE = {}        # {epId: (ts, playUrl)}
@@ -892,30 +914,67 @@ class Spider(Spider):
 
     # ===================== 生命周期 =====================
     def homeContent(self, filter=False):
-        fl = None
+        # 【真机首屏铁律】零网络秒回: 壳子同步调用本方法, 绝不在首屏串行发网络请求.
+        # 旧版在此同步调 _build_filters_live() -> 5 分类逐个过 PoW 盾(每个 500 万次
+        # sha1 穷举), 弱 CPU 电视盒子必然超时 -> 壳子判空 -> 分类导航整行不显示.
+        # 首屏只用内置实测筛选表(零网络, 秒回), 实时筛选放后台线程惰性预热缓存,
+        # 下次进首页再命中, 既不阻塞首屏又保持与网站一致.
+        fl = self._fallback_filters()
+        if not _FILTERS_CACHE.get("data"):
+            try:
+                threading.Thread(target=self._warm_filters, daemon=True).start()
+            except Exception:
+                pass
+        return {"class": CLASSES, "filters": fl}
+
+    def _warm_filters(self):
+        """后台惰性预热实时筛选 (不阻塞首屏; 真机子线程若 fetch 失效则沿用内置表)"""
         try:
-            fl = self._build_filters_live()
+            d = self._build_filters_live()
+            if d:
+                _FILTERS_CACHE["data"] = d
+                _FILTERS_CACHE["ts"] = int(time.time())
+                self.log("filters warm done")
         except Exception:
-            fl = None
-        return {"class": CLASSES, "filters": fl or self._fallback_filters()}
+            pass
 
     def homeVideoContent(self):
-        """首页推荐: 各分类最新一页聚合 (与网站首页同源数据)"""
+        """首页推荐: 各分类最新一页聚合 (与网站首页同源数据)
+        【真机铁律】首屏不能同步跑 5 个分类请求(本地就要 6s+, 弱 CPU 必超时).
+        缓存命中秒回; 未命中则后台预热, 首屏返回空列表(壳子不阻塞, 分类导航照常显示)."""
+        now = time.time()
+        ent = _HOME_VOD_CACHE.get("data")
+        if ent and now - ent[0] < 600 and ent[1]:
+            return {"list": ent[1]}
+        if not _HOME_VOD_CACHE.get("warming"):
+            _HOME_VOD_CACHE["warming"] = True
+            try:
+                threading.Thread(target=self._warm_home, daemon=True).start()
+            except Exception:
+                _HOME_VOD_CACHE["warming"] = False
+        return {"list": list(ent[1]) if ent and ent[1] else []}
+
+    def _warm_home(self):
+        """后台预热首页推荐流 (不阻塞首屏)"""
         videos = []
         seen = set()
-        for c in CLASSES:
-            try:
-                d = self._channel_page({"channelId": c["type_id"], "next": "page=1"})
-                for it in (d.get("items") or []):
-                    if it.get("id") in seen:
-                        continue
-                    seen.add(it.get("id"))
-                    videos.append(self._card(it))
-            except Exception:
-                continue
-            if len(videos) >= 40:
-                break
-        return {"list": videos[:60]}
+        try:
+            for c in CLASSES:
+                try:
+                    d = self._channel_page({"channelId": c["type_id"],
+                                             "next": "page=1"})
+                    for it in (d.get("items") or []):
+                        if it.get("id") in seen:
+                            continue
+                        seen.add(it.get("id"))
+                        videos.append(self._card(it))
+                except Exception:
+                    continue
+                if len(videos) >= 40:
+                    break
+        finally:
+            _HOME_VOD_CACHE["data"] = (time.time(), videos[:60])
+            _HOME_VOD_CACHE["warming"] = False
 
     def _parse_ssr_cards(self, h):
         """SSR show 页 -> TVBox 卡片"""
