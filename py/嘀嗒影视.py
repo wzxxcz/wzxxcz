@@ -72,15 +72,15 @@ CLASSES = [
     {"type_id": "5", "type_name": "综艺"},
 ]
 
-# 子分类(tid) —— 与网站筛选区第一行 href 完全一致
+# 子分类(tid) —— 与网站筛选区"类型"行 href 完全一致(全部=主tid)
 _SUB_TIDS = {
-    "1": [("全部", ""), ("动作", "6"), ("喜剧", "7"), ("爱情", "8"),
+    "1": [("全部", "1"), ("动作", "6"), ("喜剧", "7"), ("爱情", "8"),
           ("科幻", "9"), ("恐怖", "10"), ("剧情", "11"), ("战争", "12")],
-    "2": [("全部", ""), ("国产剧", "13"), ("港台剧", "14"),
+    "2": [("全部", "2"), ("国产剧", "13"), ("港台剧", "14"),
           ("日韩剧", "15"), ("海外剧", "16")],
-    "4": [("全部", ""), ("国产动漫", "24"), ("日韩动漫", "25"),
+    "4": [("全部", "4"), ("国产动漫", "24"), ("日韩动漫", "25"),
           ("港台动漫", "26"), ("欧美动漫", "27")],
-    "5": [("全部", ""), ("大陆综艺", "17"), ("港台综艺", "18"),
+    "5": [("全部", "5"), ("大陆综艺", "17"), ("港台综艺", "18"),
           ("日韩综艺", "20"), ("欧美综艺", "21")],
 }
 
@@ -158,11 +158,11 @@ for _c in CLASSES:
     _fs = []
     # 1. 分类(子tid) —— 纪录片无此维度
     if _tid in _SUB_TIDS:
-        _fs.append(_dim("分类", "class", _SUB_TIDS[_tid]))
-    # 2. 类型(class文本) —— 注意: 与"分类"共用 class 位置, 但值为文本
+        _fs.append(_dim("类型", "class", _SUB_TIDS[_tid]))
+    # 2. 剧情(class文本) —— 网站"剧情"行, class 位置(12段f[3])
     if _tid in _CLASSES_MAP:
         # 分类选了子tid后, 类型维度改为按主tid+文本class (网站 href: /show/1---爱情--------.html)
-        _fs.append(_dim("类型", "cls",
+        _fs.append(_dim("剧情", "cls",
                         [("全部", "")] + [(x, x) for x in _CLASSES_MAP[_tid]]))
     # 3. 地区
     if _tid in _AREAS_MAP:
@@ -225,6 +225,8 @@ _RE_INTRO = re.compile(
     r'<span class="text-muted">剧情简介：</span>([\s\S]*?)</p>', re.I)
 _RE_META_DESC = re.compile(
     r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
+# 集数行: "集数: 共16集"
+_RE_EPISODE_TOTAL = re.compile(r'集数[：:]\s*共\s*(\d+)\s*集', re.I)
 
 # 播放页: player_aaaa (encrypt=3, url 为 hex 或明文网盘链)
 _RE_PLAYER_AA = re.compile(
@@ -251,7 +253,62 @@ SMART_API = "https://hd.ticktockwow.com/smartplay-cache/api/webvideo_ty.php"
 #   明文 = AES-128-CBC/PKCS7 解 base64(API响应url) => 视频直链(mp4/m3u8)
 _SMART_X = "RY7e48naFXPsLJC"
 
-# 播放解析缓存 {play_url: (ts, result)}
+# 筛选实时抓取缓存 {(来源): (ts, filters)}
+_FILTERS_CACHE = {"data": None, "ts": 0}
+
+
+def _parse_screen_rows(html):
+    """解析网站筛选区: label 行(text-muted btn 无href) + 选项行(href)
+    限定在 slideDown-box 筛选区内, 避免混入分页等其它链接
+    """
+    rows, cur = [], None
+    start = html.find("slideDown-box")
+    scope = html[start:] if start >= 0 else html
+    end = scope.find("myui-page")
+    if end > 0:
+        scope = scope[:end]
+    for li in re.finditer(r'<li[^>]*>\s*<a([^>]*)>([^<]+)</a>\s*</li>', scope):
+        attrs, name = li.group(1), li.group(2).strip()
+        if "text-muted" in attrs and "href" not in attrs:
+            cur = name
+            rows.append({"label": cur, "opts": []})
+        elif "href" in attrs and cur:
+            hm = re.search(r'href="([^"]*)"', attrs)
+            if hm:
+                rows[-1]["opts"].append((name, hm.group(1)))
+    return rows
+
+
+# 网站筛选行 label -> (TVBox 维度 key, 12段路由字段下标)
+_SCREEN_LABEL_MAP = [
+    ("类型", "class", 0),
+    ("剧情", "cls", 3),
+    ("地区", "area", 1),
+    ("年份", "year", 11),
+    ("语言", "lang", 4),
+    ("字母", "letter", 5),
+    ("排序", "by", 2),
+]
+
+
+def _opt_value(label, href):
+    """从筛选选项 href 解出 12 段路由中对应字段值
+    特例: 字母行 "0-9" 含 '-', 不能按段拆分, 用正则取 letter 段整体
+    """
+    try:
+        body = href.split('/', 3)[-1].replace('.html', '')
+        if label == "字母":
+            m = re.match(r'^[^-]+-{5}(.+?)-{6}$', body)
+            if m:
+                return "letter", urllib.parse.unquote(m.group(1))
+        f = body.split('-')
+        for lb, key, idx in _SCREEN_LABEL_MAP:
+            if lb == label:
+                v = f[idx] if len(f) > idx else ""
+                return key, urllib.parse.unquote(v)
+    except Exception:
+        pass
+    return None, ""
 _PLAY_CACHE = {}
 # 末页零头缓存 {(urlkey): (ts, 零头数)}
 _TAIL_CACHE = {}
@@ -382,8 +439,50 @@ class Spider(Spider):
         return total, pagecount
 
     # ===================== 生命周期 =====================
+    def _build_filters_live(self):
+        """实时从网站 /type/{tid}.html 筛选区解析筛选维度
+        网站改筛选(增删选项/调顺序)我们自动同步, 缓存600s
+        """
+        now = int(time.time())
+        if _FILTERS_CACHE["data"] and now - _FILTERS_CACHE["ts"] < 600:
+            return _FILTERS_CACHE["data"]
+        result = {}
+        for c in CLASSES:
+            tid = c["type_id"]
+            html = self._fetch("%s/type/%s.html" % (self.site_url, tid),
+                               timeout=15)
+            if not html:
+                return None
+            dims = []
+            for row in _parse_screen_rows(html):
+                label = row["label"]
+                key, idx = None, None
+                for lb, k, i in _SCREEN_LABEL_MAP:
+                    if lb == label:
+                        key, idx = k, i
+                        break
+                if key is None or not row["opts"]:
+                    continue
+                values = []
+                for name, href in row["opts"]:
+                    _, v = _opt_value(label, href)
+                    values.append({"n": name, "v": v})
+                dims.append({"key": key, "name": label, "value": values})
+            if len(dims) < 3:
+                return None  # 解析异常, 走内置兜底
+            result[tid] = dims
+        _FILTERS_CACHE["data"] = result
+        _FILTERS_CACHE["ts"] = now
+        self.log("filters: 实时同步完成(%d个分类)" % len(result))
+        return result
+
     def homeContent(self, filter=False):
-        return {"class": CLASSES, "filters": FILTERS}
+        fl = None
+        try:
+            fl = self._build_filters_live()
+        except Exception:
+            fl = None
+        return {"class": CLASSES, "filters": fl or FILTERS}
 
     def homeVideoContent(self):
         html = self._fetch(self.site_url + "/")
@@ -418,7 +517,7 @@ class Spider(Spider):
                 extend.pop(k, None)
 
         tid = str(tid)
-        # "分类"维度 -> 子tid; "类型"维度 -> 主tid+文本class
+        # "类型"维度 -> 子tid; "剧情"维度 -> 主tid+文本class
         real_tid = tid
         cls = ""
         sub = extend.get("class", "")
@@ -527,8 +626,9 @@ class Spider(Spider):
         if sm:
             score = sm.group(1)
 
-        # 元信息: 分类/地区/语言/年份/又名
+        # 元信息: 分类/地区/语言/年份/又名/总集数
         vod_type = vod_area = vod_lang = vod_year = vod_alias = ""
+        ep_total = 0
         for mm in _RE_META_ITEM.finditer(html):
             label = self._clean(mm.group(1))
             val = self._clean(mm.group(2) or mm.group(3) or "")
@@ -542,6 +642,13 @@ class Spider(Spider):
                 vod_year = val
             elif label == "又名":
                 vod_alias = val
+            elif label == "集数":
+                em = _RE_EPISODE_TOTAL.search(val)
+                if em:
+                    try:
+                        ep_total = int(em.group(1))
+                    except Exception:
+                        ep_total = 0
 
         # 主演/导演
         actor = ""
@@ -621,13 +728,19 @@ class Spider(Spider):
         if not play_from:
             return {"list": []}
 
-        # 副标题/角标: 多集=更新至第N集, 单集=正片
+        # 副标题/角标: 优先"更新至第N集", 其次"共N集", 单集=正片
         remark = ""
         if last_ep_no > 1:
             remark = "更新至第%d集" % last_ep_no
+        elif ep_total > 0:
+            remark = "共%d集" % ep_total
         elif play_url and play_url[0].count("#") == 0:
             remark = "正片"
+        # 副标题: 又名 -> 角标(更新至第N集/共N集/正片) -> 地区·年份·类型组合
         vod_sub = vod_alias or remark
+        if not vod_sub:
+            parts = [x for x in (vod_area, vod_year, vod_type) if x]
+            vod_sub = " · ".join(parts)
 
         vod = {
             "vod_id": vod_id,
