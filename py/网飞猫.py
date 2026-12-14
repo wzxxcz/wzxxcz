@@ -91,6 +91,166 @@ CHANNEL_ID = "c200000"
 SIGN_KEY = b"a1id2db7ced05pwnc323gezxyb"          # APP 端 HmacSHA1 密钥
 _RESP_KEY = b"ayt5wy5afwmwrpb19k9s3psx3dymyd0n"   # 响应 AES-256-CBC
 _RESP_IV = b"b3t069ijy7pirw0j"
+PC_GW = "https://vajax.wxin31.com"                # PC 备用网关
+_API_GWS = [CACHE_GW, LOGIC_GW, PC_GW]
+
+# ---- 服务器时间校准 (电视盒子时钟常不准, 签名 ts 以服务器 Date 头为准) ----
+_TS_OFF = {"ms": 0}
+
+
+def _now_ms():
+    return int(time.time() * 1000) + _TS_OFF["ms"]
+
+
+def _sync_ts(r):
+    """从响应 Date 头校准本地时钟偏差"""
+    try:
+        from email.utils import parsedate_to_datetime
+        srv = parsedate_to_datetime(r.headers.get("Date")).timestamp() * 1000
+        _TS_OFF["ms"] = int(srv - time.time() * 1000)
+    except Exception:
+        pass
+
+
+# ---- 纯 Python AES-256-CBC 解密 (零第三方依赖, 真机缺 pycryptodome 时兜底) ----
+_AES_TLS = {}
+
+
+def _gf_mul(a, b):
+    r = 0
+    for _ in range(8):
+        if b & 1:
+            r ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return r
+
+
+def _aes_tables():
+    t = _AES_TLS
+    if "sbox" in t:
+        return t
+    inv = [0] * 256
+    for a in range(1, 256):
+        for b in range(1, 256):
+            if _gf_mul(a, b) == 1:
+                inv[a] = b
+                break
+    sbox = [0] * 256
+    for a in range(256):
+        b = inv[a]
+        s = b
+        for _ in range(4):
+            b = ((b << 1) | (b >> 7)) & 0xFF
+            s ^= b
+        sbox[a] = s ^ 0x63
+    isbox = [0] * 256
+    for i, v in enumerate(sbox):
+        isbox[v] = i
+    pm = {c: [_gf_mul(c, x) for x in range(256)] for c in (0x0E, 0x0B, 0x0D, 0x09)}
+    t["sbox"], t["isbox"], t["pm"] = sbox, isbox, pm
+    return t
+
+
+def _aes256_key_expansion(key):
+    sbox = _aes_tables()["sbox"]
+    w = [list(key[4 * i:4 * i + 4]) for i in range(8)]
+    rcon = 1
+    for i in range(8, 60):
+        tmp = list(w[i - 1])
+        if i % 8 == 0:
+            tmp = tmp[1:] + tmp[:1]
+            tmp = [sbox[x] for x in tmp]
+            tmp[0] ^= rcon
+            rcon = _gf_mul(rcon, 2)
+        elif i % 8 == 4:
+            tmp = [sbox[x] for x in tmp]
+        w.append([w[i - 8][j] ^ tmp[j] for j in range(4)])
+    return w
+
+
+def _aes_dec_block(w, block):
+    isbox = _aes_tables()["isbox"]
+    pm = _aes_tables()["pm"]
+    p14, p11, p13, p09 = pm[0x0E], pm[0x0B], pm[0x0D], pm[0x09]
+    s = list(block)
+
+    def add_rk(rd):
+        for i in range(16):
+            s[i] ^= w[4 * rd + i // 4][i % 4]
+
+    add_rk(14)
+    for rd in range(13, 0, -1):
+        for r in range(1, 4):  # InvShiftRows
+            row = [s[r + 4 * c] for c in range(4)]
+            row = row[4 - r:] + row[:4 - r]
+            for c in range(4):
+                s[r + 4 * c] = row[c]
+        for i in range(16):    # InvSubBytes
+            s[i] = isbox[s[i]]
+        add_rk(rd)
+        for c in range(4):     # InvMixColumns
+            a = s[4 * c:4 * c + 4]
+            s[4 * c + 0] = p14[a[0]] ^ p11[a[1]] ^ p13[a[2]] ^ p09[a[3]]
+            s[4 * c + 1] = p09[a[0]] ^ p14[a[1]] ^ p11[a[2]] ^ p13[a[3]]
+            s[4 * c + 2] = p13[a[0]] ^ p09[a[1]] ^ p14[a[2]] ^ p11[a[3]]
+            s[4 * c + 3] = p11[a[0]] ^ p13[a[1]] ^ p09[a[2]] ^ p14[a[3]]
+    for r in range(1, 4):
+        row = [s[r + 4 * c] for c in range(4)]
+        row = row[4 - r:] + row[:4 - r]
+        for c in range(4):
+            s[r + 4 * c] = row[c]
+    for i in range(16):
+        s[i] = isbox[s[i]]
+    add_rk(0)
+    return bytes(s)
+
+
+def _aes_cbc_decrypt(key, iv, data):
+    if not data or len(data) % 16:
+        return None
+    if _AES_TLS.get("wk_key") != key:
+        _AES_TLS["wk"] = _aes256_key_expansion(key)
+        _AES_TLS["wk_key"] = key
+    w = _AES_TLS["wk"]
+    prev = iv
+    out = bytearray()
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        dec = _aes_dec_block(w, blk)
+        out.extend(bytes(dec[j] ^ prev[j] for j in range(16)))
+        prev = blk
+    return bytes(out)
+
+
+def _req(method, url, headers, body=None, timeout=15):
+    """HTTP 请求: 优先 requests, 缺库时用标准库 urllib 兜底"""
+    data = body if isinstance(body, (bytes, type(None))) else body.encode()
+    try:
+        import requests as _rq2
+        if method == "get":
+            return _rq2.get(url, headers=headers, data=data,
+                            verify=False, timeout=timeout)
+        return _rq2.post(url, headers=headers, data=data,
+                         verify=False, timeout=timeout)
+    except ImportError:
+        pass
+    import urllib.request as _ur
+    import ssl as _ssl
+    ctx = _ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = _ssl.CERT_NONE
+    req = _ur.Request(url, data=data, headers=headers, method=method.upper())
+    resp = _ur.urlopen(req, timeout=timeout, context=ctx)
+
+    class _R:
+        content = resp.read()
+        status_code = getattr(resp, "status", 200)
+        headers = resp.headers
+    return _R()
 
 # ---- 资源图 CDN (imageGroup=vod1) ----
 _PIC_CDNS = ["https://vsres.qbhxzmv.cn", "https://vsres.jijkzla.cn",
@@ -298,50 +458,45 @@ class Spider(Spider):
     # B. APP API 通道 (KKYS)
     # =========================================================
     def _anon(self, force=False):
-        """匿名登录 (缓存12h)"""
+        """匿名登录 (缓存12h; LOGIC->CACHE 双网关, 40105 按服务器时间重签)"""
         now = int(time.time())
         if not force and _ANON_CACHE["user"] and now - _ANON_CACHE["ts"] < 43200:
             return _ANON_CACHE["user"]
-        try:
-            import requests as _rq2
-            ts = int(time.time() * 1000)
-            merged = {"appId": APP_ID, "os": "webapp", "userLevel": "0"}
-            sp = _y4(merged)
-            extra = "appId=%s&deviceCreatedAt=%d&deviceId=%s&st=2" % (
-                APP_ID, self._devts, self._dev)
-            sign = _hmac.new(SIGN_KEY,
-                             ("post|/user/anonymous||%d|%s|" % (ts, extra)).encode(),
-                             hashlib.sha1).hexdigest()
-            h = {"os": "webapp", "appId": APP_ID, "appVersion": APP_VER,
-                 "channelId": CHANNEL_ID, "package": "ncat",
-                 "deviceId": self._dev, "deviceCreatedAt": str(self._devts),
-                 "st": "2", "userId": "", "x-token": "", "ts": str(ts),
-                 "sign": sign, "apiVer": "v2", "User-Agent": UA,
-                 "Content-Type": "application/json"}
-            r = _rq2.post(LOGIC_GW + "/user/anonymous", headers=h,
-                          verify=False, timeout=15)
-            obj = self._resp_dec(r.content)
-            user = (obj or {}).get("data") or {}
-            if user.get("id") and user.get("token"):
-                _ANON_CACHE["user"] = user
-                _ANON_CACHE["ts"] = now
-                self.log("anon ok: id=%s" % user["id"])
-                return user
-            # 40105 重登录一次
-            r = _rq2.post(LOGIC_GW + "/user/anonymous", headers=h,
-                          verify=False, timeout=15)
-            obj = self._resp_dec(r.content)
-            user = (obj or {}).get("data") or {}
-            if user.get("id"):
-                _ANON_CACHE["user"] = user
-                _ANON_CACHE["ts"] = now
-                return user
-        except Exception as e:
-            self.log("anon FAIL: %s" % e)
+        extra = "appId=%s&deviceCreatedAt=%d&deviceId=%s&st=2" % (
+            APP_ID, self._devts, self._dev)
+        for g in (LOGIC_GW, CACHE_GW):
+            try:
+                for attempt in (0, 1):
+                    ts = _now_ms()
+                    sign = _hmac.new(SIGN_KEY,
+                                     ("post|/user/anonymous||%d|%s|" % (ts, extra)).encode(),
+                                     hashlib.sha1).hexdigest()
+                    h = {"os": "webapp", "appId": APP_ID, "appVersion": APP_VER,
+                         "channelId": CHANNEL_ID, "package": "ncat",
+                         "deviceId": self._dev, "deviceCreatedAt": str(self._devts),
+                         "st": "2", "userId": "", "x-token": "", "ts": str(ts),
+                         "sign": sign, "apiVer": "v2", "User-Agent": UA,
+                         "Content-Type": "application/json"}
+                    r = _req("post", g + "/user/anonymous", h)
+                    _sync_ts(r)
+                    obj = self._resp_dec(r.content) or {}
+                    user = (obj.get("data") or {})
+                    if user.get("id") and user.get("token"):
+                        _ANON_CACHE["user"] = user
+                        _ANON_CACHE["ts"] = now
+                        self.log("anon ok: id=%s" % user["id"])
+                        return user
+                    if obj.get("code") == 40105 and attempt == 0:
+                        continue  # 时钟偏差 -> 校准后重签
+                    break
+            except Exception as e:
+                self.log("anon FAIL %s -> %s" % (g, e))
         return _ANON_CACHE["user"] or {}
 
     def _resp_dec(self, data):
-        """KKYS 响应 AES-256-CBC 解密"""
+        """KKYS 响应 AES-256-CBC 解密 (Crypto库 -> 纯Python 兜底, 零依赖)"""
+        if not data:
+            return None
         try:
             from Crypto.Cipher import AES as _A
             from Crypto.Util.Padding import unpad as _up
@@ -350,50 +505,69 @@ class Spider(Spider):
                 from Cryptodome.Cipher import AES as _A
                 from Cryptodome.Util.Padding import unpad as _up
             except ImportError:
-                self.log("无 AES 库!")
-                return None
-        try:
-            pt = _up(_A.new(_RESP_KEY, _A.MODE_CBC, _RESP_IV).decrypt(data), 16)
+                _A = None
+        if _A is not None:
+            try:
+                pt = _up(_A.new(_RESP_KEY, _A.MODE_CBC, _RESP_IV).decrypt(data), 16)
+                return json.loads(pt.decode("utf-8"))
+            except Exception:
+                pass
+        try:  # 纯 Python 兜底
+            pt = _aes_cbc_decrypt(_RESP_KEY, _RESP_IV, data)
+            if pt and pt[-1] <= 16:
+                pt = pt[:len(pt) - pt[-1]]
             return json.loads(pt.decode("utf-8"))
         except Exception:
             return None
 
     def _api(self, path, biz=None, gw=None, method="get", user_level="2"):
-        """KKYS 标准 GET+JSON body 请求 (签名=合并参数字典序)"""
-        import requests as _rq2
-        user = self._anon()
+        """KKYS 标准 GET+JSON body 请求
+        签名=合并参数字典序; 三网关轮询(CACHE/LOGIC/PC) + 服务器时间校准重签"""
         biz = biz or {}
-        merged = {"appId": APP_ID, "os": "webapp", "userLevel": user_level}
-        merged.update({k: str(v) for k, v in biz.items()})
-        sp = _y4(merged)
-        ts = int(time.time() * 1000)
-        uid = user.get("id", "")
-        extra = "appId=%s&deviceCreatedAt=%d&deviceId=%s&st=2" % (
-            APP_ID, self._devts, self._dev)
-        if uid:
-            extra += "&userId=%s" % uid
-        sign = _hmac.new(SIGN_KEY,
-                         ("%s|%s|%s|%d|%s|" % (method, path, sp, ts, extra)).encode(),
-                         hashlib.sha1).hexdigest()
-        h = {"os": "webapp", "appId": APP_ID, "appVersion": APP_VER,
-             "channelId": CHANNEL_ID, "package": "ncat",
-             "deviceId": self._dev, "deviceCreatedAt": str(self._devts),
-             "st": "2", "userId": uid, "x-token": user.get("token", ""),
-             "ts": str(ts), "sign": sign, "User-Agent": UA,
-             "Content-Type": "application/json"}
-        url = "%s%s?%s" % (gw or CACHE_GW, path, _uq(merged))
-        try:
-            if method == "get":
-                r = _rq2.get(url, headers=h, json=biz, verify=False, timeout=15)
-            else:
-                r = _rq2.post(url, headers=h, json=biz, verify=False, timeout=15)
-            obj = self._resp_dec(r.content) or {}
-        except Exception as e:
-            self.log("api FAIL %s -> %s" % (path, e))
-            return {}
-        if obj.get("code") != 200:
-            self.log("api %s code=%s msg=%s" % (path, obj.get("code"), obj.get("message")))
-        return obj
+        gws = ([gw] if gw else []) + [g for g in _API_GWS if g != gw]
+        obj = None
+        for g in gws:
+            for attempt in (0, 1):  # 第2次 = 按服务器时间校准后重签
+                try:
+                    user = self._anon()
+                    merged = {"appId": APP_ID, "os": "webapp",
+                              "userLevel": user_level}
+                    merged.update({k: str(v) for k, v in biz.items()})
+                    sp = _y4(merged)
+                    ts = _now_ms()
+                    uid = user.get("id", "")
+                    extra = "appId=%s&deviceCreatedAt=%d&deviceId=%s&st=2" % (
+                        APP_ID, self._devts, self._dev)
+                    if uid:
+                        extra += "&userId=%s" % uid
+                    sign = _hmac.new(SIGN_KEY,
+                                     ("%s|%s|%s|%d|%s|" % (method, path, sp, ts, extra)).encode(),
+                                     hashlib.sha1).hexdigest()
+                    h = {"os": "webapp", "appId": APP_ID, "appVersion": APP_VER,
+                         "channelId": CHANNEL_ID, "package": "ncat",
+                         "deviceId": self._dev, "deviceCreatedAt": str(self._devts),
+                         "st": "2", "userId": uid, "x-token": user.get("token", ""),
+                         "ts": str(ts), "sign": sign, "User-Agent": UA,
+                         "Content-Type": "application/json"}
+                    url = "%s%s?%s" % (g, path, _uq(merged))
+                    r = _req(method, url, h, json.dumps(biz).encode())
+                except Exception as e:
+                    self.log("api FAIL %s@%s -> %s" % (path, g, e))
+                    obj = None
+                    break  # 换下一个网关
+                _sync_ts(r)
+                obj = self._resp_dec(r.content)
+                if obj is None:
+                    self.log("api %s@%s 解密失败 len=%s" % (path, g, len(r.content or b"")))
+                    break  # 换下一个网关
+                if obj.get("code") == 200:
+                    return obj
+                if obj.get("code") == 40105 and attempt == 0:
+                    continue  # 时钟偏差 -> 校准后重签一次
+                self.log("api %s@%s code=%s msg=%s" % (
+                    path, g, obj.get("code"), obj.get("message")))
+                return obj
+        return obj or {}
 
     # =========================================================
     # 分类列表 + 筛选 (channel/list.capi, next 游标)
