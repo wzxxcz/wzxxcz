@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 剧场TV juchangtv.cc | TVBox Python 爬虫 
-关键机关
+关键机关:
   1. ewave/naifei 模板变体(与蛙视界同族) — 无 PoW 无验证盾, 明文请求直通
   2. 一级7分类(照站点导航): 电影1 / 电视剧2 / 综艺3 / 动漫4 / 纪录片20 / 短剧36 / 体育38
   3. 路由:
@@ -195,6 +195,8 @@ _RE_META_DESC = re.compile(
 # 类型 tags(h1 后 class 链接)
 _RE_TAGS = re.compile(
     r'href="/t/\d+/s/\?class=([^"]+)"', re.I)
+# 副标题(标题正下方 detail-en, 网站同源)
+_RE_SUB = re.compile(r'<p class="detail-en">([\s\S]{0,200}?)</p>', re.I)
 
 # 线路 tab + 剧集 panel
 _RE_TAB = re.compile(
@@ -590,10 +592,22 @@ class Spider(Spider):
         except Exception:
             pass
         actor = metas.get("主演", "")
+        director = metas.get("导演", "")
         remarks = metas.get("状态", "")
         vod_area = metas.get("地区", "")
         vod_year = metas.get("上映时间", "")
         vod_lang = metas.get("语言", "")
+
+        # 副标题: 网站 h1 正下方 detail-en(别名行, 网站同源); 空时兜底状态
+        vod_sub = ""
+        try:
+            m = _RE_SUB.search(html)
+            if m:
+                vod_sub = self._clean(m.group(1))
+        except Exception:
+            pass
+        if not vod_sub:
+            vod_sub = remarks
 
         # 简介
         content = ""
@@ -677,6 +691,9 @@ class Spider(Spider):
             "vod_pic": pic,
             "vod_content": content,
             "vod_actor": actor,
+            "vod_director": director,
+            "vod_sub": vod_sub,
+            "vod_alias": vod_sub,
             "vod_remarks": remarks or ("%d条线路" % len(play_from)),
             "vod_area": vod_area,
             "vod_year": vod_year,
