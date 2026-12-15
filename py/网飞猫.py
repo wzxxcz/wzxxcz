@@ -496,6 +496,60 @@ _SITE_STATS = {
     "4": (23331, 1111, 21),   # 综艺纪录
     "6": (92119, 4387, 13),   # 短剧
 }
+# 热门子集筛选数量实测快照 (游标二分实测 2026-12-14; 真机首屏带筛选零网络秒回精确值;
+# 后台探测持续自愈). key = "tid|category=名", value = (total, pagecount)
+_SUBSET_STATS = {
+    "1|category=喜剧": (16625, 792),  # 喜剧
+    "1|category=剧情": (37186, 1771),  # 剧情
+    "1|category=动作": (11646, 555),  # 动作
+    "1|category=爱情": (10881, 519),  # 爱情
+    "1|category=科幻": (4027, 192),  # 科幻
+    "1|category=恐怖": (7347, 350),  # 恐怖
+    "1|category=悬疑": (5055, 241),  # 悬疑
+    "1|category=奇幻": (4243, 203),  # 奇幻
+    "1|category=冒险": (4416, 211),  # 冒险
+    "1|category=战争": (2490, 119),  # 战争
+    "1|category=历史": (1901, 91),  # 历史
+    "1|category=古装": (1670, 80),  # 古装
+    "1|category=家庭": (2667, 127),  # 家庭
+    "1|category=惊悚": (9501, 453),  # 惊悚
+    "1|category=犯罪": (6403, 305),  # 犯罪
+    "2|category=剧情": (19368, 923),  # 剧情
+    "2|category=爱情": (7861, 375),  # 爱情
+    "2|category=喜剧": (5903, 282),  # 喜剧
+    "2|category=悬疑": (3828, 183),  # 悬疑
+    "2|category=古装": (2411, 115),  # 古装
+    "2|category=动作": (1910, 91),  # 动作
+    "2|category=家庭": (1664, 80),  # 家庭
+    "2|category=都市": (107, 6),  # 都市
+    "2|category=韩剧": (220, 11),  # 韩剧
+    "2|category=美剧": (200, 10),  # 美剧
+    "3|category=剧情": (1902, 91),  # 剧情
+    "3|category=喜剧": (2049, 98),  # 喜剧
+    "3|category=动作": (1452, 70),  # 动作
+    "3|category=爱情": (575, 28),  # 爱情
+    "3|category=科幻": (1358, 65),  # 科幻
+    "3|category=奇幻": (1927, 92),  # 奇幻
+    "3|category=冒险": (1725, 83),  # 冒险
+    "4|category=综艺": (1395, 67),  # 综艺
+    "4|category=纪录片": (9604, 458),  # 纪录片
+    "4|category=真人秀": (5190, 248),  # 真人秀
+    "4|category=脱口秀": (687, 33),  # 脱口秀
+    "6|category=剧情": (211, 11),  # 剧情
+    "6|category=爱情": (13941, 664),  # 爱情
+    "6|category=喜剧": (1398, 67),  # 喜剧
+    "6|category=悬疑": (5658, 270),  # 悬疑
+    "6|category=逆袭": (5065, 242),  # 逆袭
+}
+
+def _subset_key(biz):
+    """子集筛选缓存键: 只含收窄维度的 tid+值 (sort不改集合, 不进key)"""
+    parts = [str(biz.get("channelId", ""))]
+    for k in ("category", "area", "language", "year"):
+        if biz.get(k):
+            parts.append("%s=%s" % (k, biz[k]))
+    return "|".join(parts)
+
 # 增量自愈探测节流: 各分类上次"末页快检"时间戳 (秒), 120s 内不重复
 _QUICK_TS = {}
 
@@ -1138,19 +1192,31 @@ class Spider(Spider):
                                      args=(tid,), daemon=True).start()
                 except Exception:
                     pass
-        elif hit_cache:
-            total, pagecount = ent[1], ent[2]
         elif subset:
-            # 真实子集筛选: 同步二分探测(上界=无筛选页数), 写缓存600s.
-            # 真机子线程 fetch 不可靠, 故同步做, 保证数量与网站一致.
-            probe_biz = {k: v for k, v in biz.items() if k != "next"}
-            upper = _SITE_STATS.get(tid, (0, 4096, 0))[1]
-            try:
-                total, pagecount = self._probe_total(probe_biz, force=True,
-                                                     upper=upper)
-            except Exception:
-                # 探测失败: 用当前页条数兜底, 至少不崩
-                total, pagecount = len(videos), 1
+            # 真实子集筛选: 【铁律】列表绝不阻塞于数量探测!
+            # 命中实测快照/缓存则秒回精确值; 未命中先用本页条数兜底让列表秒开,
+            # 探测一律放后台线程(真机失效也无妨, 快照/缓存保底, 数量不会少).
+            # 旧版同步二分(本地喜剧2.3s/剧情6s)在真机弱CPU超时→壳子判空→列表全空,
+            # 与短剧陷阱144同源, 只是这次栽在带筛选的组合上.
+            snap = _SUBSET_STATS.get(_subset_key(biz))
+            if hit_cache:
+                total, pagecount = ent[1], ent[2]
+            elif snap:
+                total, pagecount = snap[0], snap[1]
+            else:
+                total = len(videos)
+                pagecount = max(1, (len(videos) + 20) // 21)
+            # 后台探测自愈: 去掉 sort(sort不改集合), 用无筛选页数做上界
+            if not hit_cache:
+                probe_biz = {k: v for k, v in biz.items()
+                             if k not in ("next", "sort")}
+                upper = _SITE_STATS.get(tid, (0, 4096, 0))[1]
+                try:
+                    threading.Thread(target=self._probe_total,
+                                     args=(probe_biz, True, upper),
+                                     daemon=True).start()
+                except Exception:
+                    pass
         return {
             "list": videos, "page": page, "pagecount": max(pagecount, 1),
             "limit": len(videos) or 21, "total": max(total, len(videos)),
