@@ -152,6 +152,17 @@ for c in CLASSES:
 _RE_CARD = re.compile(
     r'<a[^>]*href="(/voddetail/\d+\.html)"[^>]*title="([^"]*)"'
     r'[\s\S]{0,500}?data-original="([^"]*)"', re.S | re.I)
+# 卡片整块: 抓 备注(module-item-note 副标题) + 图 + 名, 兼容分类页/搜索页
+_RE_CARD_BLOCK = re.compile(
+    r'<a\b(?=[^>]*\bhref="/voddetail/\d+\.html")[^>]*>([\s\S]{0,2000}?)</a>',
+    re.S | re.I)
+_RE_B_HREF = re.compile(r'href="(/voddetail/\d+\.html)"', re.I)
+_RE_B_TITLE_ATTR = re.compile(r'\btitle="([^"]*)"', re.I)
+_RE_B_NOTE = re.compile(r'module-item-note">([\s\S]*?)</div>', re.I)
+_RE_B_PIC = re.compile(r'data-original="([^"]+)"', re.I)
+_RE_B_NAME = re.compile(r'module-poster-item-title">([\s\S]*?)</div>', re.I)
+_RE_B_ALT = re.compile(r'\balt="([^"]*)"', re.I)
+_RE_B_STRONG = re.compile(r'<strong[^>]*>([\s\S]*?)</strong>', re.I)
 _RE_HREF = re.compile(r'href="(/voddetail/\d+\.html)"', re.I)
 _RE_IMG_ALT = re.compile(r'data-original="([^"]+)"[^>]*alt="([^"]*)"', re.I)
 _RE_IMG_ALT2 = re.compile(r'alt="([^"]*)"[^>]*data-original="([^"]+)"', re.I)
@@ -287,16 +298,47 @@ class Spider(Spider):
         seen = set()
         if not html:
             return videos
-        for m in _RE_CARD.finditer(html):
-            href, title, pic = m.group(1), m.group(2), m.group(3)
+        # 主通道: 卡片整块, 副标题取 module-item-note (更新至第X集 / 完结 / 评分等)
+        for m in _RE_CARD_BLOCK.finditer(html):
+            block = m.group(1)
+            hm = _RE_B_HREF.search(m.group(0))
+            if not hm:
+                continue
+            href = hm.group(1)
             if href in seen:
                 continue
             seen.add(href)
+            # 标题: a title -> 卡片标题 -> img alt -> strong
+            name = ""
+            tm = _RE_B_TITLE_ATTR.search(m.group(0))
+            if tm:
+                name = self._clean(tm.group(1))
+            if not name:
+                nm = _RE_B_NAME.search(block)
+                if nm:
+                    name = self._clean(nm.group(1))
+            if not name:
+                am = _RE_B_ALT.search(block)
+                if am:
+                    name = self._clean(am.group(1))
+            if not name:
+                sm = _RE_B_STRONG.search(block)
+                if sm:
+                    name = self._clean(sm.group(1))
+            pic = ""
+            pm = _RE_B_PIC.search(block)
+            if pm:
+                pic = self._fix_url(pm.group(1))
+            # 副标题(备注)
+            note = ""
+            nt = _RE_B_NOTE.search(block)
+            if nt:
+                note = self._clean(nt.group(1))
             videos.append({
                 "vod_id": href,
-                "vod_name": self._clean(title)[:100] or href.split("/")[-1].split(".")[0],
-                "vod_pic": self._fix_url(pic) or self.default_pic,
-                "vod_remarks": "",
+                "vod_name": name[:100] or href.split("/")[-1].split(".")[0],
+                "vod_pic": pic or self.default_pic,
+                "vod_remarks": note,
             })
         if not videos:
             # 搜索页卡片: <a href="/voddetail/N.html" class="module-card-item-poster">
