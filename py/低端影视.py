@@ -67,9 +67,10 @@ INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的�
 DEFAULT_PIC = HOST + "/template/mb13/statics/img/loading.png"
 
 # 一级分类 (网站导航 + 抖音短剧按实测要求提到一级分类)
+# 注意: tid=2 是"电视剧大类"(混入短剧), tid=13 才是纯电视剧; 用 13 保证短剧不混入电视剧
 CLASSES = [
     {"type_id": "1",  "type_name": "电影"},
-    {"type_id": "2",  "type_name": "电视剧"},
+    {"type_id": "13", "type_name": "电视剧"},
     {"type_id": "43", "type_name": "抖音短剧"},
     {"type_id": "3",  "type_name": "综艺"},
     {"type_id": "4",  "type_name": "动漫"},
@@ -104,8 +105,8 @@ _PANELS = {
         "lang": ["全部", "国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语",
                  "其它"],
     },
-    # 电视剧 tid=2
-    "2": {
+    # 电视剧 tid=13 (纯电视剧; tid=2 为混入短剧的大类, 已弃用)
+    "13": {
         "class": ["全部", "古装", "战争", "青春偶像", "喜剧", "家庭", "犯罪", "动作", "奇幻",
                   "剧情", "历史", "经典", "乡村", "情景", "商战", "网剧", "其他"],
         "area": ["全部", "内地", "韩国", "香港", "台湾", "日本", "美国", "泰国", "英国",
@@ -144,7 +145,7 @@ _PANELS = {
     },
 }
 # 抖音短剧 tid=43 面板与电视剧完全一致 (实测相同)
-_PANELS["43"] = _PANELS["2"]
+_PANELS["43"] = _PANELS["13"]
 
 FILTERS = {}
 for _c in CLASSES:
@@ -178,6 +179,8 @@ _RE_LASTPAGE = re.compile(r'/ddvodshow/\d+--------(\d+)---\.html', re.I)
 _RE_H1 = re.compile(r'<h1[^>]*class="title"[^>]*>([\s\S]*?)</h1>', re.I)
 _RE_DATA_ROW = re.compile(r'<p class="data[^"]*">([\s\S]*?)</p>', re.I)
 _RE_PLAYER_AA = re.compile(r'var\s+player_aaaa\s*=\s*(\{.*?\})\s*</script>', re.S | re.I)
+# 二级 master m3u8: 含 #EXT-X-STREAM-INF, 下一非注释行是子列表(常为相对路径)
+_RE_MASTER_STREAM = re.compile(r'#EXT-X-STREAM-INF[^\n]*\n\s*([^\n#]+?)\s*(?:\r?\n|$)', re.I)
 _RE_COVER = re.compile(
     r'<a[^>]*class="[^"]*cthumb[^"]*"[^>]*data-original="([^"]*)"', re.I)
 _RE_DETAIL_INTRO = re.compile(
@@ -532,6 +535,34 @@ class Spider(Spider):
             "vod_play_url": "$$$".join(play_url),
         }]}
 
+    def _resolve_master_m3u8(self, url):
+        """二级 master m3u8 自动跟到单层子列表。
+        站点线路 W/F/高清 都返回 #EXT-X-STREAM-INF + 相对子列表(如 3000k/hls/mixed.m3u8),
+        部分 TVBox 壳子不跟随二级列表 -> 卡住只有画面。这里主动解析并返回子列表绝对地址,
+        保证每条线路都拿到可直接播的单层 m3u8 (与网站播放器行为一致)。
+        """
+        if not url or ".m3u8" not in url.lower():
+            return url
+        try:
+            h = {"User-Agent": UA, "Referer": url.rsplit("/", 1)[0] + "/"}
+            body = ""
+            try:
+                rsp = self.fetch(url, headers=h, timeout=12)
+                body = (rsp.text or "") if hasattr(rsp, "text") else (
+                    rsp.content.decode("utf-8", "ignore") if hasattr(rsp, "content") else "")
+            except TypeError:
+                body = self.fetch(url, headers=h, timeout=12).text
+            if "#EXT-X-STREAM-INF" not in body:
+                return url  # 已是单层直链
+            sm = _RE_MASTER_STREAM.search(body)
+            if not sm:
+                return url
+            sub = sm.group(1).strip()
+            return urllib.parse.urljoin(url, sub)
+        except Exception as e:
+            self.log("  master解析失败, 返回原址: %s" % e)
+            return url
+
     def playerContent(self, flag, id, vipFlags):
         play_page = id if id.startswith("http") else self._fix_url(id)
         self.log("player: %s" % play_page)
@@ -552,8 +583,9 @@ class Spider(Spider):
                 url = u.group(1).replace("\\/", "/") if u else ""
         if url:
             url = url.replace("\\/", "/").replace("\\u0026", "&")
+            url = self._resolve_master_m3u8(url)  # 二级列表跟到单层, 防卡住
             res = {"parse": 0, "playUrl": "", "url": url,
-                   "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
+                   "header": {"User-Agent": UA, "Referer": url.rsplit("/", 1)[0] + "/"}}
             self._play_cache[play_page] = (now, res)
             return res
         res = {"parse": 1, "playUrl": "", "url": play_page,
