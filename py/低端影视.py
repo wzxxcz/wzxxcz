@@ -95,9 +95,10 @@ def _opts(names):
 _PANELS = {
     # 电影 tid=1
     "1": {
+        # 注意: 网站电影剧情面板"枪战"后有一个重复的"恐怖"(28项含2个恐怖), 逐字保留以完全一致
         "class": ["全部", "喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪",
-                  "犯罪", "动画", "奇幻", "武侠", "冒险", "枪战", "悬疑", "惊悚", "经典",
-                  "青春", "文艺", "微电影", "古装", "历史", "运动", "农村", "儿童",
+                  "犯罪", "动画", "奇幻", "武侠", "冒险", "枪战", "恐怖", "悬疑", "惊悚",
+                  "经典", "青春", "文艺", "微电影", "古装", "历史", "运动", "农村", "儿童",
                   "网络电影"],
         "area": ["全部", "大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国",
                  "德国", "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"],
@@ -147,11 +148,34 @@ _PANELS = {
 # 抖音短剧 tid=43 面板与电视剧完全一致 (实测相同)
 _PANELS["43"] = _PANELS["13"]
 
+# 「按类型」行: 网站每个一级分类页首行, 每个选项即独立 tid (点击跳转该 tid 的 show 页)
+# 逐字抄自各分类页按类型行; value = 对应子 tid (空串=全部/保持当前分类)
+# 电视剧的按类型行取自 tid=2 大类页(含抖音短剧/电视剧/美剧...), 当前一级用 tid13 纯剧
+_TYPES = {
+    "1": [{"n": "全部", "v": ""}, {"n": "动作电影", "v": "6"}, {"n": "喜剧电影", "v": "7"},
+          {"n": "爱情片", "v": "8"}, {"n": "科幻电影", "v": "9"}, {"n": "恐怖电影", "v": "10"},
+          {"n": "剧情片", "v": "11"}, {"n": "战争片", "v": "12"}, {"n": "记录片", "v": "20"},
+          {"n": "犯罪片", "v": "29"}, {"n": "动漫片", "v": "39"}],
+    "13": [{"n": "全部", "v": ""}, {"n": "抖音短剧", "v": "43"}, {"n": "电视剧", "v": "13"},
+           {"n": "美剧", "v": "16"}, {"n": "港剧", "v": "14"}, {"n": "韩剧", "v": "15"},
+           {"n": "泰剧", "v": "21"}, {"n": "海外剧", "v": "35"}, {"n": "日剧", "v": "40"},
+           {"n": "台剧", "v": "41"}],
+    "3": [{"n": "全部", "v": ""}, {"n": "内地综艺", "v": "22"}, {"n": "港台综艺", "v": "23"},
+          {"n": "日韩综艺", "v": "24"}, {"n": "欧美综艺", "v": "25"}],
+    "4": [{"n": "全部", "v": ""}, {"n": "国漫", "v": "26"}, {"n": "日韩樱花动漫", "v": "27"},
+          {"n": "欧美动漫", "v": "28"}, {"n": "海外动漫", "v": "34"}],
+}
+# 短剧 tid43 / Top250 tid42 页面本身无「按类型」行 -> 不给类型筛选
+# (tid43 是 tid2 剧类下的子类页, 与 tid13 一样, 实测无按类型行)
+
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
     _p = _PANELS[_tid]
-    FILTERS[_tid] = [
+    _rows = []
+    if _tid in _TYPES:
+        _rows.append({"key": "type", "name": "类型", "value": _TYPES[_tid]})
+    _rows += [
         {"key": "class", "name": "剧情", "value": _opts(_p["class"])},
         {"key": "area", "name": "地区", "value": _opts(_p["area"])},
         {"key": "year", "name": "年份", "value": _opts(_p["year"])},
@@ -159,6 +183,7 @@ for _c in CLASSES:
         {"key": "letter", "name": "字母", "value": _LETTERS},
         {"key": "sort", "name": "排序", "value": _SORTS},
     ]
+    FILTERS[_tid] = _rows
 
 # ===================== 正则 =====================
 # 卡片整块: <a class="...cthumb..." href="/ddvoddetail/N.html" title="X" data-original="IMG">
@@ -377,8 +402,18 @@ class Spider(Spider):
         extend = extend or {}
         ext = {k: v for k, v in extend.items()
                if v not in ("", None, "全部")}
-        url = self._build_show_url(tid, page, ext)
-        self.log("category: %s" % url)
+        # 「类型」筛选项=独立子tid(网站点击即跳该tid的show页), 用它替换 tid
+        # 面板仍用当前 tid 的(子tid页面板与父分类实测完全一致), 故只换 URL 里的 tid
+        real_tid = tid
+        if ext.get("type"):
+            try:
+                cand = str(ext["type"])
+                if cand.isdigit():
+                    real_tid = cand
+            except Exception:
+                pass
+        url = self._build_show_url(real_tid, page, ext)
+        self.log("category: tid=%s -> %s" % (real_tid, url))
         html = self._fetch(url)
         videos = self._extract_videos(html)
         pagecount = self._page_count(html)
@@ -388,7 +423,7 @@ class Spider(Spider):
         total = pagecount * _LIMIT
         try:
             seg = [""] * 12
-            seg[0] = str(tid)
+            seg[0] = str(real_tid)
             for k, idx in (("area", 1), ("sort", 2), ("class", 3), ("lang", 4), ("year", 11)):
                 if ext.get(k):
                     seg[idx] = ext[k]
