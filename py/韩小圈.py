@@ -3,8 +3,10 @@
 韩小圈 jennyhow.com | TVBox Python 爬虫 
 关键:
   - MacCMS 内核 + MXone 自定义路由: 分类 /hxq/{tid}-{page}.html、详情 /hanxiaoquan/{id}.html、播放 /play/{vid}-{sid}-{nid}.html
-  - 网站无筛选面板 -> PY 如实不给筛选 (与网站完全一致)
-  - 数量实时: cap=第1页实抓卡片数, total=(尾页-1)*cap+尾页实抓卡片数, 零写死
+  - 筛选面板(与网站 library-box 逐字一致): 按类型/按时间(2025~2014合辑+more)/时间排序(时间/人气/评分)
+    无筛选走 /hxq/{tid}[-{page}].html; 任一筛选走 search.php?searchtype=5 (带 Cookie 盾, 复用盾破解)
+    「按类型」=真实子tid(网站点击即跳 /hxq/{tid}.html), 用 extend.type 替换 tid
+  - 数量实时: 优先读网页 library-stat「共有N部影片」实时数字; 兜底 cap+尾页算法, 零写死
   - 播放页 var now=m3u8(可能二级 master) -> 自动跟随子列表返回单层可播地址
   - 搜索 /search.php?searchword= 有 idc_search_browser Cookie 盾 -> 盾感知多级重试攻克
   - 简介添加指定前缀
@@ -73,8 +75,23 @@ CLASSES = [
     {"type_id": "4", "type_name": "韩国动漫"},
 ]
 
-# 网站分类页无筛选面板 -> 如实不给筛选 (与网站完全一致)
-FILTERS = {c["type_id"]: [] for c in CLASSES}
+# 网站分类页筛选面板 (逐字抄 library-box 三行, 四个分类面板选项一致)
+# 按类型 -> extend.type (真实子tid, 网站点击跳 /hxq/{tid}.html)
+# 按时间 -> extend.year (search.php?searchtype=5&tid=X&year=YYYY, 含 more)
+# 时间排序 -> extend.order (search.php?searchtype=5&order=time|hit|commend)
+_TYPES = [{"n": c["type_name"], "v": c["type_id"]} for c in CLASSES]
+_YEARS = [{"n": "全部", "v": ""}] + \
+    [{"n": "%d合辑" % y, "v": str(y)} for y in range(2025, 2013, -1)] + \
+    [{"n": "more合辑", "v": "more"}]
+_ORDERS = [{"n": "时间排序", "v": "time"},
+           {"n": "人气排序", "v": "hit"},
+           {"n": "评分排序", "v": "commend"}]
+_FILTER_ROWS = [
+    {"key": "type", "name": "按类型", "value": _TYPES},
+    {"key": "year", "name": "按时间", "value": _YEARS},
+    {"key": "order", "name": "时间排序", "value": _ORDERS},
+]
+FILTERS = {c["type_id"]: _FILTER_ROWS for c in CLASSES}
 
 
 # ===================== 正则 =====================
@@ -100,9 +117,13 @@ _RE_HREF = re.compile(r'href="(/hanxiaoquan/\d+\.html)"', re.I)
 _RE_IMG = re.compile(
     r'<img[^>]*?alt="([^"]*)"[^>]*?(?:data-src|src)="([^"]*)"', re.S | re.I)
 
-# 分页
+# 分页: /hxq/ 分类页 + search.php?searchtype=5 筛选页(相对 ?page=N 链接)
 _RE_PAGE_CUR = re.compile(r'page-current[^>]*>\s*(\d+)\s*<', re.I)
 _RE_PAGE_TAIL = re.compile(r'<a href="/hxq/(?:\d+)-(\d+)\.html"[^>]*title="尾页"', re.I)
+_RE_PAGE_TAIL_SEARCH = re.compile(
+    r'<a href="[^"]*?[?&]page=(\d+)[^"]*"[^>]*title="尾页"', re.I)
+# 网页实时总数: <h2 class="library-stat">...共有<span class="important">2154</span>部影片</h2>
+_RE_STAT = re.compile(r'library-stat[^>]*>([\s\S]*?)</h2>', re.I)
 
 # 详情元信息
 _RE_H1 = re.compile(r'<h1[^>]*class="page-title"[^>]*>([\s\S]*?)</h1>', re.I)
@@ -325,8 +346,9 @@ class Spider(Spider):
         """返回 (pagecount, 每页容量=首页实抓卡片数)"""
         pages = set()
         tail = 1
-        for m in _RE_PAGE_TAIL.finditer(html):
-            tail = max(tail, int(m.group(1)))
+        for pat in (_RE_PAGE_TAIL, _RE_PAGE_TAIL_SEARCH):
+            for m in pat.finditer(html):
+                tail = max(tail, int(m.group(1)))
         cur = 1
         m = _RE_PAGE_CUR.search(html)
         if m:
@@ -334,16 +356,46 @@ class Spider(Spider):
         # 尾页锚点缺失时用所有页码链接兜底 (排除"下一页"隐藏链接不可靠, 尾页锚点为准)
         return max(tail, cur), cur
 
-    def _total_of(self, tid, first_html, first_videos):
-        """数量实时算法: cap=第1页实抓卡片数; total=(尾页-1)*cap+尾页实抓卡片数.
+    def _read_stat_total(self, html):
+        """网页 library-stat「共有N部影片」实时数字 (网站每页都渲染, 零写死)"""
+        m = _RE_STAT.search(html or "")
+        if m:
+            txt = self._clean(m.group(1))
+            mm = re.search(r"(\d[\d,]*)", txt)
+            if mm:
+                return int(mm.group(1).replace(",", ""))
+        return None
+
+    def _build_url(self, tid, page, ext):
+        """无筛选走 /hxq/{tid}[-{page}].html; 有 year/order 走带盾的 search.php?searchtype=5.
+        返回 (url, need_shield)"""
+        year = ext.get("year", "")
+        order = ext.get("order", "")
+        if not year and not order:
+            if page <= 1:
+                return "%s/hxq/%s.html" % (self.site_url, tid), False
+            return "%s/hxq/%s-%d.html" % (self.site_url, tid, page), False
+        params = [("page", str(page)), ("searchtype", "5")]
+        if order:
+            params.append(("order", order))
+        params.append(("tid", str(tid)))
+        if year:
+            params.append(("year", year))
+        return "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params)), True
+
+    def _total_of(self, tid, first_html, first_videos, ext=None, need_shield=False):
+        """数量实时: 优先读网页实时统计行; 兜底 (尾页-1)*cap+尾页实抓零头.
         尾页页码只认 title="尾页" 锚点 (隐藏"下一页"是尾页+1, 网站对超界页钳制返回第1页, 绝不可信)"""
         pagecount, _ = self._page_info(first_html, tid)
         cap = len(first_videos)
+        stat = self._read_stat_total(first_html)
+        if stat is not None:
+            return stat, pagecount, cap
         if pagecount <= 1:
             return len(first_videos), pagecount, cap
-        # 尾页现抓零头
-        tail_url = "%s/hxq/%s-%d.html" % (self.site_url, tid, pagecount)
-        tail_html = self._fetch(tail_url)
+        ext = ext or {}
+        tail_url, tail_shield = self._build_url(tid, pagecount, ext)
+        tail_html = self._fetch_search(tail_url) if tail_shield else self._fetch(tail_url)
         tail_videos = self._extract_videos(tail_html)
         n_tail = len(tail_videos) if tail_videos else cap
         if n_tail > cap:
@@ -364,12 +416,23 @@ class Spider(Spider):
         page = int(pg) if pg else 1
         if page < 1:
             page = 1
-        if page == 1:
-            url = "%s/hxq/%s.html" % (self.site_url, tid)
-        else:
-            url = "%s/hxq/%s-%d.html" % (self.site_url, tid, page)
-        self.log("category: %s" % url)
-        html = self._fetch(url)
+        if isinstance(extend, str):
+            try:
+                extend = json.loads(extend)
+            except Exception:
+                extend = {}
+        extend = extend or {}
+        ext = {k: v for k, v in extend.items()
+               if v not in ("", None, "全部")}
+        # 「按类型」=真实子tid(网站点击即跳 /hxq/{tid}.html), 用它替换 URL 里的 tid
+        real_tid = tid
+        if ext.get("type"):
+            cand = str(ext["type"])
+            if cand.isdigit():
+                real_tid = cand
+        url, need_shield = self._build_url(real_tid, page, ext)
+        self.log("category: tid=%s -> %s" % (real_tid, url))
+        html = self._fetch_search(url) if need_shield else self._fetch(url)
         videos = self._extract_videos(html)
         # 列表卡片副标题 = 网站卡片日期行 module-item-text (与网站一致)
         remarks = {}
@@ -380,19 +443,28 @@ class Spider(Spider):
         for v in videos:
             v["vod_remarks"] = remarks.get(v["vod_id"], "")
 
-        if page == 1:
-            total, pagecount, cap = self._total_of(tid, html, videos)
-            self._cat_cache = (tid, pagecount, cap)
+        cache_key = (str(real_tid), str(ext.get("year", "")), str(ext.get("order", "")))
+        cached = getattr(self, "_cat_cache", None)
+        if cached and cached[0] == cache_key:
+            _, pc_cached, cap_cached = cached
         else:
-            cached = getattr(self, "_cat_cache", None)
-            if cached and cached[0] == tid:
-                pagecount, cap = cached[1], cached[2]
-            else:
-                # 翻页直入: 现抓尾页锚点
-                pagecount, _ = self._page_info(html, tid)
-                cap = 36
+            pc_cached, cap_cached = 1, 0
+        pagecount, _ = self._page_info(html, real_tid)
+        if pagecount < page:
+            pagecount = page
+        cap = len(videos) if page == 1 and videos else (cap_cached or len(videos) or 36)
+        if page == 1:
+            self._cat_cache = (cache_key, pagecount, cap)
+
+        stat = self._read_stat_total(html)
+        if stat is not None:
+            total = stat
+        elif page == 1:
+            total, pagecount, cap = self._total_of(real_tid, html, videos, ext, need_shield)
+        else:
             total = pagecount * cap
-        self.log("category tid=%s pg=%d: %d 条, pagecount=%d" % (tid, page, len(videos), pagecount))
+        self.log("category tid=%s pg=%d: %d 条, pagecount=%d, total=%d, 筛选=%s"
+                 % (real_tid, page, len(videos), pagecount, total, ext))
         return {
             "list": videos, "page": page, "pagecount": pagecount,
             "limit": cap, "total": total,
