@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-TVB云播 viptvb08.com | TVBox Python 爬虫 (V6.3 豆花风格 · BOSS版)
+TVB云播 viptvb08.com | TVBox Python 爬虫 
 关键:
   - 破自定义「滑动验证」盾: 首页拿 session -> 动态JS取 key/value -> md5(charCode+1拼接) 验证放行
   - MacCMS pathinfo 路由 /vod/{type|show|detail|play}/...
@@ -9,13 +9,13 @@ TVB云播 viptvb08.com | TVBox Python 爬虫 (V6.3 豆花风格 · BOSS版)
   - 详情: 线路 h3.title <-> sort-list 剧集按 DOM 配对; 副标题取"更新至.."; 完整简介取隐藏 span.data > span.sketch
   - 播放: player_data.url -> 对应 jx.hktvyb.top parse 接口 -> 解析页 var playUrl 真实 m3u8
   - 简介加指定前缀
+  - 域名自动轮换: 站方数字域名会轮换, 首次抓取逐个破盾探测, 谁通锁谁 (发布页提示"更改网址后数字")
 """
 import re
 import sys
 import json
 import time
 import hashlib
-import traceback
 import urllib.parse
 
 sys.path.append('..')
@@ -61,8 +61,13 @@ except ImportError:
 
 
 HOST = "http://www.viptvb08.com"
-# 地址发布页给三个镜像: www.viptvb08.com(电信) / www.viptvb09.com(全网) / www.hktv02.cc(移动)
+# 地址发布页三个镜像; 全系列数字域名实测均可破盾出卡片(174KB/123卡), 站方数字会轮换
 MIRRORS = ["http://www.viptvb08.com", "http://www.viptvb09.com", "http://www.hktv02.cc"]
+# 自动轮换池: 破盾后逐个验证, 谁通就用谁 (发布页提示"更改网址后数字")
+DOMAIN_POOL = (
+    ["http://www.viptvb%02d.com" % n for n in (8, 9, 6, 7, 5, 4, 3, 2, 1)] +
+    ["http://www.hktv%02d.cc" % n for n in (2, 1)]
+)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 DEFAULT_PIC = HOST + "/template/mytheme/statics/img/load.png"
@@ -185,7 +190,7 @@ LINE_LABEL = {
 class Spider(Spider):
 
     def getName(self):
-        return "TVB云播-诊断V5"
+        return "TVB云播"
 
     def init(self, extend=""):
         try:
@@ -205,7 +210,75 @@ class Spider(Spider):
         # 关键: 真机壳子的 base.spider.fetch 每次请求独立、不保持 cookie,
         # 而本站点盾靠 cookie 放行 -> 必须手动收集并显式带上 cookie
         self._cookies = {}
+        # 域名自动轮换: 站方数字会变, 破盾实测每个域名谁通用谁
+        self._domain_ready = False
+        self._probing = False
         self.log("init: site=%s" % self.site_url)
+
+    def _try_domain(self, url, timeout=8):
+        """测某域名能否破盾并抓到真实列表页 (返回 html 或 "")"""
+        try:
+            self._cookies = {}
+            self._shield_ok = False
+            # 走单域名破盾: 首页 -> 盾JS -> verify -> 首页
+            home = self._break_shield_for(url, timeout)
+            if home and len(home) > 5000 and "滑动验证" not in home:
+                return home
+        except Exception as e:
+            self.log("try domain FAIL %s -> %s" % (url, e))
+        return ""
+
+    def _break_shield_for(self, base, timeout=8):
+        """针对指定域名破盾, 逻辑同 _break_shield 但用传入的 base"""
+        r = self._raw_fetch(base + "/", headers=self._hdr(), timeout=timeout)[0]
+        if not r:
+            return ""
+        if len(r) > 5000:
+            self._shield_ok = True
+            return r
+        m = _RE_SHIELD_JS.search(r)
+        if not m:
+            return r
+        jsurl = m.group(1)
+        if jsurl.startswith("//"):
+            jsurl = "https:" + jsurl
+        elif jsurl.startswith("/"):
+            jsurl = base + jsurl
+        js = self._raw_fetch(jsurl, headers=self._hdr({"Referer": base + "/"}), timeout=timeout)[0]
+        kv = _RE_KV.search(js) if js else None
+        ty = _RE_TYPE.search(js) if js else None
+        pa = _RE_VERIFY_PATH.search(js) if js else None
+        if not (kv and ty and pa):
+            return r
+        joined = "".join(str(ord(ch) + 1) for ch in kv.group(2))
+        val = hashlib.md5(joined.encode("utf-8")).hexdigest()
+        verify = pa.group(1) + "?type=" + ty.group(1) + "&key=" + kv.group(1) + "&value=" + val
+        if verify.startswith("/"):
+            verify = base + verify
+        self._raw_fetch(verify, headers=self._hdr({"Referer": base + "/"}), timeout=timeout)
+        return self._raw_fetch(base + "/", headers=self._hdr(), timeout=timeout)[0]
+
+    def _ensure_domain(self):
+        """首次抓取时探测可用域名: 用户 extend 指定优先, 否则轮换池逐个试"""
+        if self._domain_ready or self._probing:
+            return
+        self._probing = True
+        try:
+            fixed = self.extend.get("site") or ""
+            candidates = ([fixed.rstrip("/")] if fixed else DOMAIN_POOL)
+            for cand in candidates:
+                home = self._try_domain(cand)
+                if home and len(home) > 5000:
+                    self.site_url = cand
+                    self.headers["Referer"] = cand + "/"
+                    self._domain_ready = True
+                    self._shield_ok = True
+                    self.log("域名锁定: %s (home=%d)" % (cand, len(home)))
+                    return
+            self.log("所有域名均不可用, 保持默认 %s" % self.site_url)
+            self._domain_ready = True
+        finally:
+            self._probing = False
 
     def _absorb_cookies(self, r):
         """从响应收集 Set-Cookie (兼容 requests.Response.cookies 与裸 headers)"""
@@ -339,6 +412,8 @@ class Spider(Spider):
 
     def _fetch(self, url, timeout=20, headers=None):
         """带破盾的抓取: 兼容真机字符串返回, 遇盾页/网络抖动则重试"""
+        if not self._domain_ready:
+            self._ensure_domain()
         if not self._shield_ok:
             self._break_shield()
         last_err = None
@@ -473,132 +548,60 @@ class Spider(Spider):
             parts.append("/page/%d" % page)
         return base + "".join(parts) + ".html"
 
-    # -------- 诊断卡片: 把真机内部状态画成卡片显示 --------
-    def _diag_card(self, idx, line):
-        t = str(line)
-        # 完整文本编码进 vod_id, detailContent 解码即可, 不依赖实例状态
-        token = "DIAG::" + urllib.parse.quote(t[:600])
-        return {
-            "vod_id": token,
-            "vod_name": "%s 【%02d】" % (t[:95], idx),
-            "vod_pic": DEFAULT_PIC,
-            "vod_remarks": "诊断",
-            "vod_content": t,
-        }
-
     def categoryContent(self, tid, pg, filter, extend):
-        diag = []
-
-        def rec(k, v):
-            line = "%s = %s" % (k, str(v)[:220])
-            diag.append(line.replace("\n", " ").replace("\r", " "))
-
-        videos = []
-        page = 1
-        pagecount = 1
-        total = 0
-        try:
-            # 网络层优先: 结论前置到标题最开头 (壳子会截断尾部, 故 OK/ERR 必须放最前)
-            for m in MIRRORS:
-                host = m.split("//")[-1]
-                short = host.replace("www.", "").replace(".com", "").replace(".cc", "")
-                try:
-                    rm = self.fetch(m + "/")
-                    sc = str(rm)
-                    if hasattr(rm, "text"):
-                        sc = str(getattr(rm, "text", "") or "")
-                    diag.append("OK  %s len=%d" % (short, len(sc)))
-                except Exception as em:
-                    diag.append("ERR %s %s" % (short, type(em).__name__))
-            rec("DIAG", "tid=%r" % tid)
-            rec("extend", "%r" % (extend,))
-
-            # 裸调 fetch 测契约
+        page = int(pg) if pg else 1
+        if isinstance(extend, str):
             try:
-                rr = self.fetch(self.site_url + "/")
-                rec("bare.type", type(rr).__name__)
-                rec("bare.hasText", hasattr(rr, "text"))
-                rec("bare.hasContent", hasattr(rr, "content"))
-                rec("bare.len", len(rr) if hasattr(rr, "__len__") else "?")
-            except Exception as e:
-                rec("bare.ERR", "%s: %s" % (type(e).__name__, str(e)[:150]))
-            # 带 kwargs 测签名
+                extend = json.loads(extend)
+            except Exception:
+                extend = {}
+        extend = extend or {}
+        for k in list(extend.keys()):
+            if extend[k] in ("", None, "全部"):
+                del extend[k]
+
+        url = self._build_show_url(tid, page, extend)
+        self.log("category: %s" % url)
+        html = self._fetch(url)
+        videos = self._extract_videos(html)
+
+        # 实时尾页: 从当前页 HTML 找尾页; 找不到再抓无筛选分类页
+        tails = [int(x) for x in re.findall(r'/vod/(?:type|show)/[^\s"<>]*?/page/(\d+)\.html', html)]
+        if not tails:
+            for t in re.findall(r'/page/(\d+)\.html', html):
+                tails.append(int(t))
+        is_filtered = any(extend.get(k) for k in ("class", "area", "year", "by"))
+        if tails:
+            pagecount = max(tails)
+        elif not is_filtered:
+            pagecount, _ = self._tail_info(tid)
+        else:
+            # 筛选页尾页路由不同: 若有列表则至少1页, total 用条数兜底
+            pagecount = page
+        if page > pagecount:
+            pagecount = page
+
+        # 实时总数: (尾页-1)*48 + 尾页实际条数; 仅在第1页且无筛选时精算
+        total = pagecount * 48
+        if is_filtered:
+            total = pagecount * len(videos) if videos else 0
+        if page == 1 and not any(extend.get(k) for k in ("class", "area", "year", "by")):
             try:
-                rr2 = self.fetch(self.site_url + "/", headers=self.headers, timeout=8)
-                rec("kw.type", type(rr2).__name__)
-            except TypeError as e:
-                rec("kw.TYPEERR", str(e)[:150])
-            except Exception as e:
-                rec("kw.ERR", "%s: %s" % (type(e).__name__, str(e)[:150]))
-
-            rec("shield_ok", self._shield_ok)
-            rec("cookies", self._cookies)
-
-            page = int(pg) if pg else 1
-            if isinstance(extend, str):
-                try:
-                    extend = json.loads(extend)
-                except Exception:
-                    extend = {}
-            extend = extend or {}
-            for k in list(extend.keys()):
-                if extend[k] in ("", None, "全部"):
-                    del extend[k]
-
-            url = self._build_show_url(tid, page, extend)
-            rec("url", url)
-            self.log("category: %s" % url)
-            html = self._fetch(url)
-            rec("html.len", len(html or ""))
-            rec("html.shield", "滑动验证" in (html or ""))
-            rec("html.vodlist", "myui-vodlist" in (html or ""))
-            rec("html.head", (html or "")[:160])
-            videos = self._extract_videos(html)
-            rec("videos", len(videos))
-
-            tails = [int(x) for x in re.findall(r'/vod/(?:type|show)/[^\s"<>]*?/page/(\d+)\.html', html)]
-            if not tails:
-                for t in re.findall(r'/page/(\d+)\.html', html):
-                    tails.append(int(t))
-            is_filtered = any(extend.get(k) for k in ("class", "area", "year", "by"))
-            if tails:
-                pagecount = max(tails)
-            elif not is_filtered:
-                pagecount, _ = self._tail_info(tid)
-            else:
-                pagecount = page
-            if page > pagecount:
-                pagecount = page
-
-            total = pagecount * 48
-            if is_filtered:
-                total = pagecount * len(videos) if videos else 0
-            if page == 1 and not is_filtered:
-                try:
-                    tail_url = "%s/vod/type/id/%s/page/%d.html" % (self.site_url, tid, pagecount)
-                    tail_html = self._fetch(tail_url)
-                    cnt = 0
-                    for ul in _RE_VODLIST.finditer(tail_html or ""):
-                        c = len(list(_RE_THUMB_A.finditer(ul.group(1))))
-                        cnt = max(cnt, c)
-                    if cnt > 0:
-                        total = (pagecount - 1) * 48 + cnt
-                except Exception:
-                    pass
-            rec("pagecount/total", "%d/%d" % (pagecount, total))
-            self.log("  tid=%s page=%d videos=%d pagecount=%d total=%d" %
-                     (tid, page, len(videos), pagecount, total))
-        except Exception as e:
-            rec("EXC", "%s: %s" % (type(e).__name__, str(e)[:200]))
-            try:
-                rec("TRACEBACK", traceback.format_exc()[-400:])
+                tail_url = "%s/vod/type/id/%s/page/%d.html" % (self.site_url, tid, pagecount)
+                tail_html = self._fetch(tail_url)
+                cnt = 0
+                for ul in _RE_VODLIST.finditer(tail_html or ""):
+                    c = len(list(_RE_THUMB_A.finditer(ul.group(1))))
+                    cnt = max(cnt, c)
+                if cnt > 0:
+                    total = (pagecount - 1) * 48 + cnt
             except Exception:
                 pass
 
-        rec("DONE", "截图发我")
-        diag_cards = [self._diag_card(i, line) for i, line in enumerate(diag)]
+        self.log("  tid=%s page=%d videos=%d pagecount=%d total=%d" %
+                 (tid, page, len(videos), pagecount, total))
         return {
-            "list": diag_cards + videos, "page": page, "pagecount": pagecount,
+            "list": videos, "page": page, "pagecount": pagecount,
             "limit": 48, "total": total,
         }
 
@@ -618,25 +621,6 @@ class Spider(Spider):
         if not ids:
             return {"list": []}
         vod_id = str(ids[0])
-        # 诊断卡片: 直接从 id 解码完整文本, 不联网不依赖实例状态
-        if vod_id.startswith("DIAG::"):
-            try:
-                full = urllib.parse.unquote(vod_id[len("DIAG::"):])
-            except Exception:
-                full = vod_id
-            # 完整文本顶到标题, 详情页一眼可见, 无需点简介
-            title = "诊断:" + full[:180].replace("\n", " ")
-            return {"list": [{
-                "vod_id": vod_id,
-                "vod_name": title,
-                "vod_pic": DEFAULT_PIC,
-                "vod_remarks": "诊断",
-                "vod_content": full,
-                "vod_actor": "",
-                "vod_director": "",
-                "vod_play_from": "诊断",
-                "vod_play_url": "诊断$" + self.site_url + "/",
-            }]}
         url = vod_id if vod_id.startswith("http") else self._fix_url(vod_id)
         html = self._fetch(url)
         if not html:
