@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-TVB云播 viptvb08.com | TVBox Python 爬虫 
+TVB云播 viptvb08.com | TVBox Python 爬虫
 关键:
   - 破自定义「滑动验证」盾: 首页拿 session -> 动态JS取 key/value -> md5(charCode+1拼接) 验证放行
   - MacCMS pathinfo 路由 /vod/{type|show|detail|play}/...
@@ -15,6 +15,7 @@ import sys
 import json
 import time
 import hashlib
+import traceback
 import urllib.parse
 
 sys.path.append('..')
@@ -184,7 +185,7 @@ LINE_LABEL = {
 class Spider(Spider):
 
     def getName(self):
-        return "TVB云播"
+        return "TVB云播-诊断V3"
 
     def init(self, extend=""):
         try:
@@ -201,18 +202,109 @@ class Spider(Spider):
         }
         self._play_cache = {}
         self._shield_ok = False
+        # 关键: 真机壳子的 base.spider.fetch 每次请求独立、不保持 cookie,
+        # 而本站点盾靠 cookie 放行 -> 必须手动收集并显式带上 cookie
+        self._cookies = {}
         self.log("init: site=%s" % self.site_url)
 
-    # -------- 破滑动验证盾 --------
-    def _break_shield(self):
-        """访问首页 -> 遇盾则解析动态JS -> md5(charCode+1) -> 验证接口放行"""
+    def _absorb_cookies(self, r):
+        """从响应收集 Set-Cookie (兼容 requests.Response.cookies 与裸 headers)"""
+        if r is None:
+            return
         try:
-            r = self.fetch(self.site_url + "/", headers=self.headers, timeout=20)
-            txt = r.text if hasattr(r, "text") else ""
-            if r.status_code == 200 and len(txt) > 5000:
+            jar = getattr(r, "cookies", None)
+            if jar is not None:
+                for c in jar:
+                    n = getattr(c, "name", None)
+                    v = getattr(c, "value", None)
+                    if n and v is not None:
+                        self._cookies[n] = v
+        except Exception:
+            pass
+        try:
+            hdrs = getattr(r, "headers", None)
+            if hdrs is not None:
+                sc = hdrs.get("Set-Cookie") or hdrs.get("set-cookie") or ""
+                if sc:
+                    skip = {"expires", "max-age", "path", "domain", "secure",
+                            "httponly", "samesite", "priority"}
+                    for m in re.finditer(r"(?:^|,)\s*([^=;,\s]+)=([^;,]+)", sc):
+                        k, v = m.group(1).strip(), m.group(2).strip()
+                        if k.lower() not in skip:
+                            self._cookies[k] = v
+        except Exception:
+            pass
+
+    def _hdr(self, extra=None):
+        """构造请求头, 显式携带已收集的放行 cookie"""
+        h = dict(self.headers)
+        if self._cookies:
+            h["Cookie"] = "; ".join("%s=%s" % (k, v) for k, v in self._cookies.items())
+        if extra:
+            h.update(extra)
+        return h
+
+    # -------- 真机 fetch 契约适配 (照搬已盖章 jennyhow/ddys24 的健壮封装) --------
+    def _raw_fetch(self, url, headers=None, timeout=20):
+        """兼容三种返回: Response / 字符串 / bytes; 签名不兼容则去掉 kwargs 重试.
+
+        真机壳子的 base.spider.fetch 返回的是字符串(HTML), 不是 requests.Response,
+        且部分壳子不接受 headers/timeout 关键字参数 -> 这里统一兜底。
+        """
+        h = headers or self.headers
+        try:
+            rsp = self.fetch(url, headers=h, timeout=timeout)
+        except TypeError:
+            # 壳子 fetch 签名不收 headers/timeout: 裸调重试
+            try:
+                rsp = self.fetch(url)
+            except Exception as e:
+                self.log("fetch(no-kw) FAIL %s -> %s" % (url[:60], e))
+                return "", None
+        except Exception as e:
+            self.log("fetch FAIL %s -> %s" % (url[:60], e))
+            return "", None
+        if rsp is None:
+            return "", None
+        if hasattr(rsp, "text"):
+            text = rsp.text or ""
+        elif hasattr(rsp, "content"):
+            try:
+                text = rsp.content.decode("utf-8", "ignore")
+            except Exception:
+                text = str(rsp)
+        else:
+            # 字符串返回: 这是真机最常见的情况
+            text = str(rsp)
+        return text, rsp
+
+    # -------- 破滑动验证盾 --------
+    def _safe_fetch(self, url, headers=None, timeout=20):
+        """fetch 容错: 兼容字符串返回, 收集 cookie, 源站 RST 重试"""
+        last = None
+        for i in range(3):
+            txt, rsp = self._raw_fetch(url, headers=headers, timeout=timeout)
+            if rsp is not None:
+                self._absorb_cookies(rsp)
+            if txt:
+                return txt
+            last = "empty response"
+        if last:
+            self.log("safe_fetch fail %s -> %s" % (url[:60], last))
+        return ""
+
+    def _break_shield(self):
+        """访问首页 -> 遇盾则解析动态JS -> md5(charCode+1) -> 验证接口放行
+        全链路字符串契约: 真机 fetch 返回 HTML 字符串, 没有 .text/.status_code
+        """
+        try:
+            txt = self._safe_fetch(self.site_url + "/", headers=self._hdr(), timeout=20)
+            if not txt:
+                return ""
+            if len(txt) > 5000:
                 self._shield_ok = True
                 return txt
-            m = _RE_SHIELD_JS.search(txt or "")
+            m = _RE_SHIELD_JS.search(txt)
             if not m:
                 return txt
             jsurl = m.group(1)
@@ -220,8 +312,9 @@ class Spider(Spider):
                 jsurl = "https:" + jsurl
             elif jsurl.startswith("/"):
                 jsurl = self.site_url + jsurl
-            rj = self.fetch(jsurl, headers=dict(self.headers, Referer=self.site_url + "/"), timeout=20)
-            js = rj.text if hasattr(rj, "text") else ""
+            js = self._safe_fetch(jsurl, headers=self._hdr({"Referer": self.site_url + "/"}), timeout=20)
+            if not js:
+                return txt
             kv = _RE_KV.search(js)
             ty = _RE_TYPE.search(js)
             pa = _RE_VERIFY_PATH.search(js)
@@ -234,34 +327,45 @@ class Spider(Spider):
                       "&key=" + kv.group(1) + "&value=" + value)
             if verify.startswith("/"):
                 verify = self.site_url + verify
-            self.fetch(verify, headers=dict(self.headers, Referer=self.site_url + "/"), timeout=20)
-            r2 = self.fetch(self.site_url + "/", headers=self.headers, timeout=20)
-            self._shield_ok = True
-            self.log("滑动验证已通过")
-            return r2.text if hasattr(r2, "text") else ""
+            self._safe_fetch(verify, headers=self._hdr({"Referer": self.site_url + "/"}), timeout=20)
+            r2 = self._safe_fetch(self.site_url + "/", headers=self._hdr(), timeout=20)
+            if r2 and (len(r2) > 5000 or len(self._cookies) >= 2):
+                self._shield_ok = True
+                self.log("滑动验证已通过 (cookie: %d)" % len(self._cookies))
+            return r2 or ""
         except Exception as e:
             self.log("破盾失败: %s" % e)
             return ""
 
     def _fetch(self, url, timeout=20, headers=None):
-        """带破盾的抓取: 首次先过盾, 若返回盾页则重新破盾重试"""
-        h = dict(self.headers)
-        if headers:
-            h.update(headers)
+        """带破盾的抓取: 兼容真机字符串返回, 遇盾页/网络抖动则重试"""
         if not self._shield_ok:
             self._break_shield()
-        try:
-            r = self.fetch(url, headers=h, timeout=timeout)
-            text = r.text if hasattr(r, "text") else ""
-            if "滑动验证" in text and len(text) < 2000:
-                self._shield_ok = False
-                self._break_shield()
-                r = self.fetch(url, headers=h, timeout=timeout)
-                text = r.text if hasattr(r, "text") else ""
-            return text
-        except Exception as e:
-            self.log("fetch FAIL %s -> %s" % (url, e))
-            return ""
+        last_err = None
+        for attempt in range(3):
+            h = self._hdr(headers)
+            try:
+                text, rsp = self._raw_fetch(url, headers=h, timeout=timeout)
+                if rsp is not None:
+                    self._absorb_cookies(rsp)
+                if "滑动验证" in text and len(text) < 2000:
+                    self._shield_ok = False
+                    self._break_shield()
+                    continue
+                if text:
+                    return text
+                last_err = "empty response"
+            except Exception as e:
+                last_err = e
+                self.log("fetch retry %d %s -> %s" % (attempt + 1, url[:60], e))
+                # 连接被重置时重新过盾, 确保 cookie 仍然有效
+                try:
+                    self._break_shield()
+                except Exception:
+                    pass
+        if last_err:
+            self.log("fetch FAIL %s -> %s" % (url, last_err))
+        return ""
 
     def _fix_url(self, url):
         if not url:
@@ -336,8 +440,19 @@ class Spider(Spider):
         return last, url
 
     def _build_show_url(self, tid, page, extend):
-        """按 MacCMS pathinfo 拼筛选路由 (参数后置避盾)"""
+        """按 MacCMS pathinfo 拼路由 (参数后置避盾)
+
+        关键修复: 无筛选时真实分类页是 /vod/type/id/{tid}.html,
+        而 /vod/show/id/{tid}.html 在本站返回 nginx 404 -> 真机空列表。
+        之前本地验证只测了 type 路由, 没测真机实际走的 show 路由, 故漏掉。
+        """
         base = self.site_url
+        has_filter = any(extend.get(k) for k in ("class", "area", "year", "by"))
+        if not has_filter:
+            url = "%s/vod/type/id/%s" % (base, tid)
+            if page and page > 1:
+                url += "/page/%d" % page
+            return url + ".html"
         parts = ["/vod/show"]
         ext = {}
         for k in ("class", "area"):
@@ -358,60 +473,119 @@ class Spider(Spider):
             parts.append("/page/%d" % page)
         return base + "".join(parts) + ".html"
 
+    # -------- 诊断卡片: 把真机内部状态画成卡片显示 --------
+    def _diag_card(self, idx, line):
+        t = str(line)
+        return {
+            "vod_id": "diag_%s_%d" % (self.site_url, idx),
+            "vod_name": "【%02d】%s" % (idx, t[:110]),
+            "vod_pic": DEFAULT_PIC,
+            "vod_remarks": "诊断",
+            "vod_content": t,
+        }
+
     def categoryContent(self, tid, pg, filter, extend):
-        page = int(pg) if pg else 1
-        if isinstance(extend, str):
+        diag = []
+
+        def rec(k, v):
+            line = "%s = %s" % (k, str(v)[:220])
+            diag.append(line.replace("\n", " ").replace("\r", " "))
+
+        videos = []
+        page = 1
+        pagecount = 1
+        total = 0
+        try:
+            rec("DIAG", "V3 tid=%r pg=%r filter=%r" % (tid, pg, filter))
+            rec("extend", "%r" % (extend,))
+            rec("fetch_obj", repr(getattr(self, "fetch", None))[:100])
+
+            # 裸调 fetch 测契约
             try:
-                extend = json.loads(extend)
-            except Exception:
-                extend = {}
-        extend = extend or {}
-        for k in list(extend.keys()):
-            if extend[k] in ("", None, "全部"):
-                del extend[k]
-
-        url = self._build_show_url(tid, page, extend)
-        self.log("category: %s" % url)
-        html = self._fetch(url)
-        videos = self._extract_videos(html)
-
-        # 实时尾页: 从当前页 HTML 找尾页; 找不到再抓无筛选分类页
-        tails = [int(x) for x in re.findall(r'/vod/(?:type|show)/[^\s"<>]*?/page/(\d+)\.html', html)]
-        if not tails:
-            for t in re.findall(r'/page/(\d+)\.html', html):
-                tails.append(int(t))
-        is_filtered = any(extend.get(k) for k in ("class", "area", "year", "by"))
-        if tails:
-            pagecount = max(tails)
-        elif not is_filtered:
-            pagecount, _ = self._tail_info(tid)
-        else:
-            # 筛选页尾页路由不同: 若有列表则至少1页, total 用条数兜底
-            pagecount = page
-        if page > pagecount:
-            pagecount = page
-
-        # 实时总数: (尾页-1)*48 + 尾页实际条数; 仅在第1页且无筛选时精算
-        total = pagecount * 48
-        if is_filtered:
-            total = pagecount * len(videos) if videos else 0
-        if page == 1 and not any(extend.get(k) for k in ("class", "area", "year", "by")):
+                rr = self.fetch(self.site_url + "/")
+                rec("bare.type", type(rr).__name__)
+                rec("bare.hasText", hasattr(rr, "text"))
+                rec("bare.hasContent", hasattr(rr, "content"))
+                rec("bare.len", len(rr) if hasattr(rr, "__len__") else "?")
+            except Exception as e:
+                rec("bare.ERR", "%s: %s" % (type(e).__name__, str(e)[:150]))
+            # 带 kwargs 测签名
             try:
-                tail_url = "%s/vod/type/id/%s/page/%d.html" % (self.site_url, tid, pagecount)
-                tail_html = self._fetch(tail_url)
-                cnt = 0
-                for ul in _RE_VODLIST.finditer(tail_html or ""):
-                    c = len(list(_RE_THUMB_A.finditer(ul.group(1))))
-                    cnt = max(cnt, c)
-                if cnt > 0:
-                    total = (pagecount - 1) * 48 + cnt
+                rr2 = self.fetch(self.site_url + "/", headers=self.headers, timeout=8)
+                rec("kw.type", type(rr2).__name__)
+            except TypeError as e:
+                rec("kw.TYPEERR", str(e)[:150])
+            except Exception as e:
+                rec("kw.ERR", "%s: %s" % (type(e).__name__, str(e)[:150]))
+
+            rec("shield_ok", self._shield_ok)
+            rec("cookies", self._cookies)
+
+            page = int(pg) if pg else 1
+            if isinstance(extend, str):
+                try:
+                    extend = json.loads(extend)
+                except Exception:
+                    extend = {}
+            extend = extend or {}
+            for k in list(extend.keys()):
+                if extend[k] in ("", None, "全部"):
+                    del extend[k]
+
+            url = self._build_show_url(tid, page, extend)
+            rec("url", url)
+            self.log("category: %s" % url)
+            html = self._fetch(url)
+            rec("html.len", len(html or ""))
+            rec("html.shield", "滑动验证" in (html or ""))
+            rec("html.vodlist", "myui-vodlist" in (html or ""))
+            rec("html.head", (html or "")[:160])
+            videos = self._extract_videos(html)
+            rec("videos", len(videos))
+
+            tails = [int(x) for x in re.findall(r'/vod/(?:type|show)/[^\s"<>]*?/page/(\d+)\.html', html)]
+            if not tails:
+                for t in re.findall(r'/page/(\d+)\.html', html):
+                    tails.append(int(t))
+            is_filtered = any(extend.get(k) for k in ("class", "area", "year", "by"))
+            if tails:
+                pagecount = max(tails)
+            elif not is_filtered:
+                pagecount, _ = self._tail_info(tid)
+            else:
+                pagecount = page
+            if page > pagecount:
+                pagecount = page
+
+            total = pagecount * 48
+            if is_filtered:
+                total = pagecount * len(videos) if videos else 0
+            if page == 1 and not is_filtered:
+                try:
+                    tail_url = "%s/vod/type/id/%s/page/%d.html" % (self.site_url, tid, pagecount)
+                    tail_html = self._fetch(tail_url)
+                    cnt = 0
+                    for ul in _RE_VODLIST.finditer(tail_html or ""):
+                        c = len(list(_RE_THUMB_A.finditer(ul.group(1))))
+                        cnt = max(cnt, c)
+                    if cnt > 0:
+                        total = (pagecount - 1) * 48 + cnt
+                except Exception:
+                    pass
+            rec("pagecount/total", "%d/%d" % (pagecount, total))
+            self.log("  tid=%s page=%d videos=%d pagecount=%d total=%d" %
+                     (tid, page, len(videos), pagecount, total))
+        except Exception as e:
+            rec("EXC", "%s: %s" % (type(e).__name__, str(e)[:200]))
+            try:
+                rec("TRACEBACK", traceback.format_exc()[-400:])
             except Exception:
                 pass
 
-        self.log("  tid=%s page=%d videos=%d pagecount=%d total=%d" %
-                 (tid, page, len(videos), pagecount, total))
+        rec("DONE", "截图发我")
+        diag_cards = [self._diag_card(i, line) for i, line in enumerate(diag)]
         return {
-            "list": videos, "page": page, "pagecount": pagecount,
+            "list": diag_cards + videos, "page": page, "pagecount": pagecount,
             "limit": 48, "total": total,
         }
 
@@ -553,11 +727,12 @@ class Spider(Spider):
             vm = _RE_PLAYURL.search(jhtml or "")
             if vm:
                 real = vm.group(1).replace("\\u0026", "&").replace("\\/", "/")
-                # 只接受解析出的真实 http 地址; 若是 qsvip- 等加密令牌(浏览器JS专解),
-                # 交给壳子嗅探, 不返回非法 url
+                # 只接受解析出的真实 http 地址。qsvip- 等加密令牌经真实浏览器抓包实测:
+                # 解析服务器并未解出地址, 浏览器把令牌当相对URL请求返回404(网站自身也播不了),
+                # 属源站线路失效, 交壳子嗅探, 不返回非法 url
                 if real.startswith("http"):
                     return self._play_res(play_page, real, "https://jx.hktvyb.top/", now)
-                self.log("  加密令牌(需浏览器JS解码), 交壳子嗅探: %s" % real[:40])
+                self.log("  加密令牌(源站未解出/浏览器实测404), 交壳子嗅探: %s" % real[:40])
         # 兜底: 交给壳子嗅探
         res = {"parse": 1, "playUrl": "", "url": play_page,
                "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
@@ -586,9 +761,15 @@ class Spider(Spider):
                 return [200, "image/jpeg", b"", ""]
             url = urllib.parse.unquote(url) if "%" in url else url
             url = self._fix_url(url)
-            rsp = self.fetch(url, headers={"User-Agent": UA, "Referer": self.site_url + "/"}, timeout=15)
-            content = rsp.content
-            ctype = rsp.headers.get("Content-Type", "image/jpeg")
+            text, rsp = self._raw_fetch(url, headers={"User-Agent": UA, "Referer": self.site_url + "/"}, timeout=15)
+            if rsp is not None and hasattr(rsp, "content"):
+                content = rsp.content
+                ctype = (rsp.headers.get("Content-Type", "image/jpeg")
+                         if hasattr(rsp, "headers") else "image/jpeg")
+            else:
+                # 真机字符串返回: 图片已是二进制则由壳子处理, 这里回退编码
+                content = text.encode("utf-8", "ignore") if text else b""
+                ctype = "image/jpeg"
             if not ctype.startswith("image/"):
                 ctype = "image/jpeg"
             return [200, ctype, content, ""]
