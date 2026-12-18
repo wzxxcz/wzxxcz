@@ -624,16 +624,18 @@ class Spider(Spider):
                 full = urllib.parse.unquote(vod_id[len("DIAG::"):])
             except Exception:
                 full = vod_id
+            # 完整文本顶到标题, 详情页一眼可见, 无需点简介
+            title = "诊断:" + full[:180].replace("\n", " ")
             return {"list": [{
                 "vod_id": vod_id,
-                "vod_name": "诊断详情",
+                "vod_name": title,
                 "vod_pic": DEFAULT_PIC,
                 "vod_remarks": "诊断",
                 "vod_content": full,
                 "vod_actor": "",
                 "vod_director": "",
                 "vod_play_from": "诊断",
-                "vod_play_url": "说明$" + full[:200],
+                "vod_play_url": "诊断$" + self.site_url + "/",
             }]}
         url = vod_id if vod_id.startswith("http") else self._fix_url(vod_id)
         html = self._fetch(url)
