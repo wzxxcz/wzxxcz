@@ -1290,12 +1290,6 @@
             "api": "./py/华数TV.py"
         },
         {
-            "key": "TVB云播",
-            "name": "☁️TVB云播",
-            "type": 3,
-            "api": "./py/TVB云播.py"
-        },
-        {
             "key": "韩国电影网",
             "name": "🍊韩国电影网",
             "type": 3,
