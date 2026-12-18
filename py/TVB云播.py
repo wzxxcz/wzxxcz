@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-TVB云播 viptvb08.com | TVBox Python 爬虫
+TVB云播 viptvb08.com | TVBox Python 爬虫 
 关键:
   - 破自定义「滑动验证」盾: 首页拿 session -> 动态JS取 key/value -> md5(charCode+1拼接) 验证放行
   - MacCMS pathinfo 路由 /vod/{type|show|detail|play}/...
@@ -185,7 +185,7 @@ LINE_LABEL = {
 class Spider(Spider):
 
     def getName(self):
-        return "TVB云播-诊断V3"
+        return "TVB云播-诊断V5"
 
     def init(self, extend=""):
         try:
@@ -476,8 +476,10 @@ class Spider(Spider):
     # -------- 诊断卡片: 把真机内部状态画成卡片显示 --------
     def _diag_card(self, idx, line):
         t = str(line)
+        # 完整文本编码进 vod_id, detailContent 解码即可, 不依赖实例状态
+        token = "DIAG::" + urllib.parse.quote(t[:600])
         return {
-            "vod_id": "diag_%s_%d" % (self.site_url, idx),
+            "vod_id": token,
             "vod_name": "【%02d】%s" % (idx, t[:110]),
             "vod_pic": DEFAULT_PIC,
             "vod_remarks": "诊断",
@@ -496,7 +498,18 @@ class Spider(Spider):
         pagecount = 1
         total = 0
         try:
-            rec("DIAG", "V3 tid=%r pg=%r filter=%r" % (tid, pg, filter))
+            rec("DIAG", "V3 tid=%r pg=%r" % (tid, pg))
+            # 网络层优先: 三域名逐个裸测, 结果顶到第一屏
+            for m in MIRRORS:
+                host = m.split("//")[-1]
+                try:
+                    rm = self.fetch(m + "/")
+                    sc = str(rm)
+                    if hasattr(rm, "text"):
+                        sc = str(getattr(rm, "text", "") or "")
+                    rec(host, "OK type=%s len=%d" % (type(rm).__name__, len(sc)))
+                except Exception as em:
+                    rec(host, "ERR %s %s" % (type(em).__name__, str(em)[:60]))
             rec("extend", "%r" % (extend,))
             rec("fetch_obj", repr(getattr(self, "fetch", None))[:100])
 
@@ -605,6 +618,23 @@ class Spider(Spider):
         if not ids:
             return {"list": []}
         vod_id = str(ids[0])
+        # 诊断卡片: 直接从 id 解码完整文本, 不联网不依赖实例状态
+        if vod_id.startswith("DIAG::"):
+            try:
+                full = urllib.parse.unquote(vod_id[len("DIAG::"):])
+            except Exception:
+                full = vod_id
+            return {"list": [{
+                "vod_id": vod_id,
+                "vod_name": "诊断详情",
+                "vod_pic": DEFAULT_PIC,
+                "vod_remarks": "诊断",
+                "vod_content": full,
+                "vod_actor": "",
+                "vod_director": "",
+                "vod_play_from": "诊断",
+                "vod_play_url": "说明$" + full[:200],
+            }]}
         url = vod_id if vod_id.startswith("http") else self._fix_url(vod_id)
         html = self._fetch(url)
         if not html:
