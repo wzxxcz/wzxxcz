@@ -134,6 +134,13 @@ _RE_PIC_TEXT = re.compile(r'pic-text[^>]*>([^<]+)</span>', re.I)
 # 详情: 标题 / 状态 / 导演 / 主演 / 简介(完整优先) / 封面
 _RE_H1 = re.compile(r'<h1[^>]*class="[^"]*title[^"]*"[^>]*>([\s\S]*?)</h1>', re.I)
 _RE_STATUS = re.compile(r'状态：</span>\s*<span[^>]*>([^<]+)</span>', re.I)
+# 元信息: <span class="data2">标签：</span>值  (值可能是纯文本或 <a>)
+_RE_META_TEXT = lambda label: re.compile(
+    label + r'：</span>\s*(?:<[^>]*>)?\s*([^<]+)', re.I)
+_RE_YEAR = _RE_META_TEXT('年份')
+_RE_TYPE = _RE_META_TEXT('类型')
+_RE_AREA = _RE_META_TEXT('国家')
+_RE_UPDATE = _RE_META_TEXT('更新')
 _RE_DIRECTOR = re.compile(r'导演：</span>\s*<a[^>]*>([^<]*)</a>', re.I)
 _RE_ACTOR = re.compile(r'主演：</span>\s*<span[^>]*class="[^"]*data5[^"]*"[^>]*>([\s\S]*?)</span>', re.I)
 _RE_CONTENT_FULL = re.compile(r'<span class="detail-content"[^>]*>([\s\S]*?)</span>', re.I)
@@ -464,6 +471,18 @@ class Spider(Spider):
         except Exception:
             pass
 
+        # 元信息(与网站详情逐字段一致): 年份/类型/国家/更新
+        def _meta(rx):
+            try:
+                m = rx.search(html)
+                return self._clean(m.group(1)) if m else ""
+            except Exception:
+                return ""
+        year = _meta(_RE_YEAR)
+        vod_type = _meta(_RE_TYPE)
+        area = _meta(_RE_AREA)
+        update = _meta(_RE_UPDATE)
+
         # 线路 + 剧集 (按页面 h4 原序)
         groups = []   # [(线路名, [(集名, playhref), ...]), ...]
         try:
@@ -484,6 +503,8 @@ class Spider(Spider):
                 "vod_id": vod_id, "vod_name": name, "vod_pic": pic,
                 "vod_content": content, "vod_actor": actor,
                 "vod_director": director,
+                "vod_sub": status, "vod_year": year, "vod_area": area,
+                "vod_type": vod_type, "vod_class": vod_type,
                 "vod_remarks": status or "暂无播放线路",
                 "vod_play_from": "", "vod_play_url": "",
             }]}
@@ -500,6 +521,11 @@ class Spider(Spider):
             "vod_content": content,
             "vod_actor": actor,
             "vod_director": director,
+            "vod_sub": status,
+            "vod_year": year,
+            "vod_area": area,
+            "vod_type": vod_type,
+            "vod_class": vod_type,
             "vod_remarks": status or ("%d条线路" % len(groups)),
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url":  "$$$".join(play_url),
