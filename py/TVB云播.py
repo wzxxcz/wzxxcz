@@ -10,6 +10,7 @@ TVB云播 viptvb08.com | TVBox Python 爬虫
   - 播放: player_data.url -> 对应 jx.hktvyb.top parse 接口 -> 解析页 var playUrl 真实 m3u8
   - 简介加指定前缀
   - 域名自动轮换: 站方数字域名会轮换, 首次抓取逐个破盾探测, 谁通锁谁 (发布页提示"更改网址后数字")
+  - 首页基线对照(X1): 裸 fetch 公共站 + 本域名, OK/ERR+耗时+异常类型前置标题, 一屏定位真机网络层
 """
 import re
 import sys
@@ -190,7 +191,7 @@ LINE_LABEL = {
 class Spider(Spider):
 
     def getName(self):
-        return "TVB云播"
+        return "TVB云播-基线X1"
 
     def init(self, extend=""):
         try:
@@ -502,8 +503,47 @@ class Spider(Spider):
         return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
-        html = self._fetch(self.site_url + "/")
-        return {"list": self._extract_videos(html)}
+        """首页基线对照: 一屏分清"真机fetch整体失效"还是"只封了这家站".
+        每个探测都是裸 self.fetch, 不经破盾, 标题开头就是 OK/ERR, 壳子截不断.
+        """
+        cards = []
+
+        def mk(label, url, kw=None):
+            t0 = time.time()
+            try:
+                rsp = self.fetch(url) if kw is None else self.fetch(url, **kw)
+                cost = int((time.time() - t0) * 1000)
+                if hasattr(rsp, "text"):
+                    sc = str(getattr(rsp, "text", "") or "")
+                elif hasattr(rsp, "content"):
+                    try:
+                        sc = rsp.content.decode("utf-8", "ignore")
+                    except Exception:
+                        sc = str(rsp)
+                else:
+                    sc = str(rsp)
+                title = "OK %s %dms len=%d" % (label, cost, len(sc))
+                full = "%s\nurl=%s\n耗时=%dms\n类型=%s\n长度=%d\n开头=%s" % (
+                    label, url, cost, type(rsp).__name__, len(sc), sc[:120].replace("\n", " "))
+            except Exception as e:
+                cost = int((time.time() - t0) * 1000)
+                title = "ERR %s %dms %s" % (label, cost, type(e).__name__)
+                full = "%s\nurl=%s\n耗时=%dms\n异常=%s: %s" % (
+                    label, url, cost, type(e).__name__, str(e)[:300])
+            cards.append({
+                "vod_id": "DIAG::" + urllib.parse.quote(full[:600]),
+                "vod_name": title,
+                "vod_pic": DEFAULT_PIC,
+                "vod_remarks": "基线",
+                "vod_content": full,
+            })
+
+        mk("BASE-baidu", "http://www.baidu.com")
+        mk("BASE-ctrip", "https://www.ctrip.com")
+        mk("VIP-裸调", "http://www.viptvb08.com")
+        mk("VIP-带参", "http://www.viptvb08.com", {"headers": self.headers, "timeout": 12})
+        mk("VIP-https", "https://www.viptvb08.com")
+        return {"list": cards}
 
     # -------- 数量: 尾页算法, 实时抓站 --------
     def _tail_info(self, tid, extend=None):
@@ -621,6 +661,22 @@ class Spider(Spider):
         if not ids:
             return {"list": []}
         vod_id = str(ids[0])
+        if vod_id.startswith("DIAG::"):
+            try:
+                full = urllib.parse.unquote(vod_id[len("DIAG::"):])
+            except Exception:
+                full = vod_id
+            return {"list": [{
+                "vod_id": vod_id,
+                "vod_name": "基线:" + full[:180].replace("\n", " "),
+                "vod_pic": DEFAULT_PIC,
+                "vod_remarks": "基线",
+                "vod_content": full,
+                "vod_actor": "",
+                "vod_director": "",
+                "vod_play_from": "诊断",
+                "vod_play_url": "诊断$" + self.site_url + "/",
+            }]}
         url = vod_id if vod_id.startswith("http") else self._fix_url(vod_id)
         html = self._fetch(url)
         if not html:
