@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-TVB云播 viptvb08.com | TVBox Python 爬虫
+TVB云播 viptvb08.com | TVBox Python 爬虫 
 关键:
   - 破自定义「滑动验证」盾: 首页拿 session -> 动态JS取 key/value -> md5(charCode+1拼接) 验证放行
   - MacCMS pathinfo 路由 /vod/{type|show|detail|play}/...
