@@ -538,7 +538,11 @@ class Spider(Spider):
 
     # -------- 播放: player_aaaa.url 二级 master 跟随 --------
     def playerContent(self, flag, id, vipFlags):
-        play_page = id if id.startswith("http") else self._fix_url(id)
+        # 兼容壳子传 "集名$播放页URL" 或 "名$url#名$url" 格式: 只取真实播放页地址
+        pid = str(id)
+        if isinstance(id, str):
+            pid = id.split("#")[0].split("$")[-1].strip()
+        play_page = pid if pid.startswith("http") else self._fix_url(pid)
         self.log("player: %s" % play_page)
         now = int(time.time())
         if play_page in self._play_cache:
@@ -566,25 +570,26 @@ class Spider(Spider):
             api_url = api_url.replace("\\/", "/").replace("&amp;", "&")
             if api_url.startswith("/"):
                 api_url = self.site_url + api_url
-            real = self._resolve_master(api_url)
-            res = {"parse": 0, "playUrl": "", "url": real,
-                   "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
+            real = self._resolve_master(api_url, play_page)
+            res = {"parse": 0, "playUrl": real, "url": real,
+                   "header": {"User-Agent": UA, "Referer": play_page}}
             self._play_cache[play_page] = (now, res)
             self.log("  => m3u8: %s" % real[:160])
             return res
 
-        res = {"parse": 1, "playUrl": "", "url": play_page,
-               "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
+        res = {"parse": 1, "playUrl": play_page, "url": play_page,
+               "header": {"User-Agent": UA, "Referer": play_page}}
         self._play_cache[play_page] = (now, res)
         return res
 
-    def _resolve_master(self, url):
+    def _resolve_master(self, url, referer=None):
         """二级 master (#EXT-X-STREAM-INF) urljoin 跟到单层子列表 (最多3层)"""
+        ref = referer or (self.site_url + "/")
         depth = 0
         cur = url
         while depth < 3:
             try:
-                rsp = self.fetch(cur, headers={"User-Agent": UA, "Referer": self.site_url + "/"}, timeout=15)
+                rsp = self.fetch(cur, headers={"User-Agent": UA, "Referer": ref}, timeout=15)
                 text = rsp.text if hasattr(rsp, "text") else ""
             except Exception as e:
                 self.log("resolve fail: %s" % e)
