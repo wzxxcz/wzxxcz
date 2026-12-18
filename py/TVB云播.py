@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-TVB云播 viptvb08.com | TVBox Python 爬虫 
+TVB云播 viptvb08.com | TVBox Python 爬虫 (V6.3 豆花风格 · BOSS版)
 关键:
   - 破自定义「滑动验证」盾: 首页拿 session -> 动态JS取 key/value -> md5(charCode+1拼接) 验证放行
   - MacCMS pathinfo 路由 /vod/{type|show|detail|play}/...
@@ -480,7 +480,7 @@ class Spider(Spider):
         token = "DIAG::" + urllib.parse.quote(t[:600])
         return {
             "vod_id": token,
-            "vod_name": "【%02d】%s" % (idx, t[:110]),
+            "vod_name": "%s 【%02d】" % (t[:95], idx),
             "vod_pic": DEFAULT_PIC,
             "vod_remarks": "诊断",
             "vod_content": t,
@@ -498,20 +498,20 @@ class Spider(Spider):
         pagecount = 1
         total = 0
         try:
-            rec("DIAG", "V3 tid=%r pg=%r" % (tid, pg))
-            # 网络层优先: 三域名逐个裸测, 结果顶到第一屏
+            # 网络层优先: 结论前置到标题最开头 (壳子会截断尾部, 故 OK/ERR 必须放最前)
             for m in MIRRORS:
                 host = m.split("//")[-1]
+                short = host.replace("www.", "").replace(".com", "").replace(".cc", "")
                 try:
                     rm = self.fetch(m + "/")
                     sc = str(rm)
                     if hasattr(rm, "text"):
                         sc = str(getattr(rm, "text", "") or "")
-                    rec(host, "OK type=%s len=%d" % (type(rm).__name__, len(sc)))
+                    diag.append("OK  %s len=%d" % (short, len(sc)))
                 except Exception as em:
-                    rec(host, "ERR %s %s" % (type(em).__name__, str(em)[:60]))
+                    diag.append("ERR %s %s" % (short, type(em).__name__))
+            rec("DIAG", "tid=%r" % tid)
             rec("extend", "%r" % (extend,))
-            rec("fetch_obj", repr(getattr(self, "fetch", None))[:100])
 
             # 裸调 fetch 测契约
             try:
