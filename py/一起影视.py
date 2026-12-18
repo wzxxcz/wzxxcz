@@ -86,22 +86,40 @@ _TYPE_SUB = {
            ("悬疑剧", "29"), ("AI漫剧", "30")],
 }
 
-_AREAS = [("全部", ""), ("大陆", "大陆"), ("香港", "香港"), ("台湾", "台湾"),
-          ("美国", "美国"), ("法国", "法国"), ("英国", "英国"), ("日本", "日本"),
-          ("韩国", "韩国"), ("泰国", "泰国"), ("印度", "印度"), ("西班牙", "西班牙"),
-          ("加拿大", "加拿大"), ("俄罗斯", "俄罗斯"), ("新加坡", "新加坡"), ("其它", "其它")]
-_YEARS = [("全部", "")] + [(str(y), str(y)) for y in range(2026, 1999, -1)]
+# 地区: 电影/电视剧 16项, 综艺/动漫/短剧 7项 (与网站逐分类一致, 实测 2026-12-18)
+_AREAS_FULL = [("全部", ""), ("大陆", "大陆"), ("香港", "香港"), ("台湾", "台湾"),
+               ("美国", "美国"), ("法国", "法国"), ("英国", "英国"), ("日本", "日本"),
+               ("韩国", "韩国"), ("泰国", "泰国"), ("印度", "印度"), ("西班牙", "西班牙"),
+               ("加拿大", "加拿大"), ("俄罗斯", "俄罗斯"), ("新加坡", "新加坡"), ("其它", "其它")]
+_AREAS_SHORT = [("全部", ""), ("大陆", "大陆"), ("香港", "香港"), ("美国", "美国"),
+                ("台湾", "台湾"), ("韩国", "韩国"), ("日本", "日本")]
+# 年份: 网站 2010-2026 (实测)
+_YEARS = [("全部", "")] + [(str(y), str(y)) for y in range(2026, 2009, -1)]
+# 语言: 电影/电视剧 9项, 综艺/动漫/短剧 6项 (段4)
+_LANGS_FULL = [("全部", ""), ("国语", "国语"), ("英语", "英语"), ("粤语", "粤语"),
+               ("韩语", "韩语"), ("日语", "日语"), ("法语", "法语"), ("德语", "德语"),
+               ("其它", "其它")]
+_LANGS_SHORT = [("全部", ""), ("国语", "国语"), ("英语", "英语"), ("粤语", "粤语"),
+                ("韩语", "韩语"), ("日语", "日语")]
+# 排序 (段2): time=最新 hits=热门, 默认空=最新
+_SORTS = [("最新", "time"), ("热门", "hits")]
 
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
+    _areas = _AREAS_FULL if _tid in ("1", "2") else _AREAS_SHORT
+    _langs = _LANGS_FULL if _tid in ("1", "2") else _LANGS_SHORT
     FILTERS[_tid] = [
         {"key": "class", "name": "类型",
          "value": [{"n": n, "v": v} for n, v in _TYPE_SUB.get(_tid, [("全部", "")])]},
         {"key": "area", "name": "地区",
-         "value": [{"n": n, "v": v} for n, v in _AREAS]},
+         "value": [{"n": n, "v": v} for n, v in _areas]},
         {"key": "year", "name": "年份",
          "value": [{"n": n, "v": v} for n, v in _YEARS]},
+        {"key": "lang", "name": "语言",
+         "value": [{"n": n, "v": v} for n, v in _langs]},
+        {"key": "by", "name": "排序",
+         "value": [{"n": n, "v": v} for n, v in _SORTS]},
     ]
 
 # ===================== 正则 =====================
@@ -236,15 +254,21 @@ class Spider(Spider):
         return s.strip()
 
     # ---------- URL 构造 ----------
-    def _build_show_url(self, type_id, page=1, sub_type="", area="", year=""):
+    def _build_show_url(self, type_id, page=1, sub_type="", area="", year="",
+                        lang="", order=""):
         """
-        MacCMS pathinfo 12 段:
-          段0=类型(主类ID或子类型ID) 段1=地区 段8=页码 段11=年份
+        MacCMS pathinfo 12 段 (实测 2026-12-18):
+          段0=类型(主类ID或子类型ID) 段1=地区 段2=排序(time最新/hits热门)
+          段4=语言 段8=页码 段11=年份
         """
         parts = [""] * 12
         parts[0] = str(sub_type) if sub_type else str(type_id)
         if area:
             parts[1] = urllib.parse.quote(str(area))
+        if order:
+            parts[2] = str(order)
+        if lang:
+            parts[4] = urllib.parse.quote(str(lang))
         parts[8] = str(max(1, int(page)))
         if year:
             parts[11] = str(year)
@@ -320,10 +344,15 @@ class Spider(Spider):
         sub = extend.get("class") or ""
         area = extend.get("area") or ""
         year = extend.get("year") or ""
-        for v in (sub, area, year):
+        lang = extend.get("lang") or ""
+        order = extend.get("by") or ""
+        # 排序 key 兼容 by / sort / order 三种写法
+        if not order:
+            order = extend.get("sort") or extend.get("order") or ""
+        for v in (sub, area, year, lang, order):
             if v in ("全部", ""):
                 v = ""
-        url = self._build_show_url(tid, page, sub, area, year)
+        url = self._build_show_url(tid, page, sub, area, year, lang, order)
         self.log("category: %s" % url)
         html = self._fetch(url, timeout=20)
         videos = self._extract_videos(html)
@@ -331,7 +360,8 @@ class Spider(Spider):
         if total < 1:
             total = cur
         # 写回缓存: 供首屏快照参考, 每次请求都以网站现值为准
-        key = (str(tid), str(sub or ""), str(area or ""), str(year or ""))
+        key = (str(tid), str(sub or ""), str(area or ""), str(year or ""),
+               str(lang or ""), str(order or ""))
         self._totals_cache[key] = total
         self.log("  cards=%d page=%d/%d" % (len(videos), cur, total))
         return {
