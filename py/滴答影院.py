@@ -3,7 +3,7 @@
 脚本文件: spider_loldyw.py
 滴答影院 loldyw.com | TVBox Python 爬虫
 
-站点结构（MacCMS10 内核 + 定制模板，HTML 直出，无登录墙/无签名）:
+站点结构（线上实证 2026-12-20，MacCMS10 内核 + 定制模板，HTML 直出，无登录墙/无签名）:
   - 首页:     /
   - 分类筛选: /filter/id/<tid>.html                      （36 条/页 + 页头 N/M 总页）
               筛选叠加: /filter/<by>/<v>/<area>/<v>/<class>/<v>/<lang>/<v>/<letter>/<v>/id/<tid>.html
@@ -585,6 +585,13 @@ class Spider(Spider):
             m = mm
         if m:
             return max(page, min(int(m.group(2)), PAGE_CAP))
+        # 二选：页尾「尾页」锚 -> /genre/<tid>-<N>.html，N 就是当前筛选结果的总页数
+        # （站点模板把带筛选的尾页也写成 /genre/ 形式，但 N 是当前结果集的真实总页数）
+        for mm in re.finditer(r'href="[^"]*?/genre/\d+-(\d{1,9})\.html"[^>]*>\s*尾页', html or ""):
+            try:
+                return max(page, min(int(mm.group(1)), PAGE_CAP))
+            except Exception:
+                continue
         pages = [int(x) for x in _RE_PAGE_LINK.findall(html or "")]
         if pages:
             return max(page, min(max(pages), PAGE_CAP))
@@ -756,16 +763,16 @@ class Spider(Spider):
                     director = re.sub(r'\s*[,，]\s*', ', ', self._clean(md.group(1))).strip(" ,，/")
             writer = _field("编剧", single=False)
 
-            date = ""
+            # 站点有两次「更新：」——先上传日期，后「状态/日期」（HD/2026-09-25、第25集已完结/2026-10-10）
+            # 状态与日期必须取同一行，否则会拼出「状态/另一个日期」
+            date, remarks = "", ""
+            mst = re.search(r'更新[:：]\s*([^\s/<]{1,30})\s*/\s*(\d{4}-\d{2}-\d{2})', text)
+            if mst:
+                remarks = self._clean(mst.group(1))
+                date = mst.group(2)
             mdate = re.search(r'更新[:：]\s*(\d{4}-\d{2}-\d{2})', text)
-            if mdate:
+            if mdate and not date:
                 date = mdate.group(1)
-
-            # 备注：封面色块上的 "更新至第xxx期/已完结/全xx集"
-            remarks = ""
-            mr = re.search(r'更新[:：]\s*([^\s/]{1,30})/\s*\d{4}-\d{2}-\d{2}', text)
-            if mr:
-                remarks = self._clean(mr.group(1))
             if not remarks:
                 mr = re.search(r'(\d{4}-\d{2}-\d{2})', text)
                 remarks = mr.group(1) if mr else ""
@@ -870,7 +877,8 @@ class Spider(Spider):
                         order.append(h)
                     elif t and not best[h][1]:
                         best[h] = (n, t)
-                return "#".join("%s$%s" % (best[h][1] or ("第%d集" % best[h][0]), h)
+                single = (len(order) == 1)
+                return "#".join("%s$%s" % (best[h][1] or ("正片" if single else "第%d集" % best[h][0]), h)
                                 for h in order)
 
             # 兜底：电影等单片页若选集区是脚本渲染，用「立即播放/海报」的 1/1 链接当正片
@@ -898,7 +906,8 @@ class Spider(Spider):
                 play_from.append("线路%s" % sid)
                 play_url.append(line)
 
-            subtitle = ("%s/%s" % (remarks, date)) if (remarks and date) else (date or remarks)
+            subtitle = ("%s/%s" % (remarks, date)) \
+                if (remarks and date and remarks != date) else (date or remarks)
 
             return {"list": [{
                 "vod_id": "/film/%s.html" % en,
