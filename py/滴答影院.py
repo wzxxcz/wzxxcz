@@ -43,6 +43,9 @@ import time
 import socket
 import ssl
 import math
+import gzip
+import zlib
+import http.cookiejar
 import urllib.parse
 import urllib.request
 
@@ -282,6 +285,7 @@ class Spider(Spider):
         self._home_filters = {}
         self._list_cache = {}
         self._home_cards = []
+        self._last_err = ""
         self.log("init: site=%s" % self.site_url)
 
     # ---------- 请求通道 ----------
@@ -322,10 +326,144 @@ class Spider(Spider):
             return ""
 
     def _get(self, url, timeout=15):
-        txt = self._fetch(url, timeout=timeout)
-        if not txt:
-            txt = self._fetch_urllib(url, timeout=timeout)
-        return txt
+        """取页通道（按"像不像真浏览器"排序）：
+        ① 浏览器态会话：Cookie 罐 + 全量 Chrome 头 + gzip 解压（Cloudflare 类防护最认这套）
+        ② 壳子自带 fetch ③ urllib ④ 强制 IPv4 直连。任一条拿到就返回，并记录每条失败原因。"""
+        errs = []
+        txt = ""
+        for name, fn in (("session", self._session_fetch),
+                         ("shell", lambda u, timeout=15: self._fetch(u, timeout=timeout, retry=1)),
+                         ("urllib", self._fetch_urllib),
+                         ("ipv4", self._fetch_ipv4)):
+            try:
+                txt = fn(url, timeout=timeout)
+            except Exception as e:
+                txt = ""
+                errs.append("%s:%s" % (name, str(e)[:24]))
+            if txt:
+                if errs:
+                    self.log("取页命中 %s（前序失败：%s）" % (name, "|".join(errs)))
+                self._last_err = ""
+                return txt
+            if not errs or not errs[-1].startswith(name):
+                errs.append("%s:空" % name)
+        self._last_err = " | ".join(errs) or "无响应"
+        self.log("取页全失败 %s -> %s" % (url, self._last_err))
+        return ""
+
+    # ---------- 浏览器态会话通道 ----------
+    def _opener(self):
+        try:
+            if getattr(self, "_opener_obj", None) is None:
+                cj = http.cookiejar.CookieJar()
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                self._jarc = cj
+                self._opener_obj = urllib.request.build_opener(
+                    urllib.request.HTTPCookieProcessor(cj),
+                    urllib.request.HTTPSHandler(context=ctx))
+                self._warmed = False
+        except Exception:
+            self._opener_obj = None
+        return self._opener_obj
+
+    def _browser_headers(self, url, for_xhr=False):
+        h = {
+            "User-Agent": UA,
+            "Accept": ("application/json, text/javascript, */*; q=0.01" if for_xhr else
+                       "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
+                       "image/webp,image/apng,*/*;q=0.8"),
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-CH-UA": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
+            "Sec-CH-UA-Mobile": "?0",
+            "Sec-CH-UA-Platform": '"Windows"',
+            "Sec-Fetch-Dest": ("empty" if for_xhr else "document"),
+            "Sec-Fetch-Mode": ("cors" if for_xhr else "navigate"),
+            "Sec-Fetch-Site": "same-origin",
+            "Referer": self.site_url + "/",
+            "Connection": "keep-alive",
+        }
+        return h
+
+    def _decompress(self, rsp):
+        try:
+            raw = rsp.read()
+            enc = (rsp.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in enc:
+                raw = gzip.decompress(raw)
+            elif "deflate" in enc:
+                try:
+                    raw = zlib.decompress(raw)
+                except Exception:
+                    raw = zlib.decompress(raw, -zlib.MAX_WBITS)
+            for cs in ("utf-8", "gbk", "gb18030"):
+                try:
+                    return raw.decode(cs)
+                except Exception:
+                    continue
+            return raw.decode("utf-8", "ignore")
+        except Exception:
+            return ""
+
+    def _session_fetch(self, url, timeout=15):
+        """用带 Cookie 罐的浏览器态 opener 取页；首次先摸一次首页拿防护 Cookie。"""
+        op = self._opener()
+        if op is None:
+            return ""
+        try:
+            if not getattr(self, "_warmed", False):
+                self._warmed = True
+                try:
+                    req0 = urllib.request.Request(self.site_url + "/",
+                                                 headers=self._browser_headers(self.site_url + "/"))
+                    op.open(req0, timeout=timeout).read()
+                except Exception:
+                    pass
+            xhr = ("/ajax/" in url) or url.endswith(".json")
+            req = urllib.request.Request(url, headers=self._browser_headers(url, xhr))
+            if xhr:
+                req.add_header("X-Requested-With", "XMLHttpRequest")
+            return self._decompress(op.open(req, timeout=timeout))
+        except Exception as e:
+            self._last_err = "session:%s" % str(e)[:40]
+            return ""
+
+    def _fetch_ipv4(self, url, timeout=15):
+        """强制走 IPv4 的 A 记录直连（Host/SNI 用域名，证书不校验）。
+        用途：①纯 IPv6 环境里 DNS 只给 AAAA 时补一条 IPv4 通道；②壳子网络栈偶发不通时换栈重取。"""
+        try:
+            p = urllib.parse.urlparse(url)
+            host = p.hostname
+            if not host:
+                return ""
+            port = p.port or (443 if p.scheme == "https" else 80)
+            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+            if not infos:
+                return ""
+            ip = infos[0][4][0]
+            path = p.path or "/"
+            if p.query:
+                path += "?" + p.query
+            newurl = "%s://%s%s" % (p.scheme, ip, path)
+            h = dict(self.headers)
+            h["Host"] = host if port in (80, 443) else "%s:%s" % (host, port)
+            req = urllib.request.Request(newurl, headers=h)
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            rsp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            txt = rsp.read().decode("utf-8", "ignore")
+            if txt:
+                self.log("IPv4 通道命中 %s -> %s" % (url, ip))
+            return txt
+        except Exception as e:
+            self._last_err = "IPv4通道失败 %s" % str(e)[:60]
+            return ""
 
     # ---------- 工具 ----------
     def _fix_url(self, url):
@@ -522,6 +660,17 @@ class Spider(Spider):
         self._filter_cache[tid] = rows
         return rows
 
+    def _diag_card(self, why):
+        """取不到任何数据时，用一张明确的卡片把原因显示出来（比白盒可诊断）。"""
+        try:
+            host = urllib.parse.urlparse(self.site_url).netloc or self.site_url
+            msg = ("⚠️ 站点未连通：%s ｜ %s" % (host, (why or self._last_err or "无响应")[:40]))
+            return [{"vod_id": "__diag__", "vod_name": msg[:70],
+                     "vod_pic": self.default_pic, "vod_remarks": "网络/通道诊断",
+                     "vod_content": "滴答影院 取页失败，非站点无片。原因：%s" % (why or self._last_err or "")}]
+        except Exception:
+            return []
+
     # ---------- 首页 ----------
     def homeContent(self, filter=False):
         # 面板直接用内置静态表（已与站点逐项核对 0 差异）：首页不再额外抓 5 个页面，
@@ -555,6 +704,8 @@ class Spider(Spider):
                 videos = merged
             if videos:
                 self._home_cards = videos
+            if not videos:
+                videos = self._diag_card("首页取页失败")
             self.log("home 推荐: %d 条" % len(videos))
             return {"list": videos}
         except Exception as e:
@@ -643,7 +794,7 @@ class Spider(Spider):
                 cands.append("%s/genre/%s.html" % (self.site_url, tid))
 
             html, cards = "", []
-            for rnd in (1, 2, 3):
+            for rnd in (1, 2):
                 for u in (cands if rnd == 1 else cands[:2]):
                     h = self._get(u, timeout=20)
                     c = self._parse_cards(h)
@@ -672,9 +823,12 @@ class Spider(Spider):
                     if v:
                         cards = list(v)
                         break
+            if not cards:
+                # 兜底 4：把失败原因作为一张卡片显示出来
+                cards = self._diag_card("分类取页失败 tid=%s p=%d" % (tid, page))
 
             pc = self._pagecount(html, page, cards)
-            if cards:
+            if cards and cards[0].get("vod_id") != "__diag__":
                 self._list_cache[(tid, page, ekey)] = list(cards)
             self.log("分类 tid=%s p=%d ext=%s -> %d 条 总页 %d"
                      % (tid, page, ext, len(cards), pc))
