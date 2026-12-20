@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-风月影院 nbspwww.zhongjie-solar.com | TVBox Python 爬虫
+风月影院 nbspwww.zhongjie-solar.com | TVBox Python 爬虫 
 关键:
   - MacCMS10 + mytheme(qqtv) 自定义路由家族:
       列表页 /stack/id/{tid}.html (36部/页, 徽标 1/N, 筛选=排序+字母, 组合 /stack/by/{by}/id/{tid}/letter/{L}.html)
@@ -188,8 +188,10 @@ _RE_VTYPE = re.compile(
     r'分类：</span><a href="/lane/\d+\.html">([^<]+)</a>', re.I)
 _RE_AREA = re.compile(r'地区：</span><a[^>]*>([^<]+)</a>', re.I)
 _RE_YEAR = re.compile(r'年份：</span><a[^>]*>([^<]+)</a>', re.I)
-_RE_ACTOR = re.compile(r'主演：</span>([^<]*)</p>', re.I)
-_RE_DIRECTOR = re.compile(r'导演：</span>([^<]*)</p>', re.I)
+# 演员/导演位可能是纯文本, 也可能是 <a> 标签列表; 一律取到 </p> 再统一清洗。
+# 旧写法 [^<]* 遇到 <a> 就断, 会落空并误命中后面"猜你喜欢"里的同名 label (串演员根因)。
+_RE_ACTOR = re.compile(r'主演：</span>([\s\S]{1,300}?)</p>', re.I)
+_RE_DIRECTOR = re.compile(r'导演：</span>([\s\S]{1,200}?)</p>', re.I)
 _RE_SCORE = re.compile(r'class="branch">([\d.]+)</span>', re.I)
 _RE_UPDATE = re.compile(r'class="text-red">([^<]+)</span>', re.I)
 # 简介: sketch 优先, 隐藏 data 段兜底
@@ -239,7 +241,7 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._stats_cache = {}   # tid -> (pagecount, total) 页1徽标现读缓存
-        self.log("init: site=%s | VER=20251220d (filters dict/排序别名/fetch兼容)" % self.site_url)
+        self.log("init: site=%s | VER=20251220e (演员DOM/播放兜底/数量实证)" % self.site_url)
 
     # -------- 真机 fetch 签名兼容层 (与盖章成功的 yiqiys.py 一致) --------
     # 不同壳子的 Spider.fetch 签名可能是 (url,headers,timeout)/(url,headers)/(url),
@@ -660,12 +662,13 @@ class Spider(Spider):
             if m:
                 remark = self._clean(m.group(1)).split("/")[0]
 
-        # 元信息 (与网站详情行一字不差)
+        # 元信息 (与网站详情行一字不差); 演员/导演限定主信息区, 防串推荐位
+        scope = self._detail_scope(html)
         vtype = self._re_meta(html, _RE_VTYPE)
         area = self._re_meta(html, _RE_AREA)
         year = self._re_meta(html, _RE_YEAR)
-        actor = self._re_meta(html, _RE_ACTOR)
-        director = self._re_meta(html, _RE_DIRECTOR)
+        actor = self._re_meta(scope, _RE_ACTOR)
+        director = self._re_meta(scope, _RE_DIRECTOR)
         score = self._re_meta(html, _RE_SCORE)
 
         # 简介多层兜底 + 前缀 (网站无简介时原文"暂无简介，敬请期待")
@@ -733,6 +736,22 @@ class Spider(Spider):
             "vod_play_url": "$$$".join(play_url),
         }]}
 
+    def _detail_scope(self, html):
+        """详情页主信息区: 从封面/标题起, 到"相关推荐/猜你喜欢"或剧集区之前。
+        演员/导演只在此区内匹配, 杜绝误取推荐位的同名 label。"""
+        start = html.find("iqy-content__thumb")
+        if start < 0:
+            start = html.find('<h1 class="title"')
+        if start < 0:
+            return html
+        end = len(html)
+        for mark in ("相关推荐", "猜你喜欢", "猜你", "iqy-vodlist",
+                     "playlist1", "playlist-1"):
+            p = html.find(mark, start)
+            if p > start:
+                end = min(end, p)
+        return html[start:end] if end > start else html
+
     def _re_meta(self, html, rex):
         try:
             m = rex.search(html)
@@ -772,6 +791,12 @@ class Spider(Spider):
                 mu = re.search(r'"url"\s*:\s*"([^"]+)"', raw)
                 if mu:
                     real_m3u8 = mu.group(1)
+
+        # 兜底2: player_aaaa 结构变化时, 直接从播放页文本里捞 m3u8
+        if not real_m3u8 and html:
+            mu = re.search(r'https?:\\?/\\?/[^\s"\'<>]+?\.m3u8[^\s"\'<>]*', html)
+            if mu:
+                real_m3u8 = mu.group(0).replace("\\/", "/")
 
         if real_m3u8.startswith("//"):
             real_m3u8 = "https:" + real_m3u8
