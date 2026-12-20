@@ -1,22 +1,30 @@
 # coding=utf-8
 """
 飞快TV feikuai.in | TVBox Python 爬虫 
-关键:
+关键 (本版按真实HTML逐字重构, 修复用户反馈的5大不一致):
   - MacCMS10 + mxtheme(飞快TV) 模板, 静态资源走 speed.bookmarks.best
-  - 路由家族 (12段 vodshow 标准 MacCMS 筛选):
-      首页 / ; 分类首屏 /vodtype/{tid}.html (40部)
-      筛选/分页 /vodshow/{tid}-{area}-{by}-{class}-{lang}-{letter}-----{year}---{page}.html
-                 (段位: 0=tid 1=area 2=by排序 3=class类型 4=lang 5=letter 8=year 11=年代; 尾段page在第8段)
-      搜索 /vodsearch/-------------.html?wd={kw}&page={n} (服务端渲染 module-card-item)
-      详情 /voddetail/{id}.html ; 播放 /vodplay/{id}-{sid}-{nid}.html
-  - 线路/剧集金矿: 详情页内嵌 <script id="fk-online-download-data"> JSON,
-      直接给 sources[] = [{sid,show,from,episodes:[{nid,name,url(明文m3u8)}]}],
-      线路顺序/名称/剧集/播放直链一次到位, 无需破解 player_aaaa(encrypt=2 自定义编码)
-  - 播放: m3u8 直链直出 (parse:0 秒开); 详情页无直链时回退 player_aaaa 双重URL解码
-  - 数量实时同步: 筛选页"尾页"链接 /vodshow/{tid}-...-{pagecount}---.html 现读 pagecount,
-      pagecount*40 = total; 网站一更新, 尾页数字变, 我们跟着变 (零写死)
-  - 副标题 module-item-note / 评分 module-item-douban / 简介 js-vod-intro-content
-  - 简介添加指定前缀
+  - 路由家族 (11段 vodshow: tid 后 10 个横线, 标准 MacCMS):
+      首页 / ; 分类首屏 /vodtype/{tid}.html ; 筛选/分页 /vodshow/{12段}.html
+        段位实证: 0=tid 1=地区 2=排序(time/hits/score) 3=剧情(class) 4=语言 5=字母
+                  8=分页page 11=年份(2026..2017 或 20年代/更早)
+        >>> 真实样例: /vodshow/2-----------.html (tid2, 11横线)
+                     /vodshow/2--time---------.html (排序)
+                     /vodshow/2---古装--------.html (剧情,段3)
+                     /vodshow/2--------2946---.html (尾页page=2946,段8)
+                     /vodshow/2-----------2026.html (年份,段11)
+  - 【修复1 短剧独立一级分类】网站"类型"行是独立 tid 切换: 内地剧13/港台剧14/
+      日韩剧15/欧美剧16/短剧32/其它剧31; 电影子tid6-12,30; 综艺20-24,34; 动漫25-29.
+      短剧 tid=32 作为一级分类暴露, 不再混进电视剧; categoryContent 的 type 切 tid.
+  - 【修复2 筛选面板逐字对齐】按真实页提取每个 tid 的 类型/剧情/地区/语言/字母/年份/排序,
+      年份=2026..2017 + 20年代/10年代/00年代/90年代/80年代/70年代/更早; 排序3项.
+  - 【修复3 图片不显示】img 有 data-original(多图床,部分失效)/data-remote/data-local
+      (speed.bookmarks.best 稳定镜像,100%覆盖)/data-fallback. 优先 data-local 兜底原点.
+  - 【修复4 详情页对齐】片名/年份/地区/类型/导演/主演/上映/状态/评分逐字段实证解析.
+  - 【修复5 线路播放顺序】<script id="fk-online-download-data"> JSON sources[] 直接给
+      线路顺序/名称/剧集/明文m3u8, parse:0 秒开; 网站能播=我们直链能播.
+  - 数量实时同步: 尾页链接 /vodshow/{tid}-...-{pagecount}---.html 现读 pagecount*40,
+      网站一更新尾页数字变, 我们跟着变 (零写死)
+  - 简介添加指定前缀 INTRO_PREFIX (一字不改)
 """
 import re
 import sys
@@ -74,15 +82,17 @@ DEFAULT_PIC = HOST + "/mxtheme/images/loading.gif"
 
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
-# 站点导航四大类 (飞快TV 侧边栏: 电影/剧集/综艺/动漫)
+# 一级分类 (按用户要求: 短剧独立成一级分类, 不再混进电视剧)
+# 网站侧边栏原为 电影/剧集/综艺/动漫; 短剧(tid32) 提升为一级分类
 CLASSES = [
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "剧集"},
+    {"type_id": "32", "type_name": "短剧"},
     {"type_id": "3", "type_name": "综艺"},
     {"type_id": "4", "type_name": "动漫"},
 ]
 
-# 排序 (v6.3 风格: 显示名 -> by 值, 网站段2)
+# 排序 (真实HTML实证 3项, 网站段2)
 _SORTS = [{"n": "更新时间", "v": "time"},
           {"n": "人气排序", "v": "hits"},
           {"n": "豆瓣评分", "v": "score"}]
@@ -90,57 +100,74 @@ _SORT_ALIAS = {"time": "time", "hits": "hits", "score": "score",
                "最新": "time", "热门": "hits", "评分": "score",
                "更新时间": "time", "人气排序": "hits", "豆瓣评分": "score",
                "play_hot": "time", "group_douban": "score"}
-_YEAR_ALL = [{"n": "全部", "v": ""}]
-_YEARS = _YEAR_ALL + [{"n": str(y), "v": str(y)} for y in range(2026, 1999, -1)]
 
-# 逐分类筛选面板: 逐字抄自真实源码 /vodshow/{tid}-----------.html (2026-12-20 抓包实证)
-# key: class=类型(段3) area=地区(段1) lang=语言(段4) letter=字母(段5) year=年份(段11) by=排序(段2)
+# 年份真实值: 2026..2017 + 年代档 (逐字抄自真实筛选页)
+_YEAR_VALS = ([str(y) for y in range(2026, 2016, -1)] +
+              ["20年代", "10年代", "00年代", "90年代", "80年代", "70年代", "更早"])
+_YEARS = [{"n": "全部", "v": ""}] + [{"n": y, "v": y} for y in _YEAR_VALS]
+
+# 类型行 -> 独立 tid (真实HTML实证: 点类型即切 /vodshow/{tid})
+_SUBTIDS = {
+    "1": [("喜剧片", "6"), ("动作片", "7"), ("科幻片", "8"), ("爱情片", "9"),
+          ("战争片", "10"), ("恐怖片", "11"), ("剧情片", "12"), ("其它", "30")],
+    "2": [("内地剧", "13"), ("港台剧", "14"), ("日韩剧", "15"), ("欧美剧", "16"),
+          ("短剧", "32"), ("其它剧", "31")],
+    "32": [("内地剧", "13"), ("港台剧", "14"), ("日韩剧", "15"), ("欧美剧", "16"),
+           ("短剧", "32"), ("其它剧", "31")],
+    "3": [("大陆综艺", "20"), ("港台综艺", "21"), ("日韩综艺", "23"),
+          ("欧美综艺", "22"), ("其它综艺", "24"), ("记录", "34")],
+    "4": [("大陆动漫", "25"), ("港台动漫", "26"), ("日韩动漫", "27"),
+          ("欧美动漫", "28"), ("其它动漫", "29")],
+}
+# 每个 tid 的 filter 面板归属 (子tid沿用父面板)
+_TID_PARENT = {}
+for _p, _subs in _SUBTIDS.items():
+    _TID_PARENT[_p] = _p
+    for _n, _v in _subs:
+        _TID_PARENT[_v] = _p
+
+# 逐分类筛选面板: 逐字抄自真实源码 (2026-12-20 抓包实证)
+# class=剧情(段3) area=地区(段1) lang=语言(段4) letter=字母(段5) year=年份(段11) by=排序(段2)
 _FILTER_RAW = {
     "1": {
-        "class": ["喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪", "犯罪", "动画", "奇幻", "武侠", "冒险", "枪战", "悬疑", "惊悚", "经典", "青春", "文艺", "微电影", "古装", "历史", "运动", "农村", "儿童", "网络电影"],
-        "area":  ["大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国", "德国", "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"],
+        "class": ["喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪", "犯罪",
+                  "动画", "奇幻", "武侠", "冒险", "枪战", "悬疑", "惊悚", "经典", "青春", "文艺"],
+        "area":  ["大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国", "德国",
+                  "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"],
         "lang":  ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语", "其它"],
         "letter": list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["0-9"],
-        "year": [str(y) for y in range(2026, 2004, -1)],
-        "subtype": [("喜剧片", "6"), ("动作片", "7"), ("科幻片", "8"), ("爱情片", "9"),
-                    ("战争片", "10"), ("恐怖片", "11"), ("剧情片", "12"), ("其它", "30")],
     },
     "2": {
-        "class": ["古装", "战争", "青春偶像", "喜剧", "家庭", "犯罪", "动作", "奇幻", "剧情", "历史", "经典", "乡村", "情景", "商战", "网剧", "其他"],
+        "class": ["古装", "战争", "青春偶像", "喜剧", "家庭", "犯罪", "动作", "奇幻", "剧情",
+                  "历史", "经典", "乡村", "情景", "商战", "网剧", "其他"],
         "area":  ["内地", "韩国", "香港", "台湾", "日本", "美国", "泰国", "英国", "新加坡", "其他"],
         "lang":  ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
         "letter": list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["0-9"],
-        "year": [str(y) for y in range(2026, 2004, -1)],
-        "subtype": [],
     },
     "3": {
-        "class": ["选秀", "情感", "访谈", "播报", "旅游", "音乐", "美食", "纪实", "曲艺", "生活", "游戏互动", "财经", "求职"],
+        "class": ["选秀", "情感", "访谈", "播报", "旅游", "音乐", "美食", "纪实", "曲艺",
+                  "生活", "游戏互动", "财经", "求职"],
         "area":  ["内地", "港台", "日韩", "欧美"],
         "lang":  ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
         "letter": list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["0-9"],
-        "year": [str(y) for y in range(2026, 2004, -1)],
-        "subtype": [("记录", "34")],
     },
     "4": {
-        "class": ["情感", "科幻", "热血", "推理", "搞笑", "冒险", "萝莉", "校园", "动作", "机战", "运动", "战争", "少年", "少女", "社会", "原创", "亲子", "益智", "励志", "其他"],
+        "class": ["情感", "科幻", "热血", "推理", "搞笑", "冒险", "萝莉", "校园", "动作",
+                  "机战", "运动", "战争", "少年", "少女", "社会", "原创", "亲子", "益智", "励志", "其他"],
         "area":  ["国产", "日本", "欧美", "其他"],
         "lang":  ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
         "letter": list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["0-9"],
-        "year": [str(y) for y in range(2026, 2004, -1)],
-        "subtype": [],
     },
 }
 
 # 输出给 TVBox 的筛选面板必须是 dict {"key","name","value"}
 FILTERS = {}
 for _tid, _d in _FILTER_RAW.items():
-    _rows = []
-    if _d["subtype"]:
-        _rows.append({"key": "type", "name": "分类",
-                      "value": [{"n": "全部", "v": ""}] +
-                               [{"n": n, "v": v} for n, v in _d["subtype"]]})
-    _rows += [
-        {"key": "class", "name": "类型", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["class"]]},
+    _subs = _SUBTIDS.get(_tid, [])
+    _type_vals = [{"n": "全部", "v": ""}] + [{"n": n, "v": v} for n, v in _subs]
+    _rows = [
+        {"key": "type", "name": "类型", "value": _type_vals},
+        {"key": "class", "name": "剧情", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["class"]]},
         {"key": "area", "name": "地区", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["area"]]},
         {"key": "lang", "name": "语言", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["lang"]]},
         {"key": "letter", "name": "字母", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["letter"]]},
@@ -148,6 +175,12 @@ for _tid, _d in _FILTER_RAW.items():
         {"key": "by", "name": "排序", "value": _SORTS},
     ]
     FILTERS[_tid] = _rows
+# 子tid沿用父面板 (短剧/内地剧等); 短剧32作为一级分类复用剧集面板
+_TID_PARENT["32"] = "2"  # 32 既是子分类又是独立一级分类, 面板沿用剧集
+for _sub, _par in _TID_PARENT.items():
+    if _sub not in FILTERS and _par in FILTERS:
+        FILTERS[_sub] = FILTERS[_par]
+FILTERS["32"] = FILTERS["2"]  # 短剧一级分类必须有面板
 
 _DIM_KEYS = ("type", "class", "area", "year", "lang", "letter", "by")
 
@@ -169,6 +202,10 @@ _RE_SCARD_PIC = re.compile(r'data-original="([^"]+)"', re.I)
 _RE_NOTE = re.compile(r'class="module-item-note">([^<]*)</div>', re.I)
 _RE_DOU = re.compile(r'class="module-item-douban">([^<]*)</div>', re.I)
 _RE_DATA_ORIGINAL = re.compile(r'data-original="([^"]+)"', re.I)
+# 图片: 网站有 data-original(多图床,部分失效)/data-local(speed.bookmarks.best稳定镜像)/data-fallback
+# 真机无JS执行, 优先取 data-local 保证 100% 显示
+_RE_DATA_LOCAL = re.compile(r'data-local="([^"]+)"', re.I)
+_RE_DATA_FALLBACK = re.compile(r'data-fallback="([^"]+)"', re.I)
 
 # 详情
 _RE_INFO_ITEM = re.compile(
@@ -185,8 +222,9 @@ _RE_PLAY_LINK = re.compile(r'href="(/vodplay/\d+-\d+-\d+\.html)"', re.I)
 _RE_LINE_JSON = re.compile(
     r'<script type="application/json" id="fk-online-download-data">([\s\S]*?)</script>', re.I)
 
-# 分页尾页: /vodshow/...-{pagecount}---.html (title="尾页")
-_RE_TAIL = re.compile(r'href="/vodshow/[^"]*?-(\d+)---\.html"[^>]*title="尾页"', re.I)
+# 分页尾页: /vodshow/...-{pagecount}---.html 或 ...-{pagecount}---{year}.html (title="尾页")
+# 关键: 带年份筛选时尾页是 .../2--------724---2025.html, 旧正则要求---后直接.html会漏, 导致数量退回全集
+_RE_TAIL = re.compile(r'href="/vodshow/[^"]*?-(\d+)---(?:[^"/]*?)?\.html"[^>]*title="尾页"', re.I)
 # 搜索总数: #ajax-total 或 paging-meta data-total
 _RE_SEARCH_TOTAL = re.compile(r'id="paging-meta"[^>]*data-total="(\d+)"', re.I)
 
@@ -218,7 +256,7 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._stats_cache = {}
-        self.log("init: site=%s sid=%s | VER=20251220a (真实HTML实证: 线路JSON/12段筛选/尾页同步)" % (self.site_url, self.sion_id))
+        self.log("init: site=%s sid=%s | VER=20251220b (真机对齐: 短剧独立一级/筛选逐字/data-local图/线路JSON/尾页同步)" % (self.site_url, self.sion_id))
 
     # -------- fetch 签名兼容 --------
     def _call_fetch(self, url, headers=None, timeout=None):
@@ -326,6 +364,16 @@ class Spider(Spider):
             out.append(v)
         return out
 
+    # -------- 图片URL: data-local 优先(稳定镜像), 退 data-original --------
+    def _pick_pic(self, seg):
+        for rx in (_RE_DATA_LOCAL, _RE_DATA_ORIGINAL, _RE_SCARD_PIC, _RE_DATA_FALLBACK):
+            m = rx.search(seg)
+            if m:
+                u = self._fix_url(m.group(1))
+                if u and "loading" not in u.lower() and "fallback" not in u.lower():
+                    return u
+        return self.default_pic
+
     # -------- 卡片提取 --------
     def _poster_videos(self, html):
         """首页/分类/筛选 海报卡: module-poster-item"""
@@ -333,8 +381,7 @@ class Spider(Spider):
         for m in _RE_POSTER_CARD.finditer(html or ""):
             href, title, seg = m.group(1), m.group(2), m.group(3)
             name = self._clean(title)
-            pic = self._fix_url((_RE_DATA_ORIGINAL.search(seg).group(1)
-                                 if _RE_DATA_ORIGINAL.search(seg) else "")) or self.default_pic
+            pic = self._pick_pic(seg)
             mo = _RE_NOTE.search(seg)
             remark = self._clean(mo.group(1)) if mo else ""
             videos.append({"vod_id": href, "vod_name": name[:100],
@@ -352,8 +399,7 @@ class Spider(Spider):
             href = mh.group(1)
             mn = _RE_SCARD_NAME.search(seg)
             name = self._clean(mn.group(1)) if mn else ""
-            mp = _RE_SCARD_PIC.search(seg)
-            pic = self._fix_url(mp.group(1)) if mp else self.default_pic
+            pic = self._pick_pic(seg)
             mk = _RE_SCARD_NOTE.search(seg)
             remark = self._clean(mk.group(1)) if mk else ""
             videos.append({"vod_id": href, "vod_name": name[:100] or href,
@@ -381,12 +427,17 @@ class Spider(Spider):
         val = str(val).strip()
         if kind == "by":
             return _SORT_ALIAS.get(val, val if val in ("time", "hits", "score") else "")
-        d = _FILTER_RAW.get(str(tid), {})
         if kind == "type":
-            for _n, _v in d.get("subtype", []):
+            # type 现在指向独立子 tid; 接受 tid 数字或显示名
+            parent = _TID_PARENT.get(str(tid), str(tid))
+            for _n, _v in _SUBTIDS.get(parent, []):
                 if val == _n or val == _v:
                     return _v
             return ""
+        parent = _TID_PARENT.get(str(tid), str(tid))
+        if kind == "year":
+            return val if val in _YEAR_VALS else ""
+        d = _FILTER_RAW.get(parent, {})
         opts = d.get(kind, [])
         if val in opts:
             return val
@@ -447,13 +498,14 @@ class Spider(Spider):
         videos = self._poster_videos(html)
         pagecount = self._pagecount(html, url_tid)
         total = None
+        cache_key = url  # 按完整筛选URL缓存, 防不同筛选条件串总数
         if pagecount:
             total = pagecount * 40
         else:
-            cached = self._stats_cache.get(str(url_tid))
+            cached = self._stats_cache.get(cache_key)
             pagecount = cached[0] if cached else page
             total = cached[1] if cached else page * 40
-        self._stats_cache[str(url_tid)] = (pagecount, total)
+        self._stats_cache[cache_key] = (pagecount, total)
         self.log("  卡片 %d, 页 %d/%d, 总数 %s" % (len(videos), page, pagecount, total))
         return {"list": videos, "page": page, "pagecount": pagecount,
                 "limit": 40, "total": total}
@@ -527,8 +579,10 @@ class Spider(Spider):
         actor = info.get("主演", "")
         status = info.get("状态", "")
         score_raw = info.get("评分", "")
+        # 取豆瓣/IMDb 中有真实数值的那个(网站常有"豆瓣暂无 / IMDb 9.5")
         msc = re.search(r"豆瓣\s*([\d.]+)", score_raw)
-        score = msc.group(1) if msc else ""
+        msi = re.search(r"IMDb\s*([\d.]+)", score_raw, re.I)
+        score = msc.group(1) if msc else (msi.group(1) if msi else "")
 
         # tag-link: 第1个=片名, 之后 年份/地区/类型(斜杠分隔)
         year, area, vtype = "", "", ""
