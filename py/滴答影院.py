@@ -43,9 +43,6 @@ import time
 import socket
 import ssl
 import math
-import gzip
-import zlib
-import http.cookiejar
 import urllib.parse
 import urllib.request
 
@@ -326,112 +323,15 @@ class Spider(Spider):
             return ""
 
     def _get(self, url, timeout=15):
-        """取页通道（按"像不像真浏览器"排序）：
-        ① 浏览器态会话：Cookie 罐 + 全量 Chrome 头 + gzip 解压（Cloudflare 类防护最认这套）
-        ② 壳子自带 fetch ③ urllib ④ 强制 IPv4 直连。任一条拿到就返回，并记录每条失败原因。"""
-        errs = []
-        txt = ""
-        for name, fn in (("session", self._session_fetch),
-                         ("shell", lambda u, timeout=15: self._fetch(u, timeout=timeout, retry=1)),
-                         ("urllib", self._fetch_urllib),
-                         ("ipv4", self._fetch_ipv4)):
-            try:
-                txt = fn(url, timeout=timeout)
-            except Exception as e:
-                txt = ""
-                errs.append("%s:%s" % (name, str(e)[:24]))
-            if txt:
-                if errs:
-                    self.log("取页命中 %s（前序失败：%s）" % (name, "|".join(errs)))
-                self._last_err = ""
-                return txt
-            if not errs or not errs[-1].startswith(name):
-                errs.append("%s:空" % name)
-        self._last_err = " | ".join(errs) or "无响应"
-        self.log("取页全失败 %s -> %s" % (url, self._last_err))
-        return ""
-
-    # ---------- 浏览器态会话通道 ----------
-    def _opener(self):
-        try:
-            if getattr(self, "_opener_obj", None) is None:
-                cj = http.cookiejar.CookieJar()
-                ctx = ssl.create_default_context()
-                ctx.check_hostname = False
-                ctx.verify_mode = ssl.CERT_NONE
-                self._jarc = cj
-                self._opener_obj = urllib.request.build_opener(
-                    urllib.request.HTTPCookieProcessor(cj),
-                    urllib.request.HTTPSHandler(context=ctx))
-                self._warmed = False
-        except Exception:
-            self._opener_obj = None
-        return self._opener_obj
-
-    def _browser_headers(self, url, for_xhr=False):
-        h = {
-            "User-Agent": UA,
-            "Accept": ("application/json, text/javascript, */*; q=0.01" if for_xhr else
-                       "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,"
-                       "image/webp,image/apng,*/*;q=0.8"),
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Accept-Encoding": "gzip, deflate",
-            "Cache-Control": "no-cache",
-            "Pragma": "no-cache",
-            "Upgrade-Insecure-Requests": "1",
-            "Sec-CH-UA": '"Chromium";v="131", "Not_A Brand";v="24", "Google Chrome";v="131"',
-            "Sec-CH-UA-Mobile": "?0",
-            "Sec-CH-UA-Platform": '"Windows"',
-            "Sec-Fetch-Dest": ("empty" if for_xhr else "document"),
-            "Sec-Fetch-Mode": ("cors" if for_xhr else "navigate"),
-            "Sec-Fetch-Site": "same-origin",
-            "Referer": self.site_url + "/",
-            "Connection": "keep-alive",
-        }
-        return h
-
-    def _decompress(self, rsp):
-        try:
-            raw = rsp.read()
-            enc = (rsp.headers.get("Content-Encoding") or "").lower()
-            if "gzip" in enc:
-                raw = gzip.decompress(raw)
-            elif "deflate" in enc:
-                try:
-                    raw = zlib.decompress(raw)
-                except Exception:
-                    raw = zlib.decompress(raw, -zlib.MAX_WBITS)
-            for cs in ("utf-8", "gbk", "gb18030"):
-                try:
-                    return raw.decode(cs)
-                except Exception:
-                    continue
-            return raw.decode("utf-8", "ignore")
-        except Exception:
-            return ""
-
-    def _session_fetch(self, url, timeout=15):
-        """用带 Cookie 罐的浏览器态 opener 取页；首次先摸一次首页拿防护 Cookie。"""
-        op = self._opener()
-        if op is None:
-            return ""
-        try:
-            if not getattr(self, "_warmed", False):
-                self._warmed = True
-                try:
-                    req0 = urllib.request.Request(self.site_url + "/",
-                                                 headers=self._browser_headers(self.site_url + "/"))
-                    op.open(req0, timeout=timeout).read()
-                except Exception:
-                    pass
-            xhr = ("/ajax/" in url) or url.endswith(".json")
-            req = urllib.request.Request(url, headers=self._browser_headers(url, xhr))
-            if xhr:
-                req.add_header("X-Requested-With", "XMLHttpRequest")
-            return self._decompress(op.open(req, timeout=timeout))
-        except Exception as e:
-            self._last_err = "session:%s" % str(e)[:40]
-            return ""
+        """三条取页通道：壳子 fetch → urllib → 强制 IPv4 直连（无 IPv4 环境自动跳过）。"""
+        txt = self._fetch(url, timeout=timeout, retry=1)
+        if not txt:
+            txt = self._fetch_urllib(url, timeout=timeout)
+        if not txt:
+            txt = self._fetch_ipv4(url, timeout=timeout)
+        if not txt:
+            self._last_err = self._last_err or ("取页失败 %s" % url)
+        return txt
 
     def _fetch_ipv4(self, url, timeout=15):
         """强制走 IPv4 的 A 记录直连（Host/SNI 用域名，证书不校验）。
