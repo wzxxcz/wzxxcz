@@ -92,10 +92,10 @@ CLASSES = [
     {"type_id": "4", "type_name": "动漫"},
 ]
 
-# 排序 (真实HTML实证 3项, 网站段2)
+# 排序 (真实HTML实证: 仅2项! "人气排序"被网站 <!-- 取消人气排序 --> 注释掉, 实测全站无此项)
 _SORTS = [{"n": "更新时间", "v": "time"},
-          {"n": "人气排序", "v": "hits"},
           {"n": "豆瓣评分", "v": "score"}]
+# 兼容旧缓存: hits 仍映射到 hits(网站URL仍接受), 但面板不再展示"人气排序"
 _SORT_ALIAS = {"time": "time", "hits": "hits", "score": "score",
                "最新": "time", "热门": "hits", "评分": "score",
                "更新时间": "time", "人气排序": "hits", "豆瓣评分": "score",
@@ -131,7 +131,8 @@ for _p, _subs in _SUBTIDS.items():
 _FILTER_RAW = {
     "1": {
         "class": ["喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪", "犯罪",
-                  "动画", "奇幻", "武侠", "冒险", "枪战", "悬疑", "惊悚", "经典", "青春", "文艺"],
+                  "动画", "奇幻", "武侠", "冒险", "枪战", "恐怖", "悬疑", "惊悚", "经典",
+                  "青春", "文艺", "微电影", "古装", "历史", "运动", "农村", "儿童", "网络电影"],
         "area":  ["大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国", "德国",
                   "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"],
         "lang":  ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语", "其它"],
@@ -165,13 +166,15 @@ FILTERS = {}
 for _tid, _d in _FILTER_RAW.items():
     _subs = _SUBTIDS.get(_tid, [])
     _type_vals = [{"n": "全部", "v": ""}] + [{"n": n, "v": v} for n, v in _subs]
+    # 行顺序必须与网站一致: 类型→剧情→地区→语言→年份→字母→排序
+    # 字母首项网站是"字母"(不是"全部"), 对应空值
     _rows = [
         {"key": "type", "name": "类型", "value": _type_vals},
         {"key": "class", "name": "剧情", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["class"]]},
         {"key": "area", "name": "地区", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["area"]]},
         {"key": "lang", "name": "语言", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["lang"]]},
-        {"key": "letter", "name": "字母", "value": [{"n": "全部", "v": ""}] + [{"n": x, "v": x} for x in _d["letter"]]},
         {"key": "year", "name": "年份", "value": _YEARS},
+        {"key": "letter", "name": "字母", "value": [{"n": "字母", "v": ""}] + [{"n": x, "v": x} for x in _d["letter"]]},
         {"key": "by", "name": "排序", "value": _SORTS},
     ]
     FILTERS[_tid] = _rows
@@ -256,7 +259,7 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._stats_cache = {}
-        self.log("init: site=%s sid=%s | VER=20251220b (真机对齐: 短剧独立一级/筛选逐字/data-local图/线路JSON/尾页同步)" % (self.site_url, self.sion_id))
+        self.log("init: site=%s sid=%s | VER=20251220c (逐字复核: 排序仅2项去人气/字母首项字/年份在字母前/全5类7行一致)" % (self.site_url, self.sion_id))
 
     # -------- fetch 签名兼容 --------
     def _call_fetch(self, url, headers=None, timeout=None):
