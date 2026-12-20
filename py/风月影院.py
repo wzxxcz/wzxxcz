@@ -241,7 +241,7 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._stats_cache = {}   # tid -> (pagecount, total) 页1徽标现读缓存
-        self.log("init: site=%s | VER=20251220e (演员DOM/播放兜底/数量实证)" % self.site_url)
+        self.log("init: site=%s | VER=20251220g (真实HTML实证: 详情全字段/线路/去重)" % self.site_url)
 
     # -------- 真机 fetch 签名兼容层 (与盖章成功的 yiqiys.py 一致) --------
     # 不同壳子的 Spider.fetch 签名可能是 (url,headers,timeout)/(url,headers)/(url),
@@ -332,12 +332,18 @@ class Spider(Spider):
     # -------- 卡片/面板提取 --------
     def _card_list(self, html):
         videos = []
-        seen = set()
+        seen = set()       # 按 ID 去重
+        seen_name = set()  # 按标题去重: 网站模板每张卡写两遍, 同名不同ID也只留一个
         for rex in (_RE_CARD, _RE_CARD_LITE):
             for href, alt, pic, _score, remark in rex.findall(html):
                 if href in seen:
                     continue
+                nm = self._clean(alt)[:100]
+                if nm and nm in seen_name:
+                    continue
                 seen.add(href)
+                if nm:
+                    seen_name.add(nm)
                 videos.append({
                     "vod_id":      href,
                     "vod_name":    self._clean(alt)[:100],
@@ -657,13 +663,19 @@ class Spider(Spider):
             if m:
                 remark = self._clean(m.group(1)).split("/")[0]
 
-        # 元信息 (与网站详情行一字不差); 演员/导演限定主信息区, 防串推荐位
-        scope = self._detail_scope(html)
-        vtype = self._re_meta(html, _RE_VTYPE)
-        area = self._re_meta(html, _RE_AREA)
-        year = self._re_meta(html, _RE_YEAR)
-        actor = self._re_meta(scope, _RE_ACTOR)
-        director = self._re_meta(scope, _RE_DIRECTOR)
+        # 元信息: 一律用全文纯文本 label 解析。
+        # 教训: 曾用 _detail_scope 截取正文, 但 "iqy-vodlist" 在顶部导航/侧栏
+        # 出现得比主演早, 把主演/导演整段截掉 -> 详情页字段全空。全文解析最稳。
+        def clean_val(v):
+            return re.sub(r"\s+", " ", (v or "")).strip(" :　·,")
+        vtype = clean_val(self._meta_text(html, "分类")) or self._re_meta(html, _RE_VTYPE)
+        area = clean_val(self._meta_text(html, "地区")) or self._re_meta(html, _RE_AREA)
+        year = clean_val(self._meta_text(html, "年份")) or self._re_meta(html, _RE_YEAR)
+        actor = (clean_val(self._meta_text(html, "主演"))
+                 or clean_val(self._meta_text(html, "演员"))
+                 or self._re_meta(html, _RE_ACTOR))
+        director = (clean_val(self._meta_text(html, "导演"))
+                    or self._re_meta(html, _RE_DIRECTOR))
         score = self._re_meta(html, _RE_SCORE)
 
         # 简介多层兜底 + 前缀 (网站无简介时原文"暂无简介，敬请期待")
@@ -754,6 +766,28 @@ class Spider(Spider):
         except Exception:
             pass
         return ""
+
+    def _meta_text(self, html, label, maxlen=160):
+        """不依赖标签结构: 先把 HTML 洗成纯文本, 再按中文 label 取值。
+        到下一个已知 label 处截断, 兼容 <span>/<a>/纯文本 任意排版。"""
+        try:
+            text = self._clean(html)
+        except Exception:
+            return ""
+        pos = text.find(label + "：")
+        if pos < 0:
+            pos = text.find(label + ":")
+        if pos < 0:
+            return ""
+        seg = text[pos + len(label) + 1: pos + len(label) + 1 + maxlen]
+        for nxt in ("导演", "主演", "分类", "地区", "年份", "更新",
+                    "剧情", "简介", "语言", "片长"):
+            i = seg.find(nxt + "：")
+            if i < 0:
+                i = seg.find(nxt + ":")
+            if i >= 0:
+                seg = seg[:i]
+        return seg.strip(" :　·")[:120]
 
     # -------- 播放 --------
     def playerContent(self, flag, id, vipFlags):
