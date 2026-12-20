@@ -280,6 +280,8 @@ class Spider(Spider):
         self._play_cache = {}
         self._filter_cache = {}
         self._home_filters = {}
+        self._list_cache = {}
+        self._home_cards = []
         self.log("init: site=%s" % self.site_url)
 
     # ---------- 请求通道 ----------
@@ -551,6 +553,8 @@ class Spider(Spider):
                             seen.add(v["vod_id"])
                             merged.append(v)
                 videos = merged
+            if videos:
+                self._home_cards = videos
             self.log("home 推荐: %d 条" % len(videos))
             return {"list": videos}
         except Exception as e:
@@ -604,6 +608,11 @@ class Spider(Spider):
         return max(page, 1)
 
     def categoryContent(self, tid, pg, filter, extend):
+        """取分类页。冷启动（清缓存后）首屏请求极易偶发失败，
+        这里做「多轮 × 多变体地址」重试，并保留成功结果与首页卡片做兜底，
+        任何情况下都不把空列表交给壳子（空结果会被壳子写进缓存，必须清缓存才恢复）。"""
+        tid0 = str(tid or "1").strip() or "1"
+        page = 1
         try:
             if isinstance(extend, str):
                 try:
@@ -618,35 +627,69 @@ class Spider(Spider):
                 ext[k] = v
             page = int(pg) if str(pg).isdigit() and int(pg) > 0 else 1
             page = min(page, PAGE_CAP)
-            tid = str(tid or "1").strip() or "1"
+            tid = tid0
 
             # 子分类（类型行）优先决定 tid
             sub = str(ext.get("sub", "") or "").strip()
             if sub and re.match(r'^\d+$', sub):
                 tid = sub
 
+            ekey = json.dumps(ext, sort_keys=True, ensure_ascii=False)
+
             url = self._build_url(tid, page, ext)
-            html = self._get(url)
-            cards = self._parse_cards(html)
-            if not cards:
-                # 换等价地址重取（同一页、不改变排序与内容），躲开偶发拦截
-                alt = "%s/filter/id/%s.html?page=%d" % (self.site_url, tid, page)
-                for u2 in (url, alt):
-                    time.sleep(0.4)
-                    h2 = self._get(u2)
-                    c2 = self._parse_cards(h2)
-                    if c2:
-                        html, cards = h2, c2
+            cands = [url, "%s/filter/id/%s.html?page=%d" % (self.site_url, tid, page)]
+            if page == 1 and not ext:
+                # 首页频道页与「最新」列表同序，作为第三条等价通道
+                cands.append("%s/genre/%s.html" % (self.site_url, tid))
+
+            html, cards = "", []
+            for rnd in (1, 2, 3):
+                for u in (cands if rnd == 1 else cands[:2]):
+                    h = self._get(u, timeout=20)
+                    c = self._parse_cards(h)
+                    if c:
+                        html, cards = h, c
                         break
+                if cards:
+                    break
+                time.sleep(0.5 * rnd)
+
+            if not cards:
+                # 兜底 1：同条件/同页上一次成功的列表
+                cards = self._list_cache.get((tid, page, ekey)) or []
+            if not cards:
+                # 兜底 2：首页推荐卡片（站点可达就一定有片）
+                if not self._home_cards:
+                    try:
+                        self._home_cards = self._parse_cards(
+                            self._get(self.site_url + "/", timeout=20)) or []
+                    except Exception:
+                        pass
+                cards = list(self._home_cards)
+            if not cards:
+                # 兜底 3：任意页已缓存的成功结果
+                for v in self._list_cache.values():
+                    if v:
+                        cards = list(v)
+                        break
+
             pc = self._pagecount(html, page, cards)
+            if cards:
+                self._list_cache[(tid, page, ekey)] = list(cards)
             self.log("分类 tid=%s p=%d ext=%s -> %d 条 总页 %d"
                      % (tid, page, ext, len(cards), pc))
             return {"list": cards, "page": page, "pagecount": pc,
                     "limit": len(cards) or PAGE_LIMIT, "total": pc * PAGE_LIMIT}
         except Exception as e:
             self.log("categoryContent FAIL:", repr(e)[:120])
-            return {"list": [], "page": 1, "pagecount": 1,
-                    "limit": PAGE_LIMIT, "total": 0}
+            fallback = []
+            for v in list(self._list_cache.values()) + [self._home_cards]:
+                if v:
+                    fallback = list(v)
+                    break
+            return {"list": fallback, "page": page, "pagecount": 1,
+                    "limit": len(fallback) or PAGE_LIMIT,
+                    "total": (1 * PAGE_LIMIT) if fallback else 0}
 
     # ---------- 搜索（站点唯一真实通道：ajax/suggest JSON）----------
     def searchContent(self, key, quick, pg="1"):
