@@ -97,7 +97,16 @@ HOSTS = ["https://www.loldyw.com", "https://loldyw.com", "http://www.loldyw.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 PAGE_LIMIT = 36
-PAGE_CAP = 100
+# 站点侧栏片量快照（2026-12-20 网站实读）：tid -> (总片数, 总页数)。
+# 深翻页实测通畅（/filter/id/1/page/101.html 正常出片、尾页 19800），不封顶；
+# 快照仅作 total 零头与兜底页数，运行时以页面「尾页」锚实时页数为准（实时更新）。
+SITE_STATS = {
+    "1": (712773, 19800),   # 电影
+    "2": (119266, 3313),    # 电视剧
+    "3": (27236, 757),      # 综艺片
+    "4": (22322, 621),      # 动漫
+    "24": (72232, 2007),    # 短剧
+}
 # 壳子 SiteApi.homeContent() 里 homeContent(true)+homeVideoContent() 共用一次 30s 同步等待
 # （SiteViewModel.execute → Constant.TIMEOUT_VOD=30s，超时直接丢 Result.empty() ⇒ 连分类墙都没了）。
 # 冷启动 30s 里壳子还要先扣掉：配置重载 + Python 启动 + 脚本下载（PyLoader OkHttp 最长 15s）。
@@ -110,6 +119,17 @@ HOME_WAIT = 3.0         # homeContent 对预热的本地 Event 短等上限（�
 HOME_WAIT2 = 3.0        # homeVideoContent 补刀短等上限（两段总等待 ≤6s，绝不拖壳子超时）
 DEFAULT_PIC = "/template/three/statics/img/load.gif"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
+
+# 播放器配置实锤（/static/js/playerconfig.js 原文抓取，2026-12-20）：
+# lzm3u8 量子高清 ps=0 直链即播；其余四家线路 ps=1 站点挂 parse 页（广告中转），
+# 但四家 CDN 的 m3u8 直链在 H5 内核可直接播，故直链优先，解析失败才落 parse 页兜底。
+_PLAYER_PARSE = {
+    "jsm3u8": "https://jisuzyjx.com/play/?url=",       # 极速高清
+    "bfzym3u8": "https://play.baishancdn.com/?url=",   # 暴风超清
+    "dyttm3u8": "https://play.baishancdn.com/?url=",   # 天堂高清
+    "wjm3u8": "https://play.baishancdn.com/?url=",     # 无尽4K
+    "lzm3u8": "",                                      # 量子高清（直链，无 parse）
+}
 
 # 终极兜底（BOSS7）：硬编码真实影片（2026-12-20 站点实时接口实测取得真实 id/名/图链）。
 # 网络全灭 + 缓存全清 + 预热未就绪时首页也绝不空；点进去时网络已恢复，详情/播放照常解析。
@@ -162,7 +182,8 @@ def _same(names, with_all=True):
 _LETTERS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
             "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "0-9"]
 
-# 与站点实读面板逐项一致（2026-12-20 复核：电影 id6 / 电视剧 id2 / 短剧 id24 比对，0 差异）
+# 与站点实读面板逐项一致（2026-12-20 五分类 /filter/id/{1,13,3,4,24}.html 全量复核）：
+# 电影年份无 2011、电视剧年份带重复段、短剧只有类型/字母/排序三行，均为站点原样
 FILTERS = {
     "1": [
         _row("类型", "sub", [("动作片", "6"), ("喜剧片", "7"), ("爱情片", "8"), ("科幻片", "9"),
@@ -170,8 +191,8 @@ FILTERS = {
                             ("记录片", "12"), ("恐怖片", "39")]),
         _row("剧情", "class", _same([
             "喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪", "犯罪", "动画",
-            "奇幻", "武侠", "冒险", "枪战", "悬疑", "惊悚", "经典", "青春", "文艺", "微电影",
-            "古装", "历史", "运动", "农村", "儿童", "网络电影"])),
+            "奇幻", "武侠", "冒险", "枪战", "恐怖", "悬疑", "惊悚", "经典", "青春", "文艺",
+            "微电影", "古装", "历史", "运动", "农村", "儿童", "网络电影"])),
         _row("地区", "area", _same([
             "大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国", "德国",
             "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"])),
@@ -187,7 +208,12 @@ FILTERS = {
             "古装", "战争", "青春偶像", "喜剧", "家庭", "犯罪", "动作", "奇幻", "剧情",
             "历史", "经典", "乡村", "情景", "商战", "网剧", "其他"])),
         _row("地区", "area", _same(["内地", "韩国", "香港", "台湾", "日本", "美国", "泰国", "英国", "新加坡", "其他"])),
-        _row("年份", "year", _same([str(y) for y in range(2010, 2027)])),
+        # 年份行与站点逐字一致（2026-12-20 /filter/id/13.html 实读：先 2018→2010 降序，
+        # 再 2012→2019 升序（模板重复段），再 2020→2026；含重复年份，照抄不去重）
+        _row("年份", "year", _same([
+            "2018", "2017", "2016", "2015", "2014", "2013", "2012", "2011", "2010",
+            "2012", "2013", "2014", "2015", "2016", "2017", "2018", "2019",
+            "2020", "2021", "2022", "2023", "2024", "2025", "2026"])),
         _row("语言", "lang", _same(["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"])),
         _row("字母", "letter", _same(_LETTERS)),
         _row("排序", "by", [("时间", "time"), ("人气", "hits"), ("评分", "score")], with_all=False),
@@ -826,7 +852,7 @@ class Spider(_BaseSpider):
         try:
             self._ensure()
             ext = self._ext_dict(extend)
-            page = max(1, min(_atoi(pg, 1) or 1, PAGE_CAP))
+            page = max(1, _atoi(pg, 1) or 1)
             tid = str(tid or "").strip() or "1"
 
             sub = str(ext.pop("sub", "") or "").strip()
@@ -853,11 +879,28 @@ class Spider(_BaseSpider):
             if len(cards) > PAGE_LIMIT:
                 cards = cards[-PAGE_LIMIT:]
 
-            total = self._page_total(html)
-            pc = max(page, min(total, PAGE_CAP)) if cards else max(page, 1)
+            # 页数不封顶：深翻页实测通畅（/page/101 起正常出片），回传站点自己的真实 pagecount；
+            # 页码超出站点末页时收到站点末页口径（与网站一致）
+            pgc = self._page_total(html)
+            if pgc <= 1 and cards and not ext:
+                pgc = SITE_STATS.get(tid, (0, 0))[1] or 1
+            if cards:
+                pc = max(1, pgc)
+                page = max(1, min(page, pc))
+            else:
+                pc = max(page, 1)
+            # total 精确口径：主分类（无筛选）用快照零头，与侧栏片量逐个对齐；
+            # 有筛选时按整页估算（与站点差值 ≤1 页零头）
+            tail = PAGE_LIMIT
+            if not ext and tid in SITE_STATS:
+                _t, _p = SITE_STATS[tid]
+                _tail = _t - (_p - 1) * PAGE_LIMIT
+                if 1 <= _tail <= PAGE_LIMIT:
+                    tail = _tail
+            total = (pc - 1) * PAGE_LIMIT + tail
             self.log("cat tid=%s p=%d ext=%s -> %d/%d" % (tid, page, ext, len(cards), pc))
             return {"list": cards, "page": page, "pagecount": pc,
-                    "limit": len(cards) or PAGE_LIMIT, "total": pc * PAGE_LIMIT}
+                    "limit": len(cards) or PAGE_LIMIT, "total": total}
         except Exception as e:
             self.log("categoryContent FAIL", repr(e)[:120])
             return {"list": [], "page": 1, "pagecount": 1, "limit": PAGE_LIMIT, "total": 0}
@@ -1293,9 +1336,10 @@ class Spider(_BaseSpider):
 
     def _candidates(self, html):
         out = []
+        pflag = ""
         if not html:
-            return out
-        # ① MacCMS 标准 player_aaaa
+            return out, pflag
+        # ① MacCMS 标准 player_aaaa（flag 一并带出，供播放器配置决策）
         for blob in self._json_objs(html, "player_aaaa"):
             data = None
             try:
@@ -1303,6 +1347,8 @@ class Spider(_BaseSpider):
             except Exception:
                 data = None
             if isinstance(data, dict):
+                if not pflag:
+                    pflag = str(data.get("flag") or "").strip()
                 enc = data.get("encrypt", 0)
                 for key in ("url", "url2"):
                     u = data.get(key) or ""
@@ -1333,25 +1379,26 @@ class Spider(_BaseSpider):
             if u and u not in seen:
                 seen.add(u)
                 res.append(u)
-        return res
+        return res, pflag
 
     def _resolve(self, html, base_url, depth):
         embed = ""
-        for cand in self._candidates(html):
+        cands, pflag = self._candidates(html)
+        for cand in cands:
             u = self._fix_url(cand)
             inner = self._unwrap(u)
             if inner:
                 u = inner
             if self._is_media(u):
-                return u, embed
+                return u, embed, pflag
             if (not embed) and u.startswith("http") and u != base_url:
                 embed = u
                 if depth < 1:
                     sub_html = self._http(u, budget=6.0, expect="html")
-                    sub, _e = self._resolve(sub_html, u, depth + 1)
+                    sub, _e, _f = self._resolve(sub_html, u, depth + 1)
                     if sub:
-                        return sub, embed
-        return "", embed
+                        return sub, embed, _f or pflag
+        return "", embed, pflag
 
     def playerContent(self, flag, id, vipFlags):
         try:
@@ -1366,13 +1413,23 @@ class Spider(_BaseSpider):
             if hit and now - hit[0] < 600:
                 return hit[1]
             html = self._http(play_page, budget=PLAY_BUDGET, expect="html")
-            url, embed = self._resolve(html, play_page, 0)
+            url, embed, pflag = self._resolve(html, play_page, 0)
             if url:
+                # 直链优先：量子高清 ps=0 本就直链；极速/暴风/天堂/无尽四家 m3u8
+                # H5 内核可直接播（站点挂 parse 页只为广告中转）。
+                # 直播头只发 UA，不发 Referer（防 CDN 拒绝外站引用）。
                 res = {"parse": 0, "playUrl": "", "url": url,
-                       "header": {"User-Agent": UA, "Referer": play_page}}
+                       "header": {"User-Agent": UA}}
             elif embed:
-                res = {"parse": 1, "playUrl": "", "url": embed,
-                       "header": {"User-Agent": UA, "Referer": play_page}}
+                # 拿不到直链：按 playerconfig.js 实锤的 flag→parse 映射落站点自己的
+                # 解析页（壳子嗅探 parse 页取真实流），flag 未知才退回原嵌入页
+                pfx = _PLAYER_PARSE.get(str(pflag or "").strip())
+                if pfx:
+                    res = {"parse": 1, "playUrl": "", "url": pfx + urllib.parse.quote(embed, safe=""),
+                           "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
+                else:
+                    res = {"parse": 1, "playUrl": "", "url": embed,
+                           "header": {"User-Agent": UA, "Referer": play_page}}
             else:
                 res = {"parse": 1, "playUrl": "", "url": play_page,
                        "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
