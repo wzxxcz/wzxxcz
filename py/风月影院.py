@@ -79,21 +79,67 @@ CLASSES = [
     {"type_id": "24", "type_name": "短剧"},
 ]
 
-# 网站列表页筛选原文镜像: 排序(时间/人气/评分) + 首字母(全部/A-Z/0-9)
-_SORTS = [{"n": "时间", "v": "time"},
-          {"n": "人气", "v": "hits"},
-          {"n": "评分", "v": "score"}]
-_LETTERS = [{"n": "全部", "v": ""}] + \
-           [{"n": chr(c), "v": chr(c)} for c in range(65, 91)] + \
-           [{"n": "0-9", "v": "0-9"}]
+# 逐分类筛选面板: 逐字抄网站 /stack/id/{tid}.html 筛选区 (2026-12-20 抓包实证)
+# 结构 (name, key, [(显示名, 值), ...]); 值由网站自身 href 反解, type=子tid, 其余=URL词
+_FILTER_RAW = {
+    "1": [
+        ("类型", "type", [("全部",""), ("动作片","6"), ("喜剧片","7"), ("爱情片","8"), ("科幻片","9"), ("剧情片","10"), ("战争片","11"), ("动画片","41"), ("记录片","12"), ("恐怖片","39")]),
+        ("剧情", "class", [("全部",""), ("喜剧","喜剧"), ("爱情","爱情"), ("恐怖","恐怖"), ("动作","动作"), ("科幻","科幻"), ("剧情","剧情"), ("战争","战争"), ("警匪","警匪"), ("犯罪","犯罪"), ("动画","动画"), ("奇幻","奇幻"), ("武侠","武侠"), ("冒险","冒险"), ("枪战","枪战"), ("悬疑","悬疑"), ("惊悚","惊悚"), ("经典","经典"), ("青春","青春"), ("文艺","文艺"), ("微电影","微电影"), ("古装","古装"), ("历史","历史"), ("运动","运动"), ("农村","农村"), ("儿童","儿童"), ("网络电影","网络电影")]),
+        ("地区", "area", [("全部",""), ("大陆","大陆"), ("香港","香港"), ("台湾","台湾"), ("美国","美国"), ("法国","法国"), ("英国","英国"), ("日本","日本"), ("韩国","韩国"), ("德国","德国"), ("泰国","泰国"), ("印度","印度"), ("意大利","意大利"), ("西班牙","西班牙"), ("加拿大","加拿大"), ("其他","其他")]),
+        ("年份", "year", [("全部",""), ("2010","2010"), ("2012","2012"), ("2013","2013"), ("2014","2014"), ("2015","2015"), ("2016","2016"), ("2017","2017"), ("2018","2018"), ("2019","2019"), ("2020","2020"), ("2021","2021"), ("2022","2022"), ("2023","2023"), ("2024","2024"), ("2025","2025"), ("2026","2026")]),
+        ("语言", "lang", [("全部",""), ("国语","国语"), ("英语","英语"), ("粤语","粤语"), ("闽南语","闽南语"), ("韩语","韩语"), ("日语","日语"), ("法语","法语"), ("德语","德语"), ("其它","其它")]),
+        ("字母", "letter", [("全部",""), ("A","A"), ("B","B"), ("C","C"), ("D","D"), ("E","E"), ("F","F"), ("G","G"), ("H","H"), ("I","I"), ("J","J"), ("K","K"), ("L","L"), ("M","M"), ("N","N"), ("O","O"), ("P","P"), ("Q","Q"), ("R","R"), ("S","S"), ("T","T"), ("U","U"), ("V","V"), ("W","W"), ("X","X"), ("Y","Y"), ("Z","Z"), ("0-9","0-9")]),
+        ("排序", "by", [("时间","time"), ("人气","hits"), ("评分","score")]),
+    ],
+    "2": [
+        ("类型", "type", [("全部",""), ("国产剧","13"), ("香港剧","14"), ("韩国剧","15"), ("欧美剧","16"), ("台湾剧","22"), ("日本剧","21"), ("泰国剧","20"), ("海外剧","23")]),
+        ("剧情", "class", [("全部",""), ("古装","古装"), ("战争","战争"), ("青春偶像","青春偶像"), ("喜剧","喜剧"), ("家庭","家庭"), ("犯罪","犯罪"), ("动作","动作"), ("奇幻","奇幻"), ("剧情","剧情"), ("历史","历史"), ("经典","经典"), ("乡村","乡村"), ("情景","情景"), ("商战","商战"), ("网剧","网剧"), ("其他","其他")]),
+        ("地区", "area", [("全部",""), ("内地","内地"), ("韩国","韩国"), ("香港","香港"), ("台湾","台湾"), ("日本","日本"), ("美国","美国"), ("泰国","泰国"), ("英国","英国"), ("新加坡","新加坡"), ("其他","其他")]),
+        ("年份", "year", [("全部",""), ("2018","2018"), ("2017","2017"), ("2016","2016"), ("2015","2015"), ("2014","2014"), ("2013","2013"), ("2012","2012"), ("2011","2011"), ("2010","2010"), ("2019","2019"), ("2020","2020"), ("2021","2021"), ("2022","2022"), ("2023","2023"), ("2024","2024"), ("2025","2025"), ("2026","2026")]),
+        ("语言", "lang", [("全部",""), ("国语","国语"), ("英语","英语"), ("粤语","粤语"), ("闽南语","闽南语"), ("韩语","韩语"), ("日语","日语"), ("其它","其它")]),
+        ("字母", "letter", [("全部",""), ("A","A"), ("B","B"), ("C","C"), ("D","D"), ("E","E"), ("F","F"), ("G","G"), ("H","H"), ("I","I"), ("J","J"), ("K","K"), ("L","L"), ("M","M"), ("N","N"), ("O","O"), ("P","P"), ("Q","Q"), ("R","R"), ("S","S"), ("T","T"), ("U","U"), ("V","V"), ("W","W"), ("X","X"), ("Y","Y"), ("Z","Z"), ("0-9","0-9")]),
+        ("排序", "by", [("时间","time"), ("人气","hits"), ("评分","score")]),
+    ],
+    "3": [
+        ("类型", "type", [("全部",""), ("大陆综艺","25"), ("日韩综艺","26"), ("港台综艺","27"), ("欧美综艺","28")]),
+        ("剧情", "class", [("全部",""), ("选秀","选秀"), ("情感","情感"), ("访谈","访谈"), ("播报","播报"), ("旅游","旅游"), ("音乐","音乐"), ("美食","美食"), ("纪实","纪实"), ("曲艺","曲艺"), ("生活","生活"), ("游戏互动","游戏互动"), ("财经","财经"), ("求职","求职")]),
+        ("地区", "area", [("全部",""), ("内地","内地"), ("港台","港台"), ("日韩","日韩"), ("欧美","欧美")]),
+        ("年份", "year", [("全部",""), ("2018","2018"), ("2017","2017"), ("2016","2016"), ("2015","2015"), ("2014","2014"), ("2013","2013"), ("2012","2012"), ("2011","2011"), ("2010","2010"), ("2009","2009"), ("2008","2008"), ("2007","2007"), ("2006","2006"), ("2005","2005"), ("2004","2004")]),
+        ("语言", "lang", [("全部",""), ("国语","国语"), ("英语","英语"), ("粤语","粤语"), ("闽南语","闽南语"), ("韩语","韩语"), ("日语","日语"), ("其它","其它")]),
+        ("字母", "letter", [("全部",""), ("A","A"), ("B","B"), ("C","C"), ("D","D"), ("E","E"), ("F","F"), ("G","G"), ("H","H"), ("I","I"), ("J","J"), ("K","K"), ("L","L"), ("M","M"), ("N","N"), ("O","O"), ("P","P"), ("Q","Q"), ("R","R"), ("S","S"), ("T","T"), ("U","U"), ("V","V"), ("W","W"), ("X","X"), ("Y","Y"), ("Z","Z"), ("0-9","0-9")]),
+        ("排序", "by", [("时间","time"), ("人气","hits"), ("评分","score")]),
+    ],
+    "4": [
+        ("类型", "type", [("全部",""), ("国产动漫","29"), ("日本动漫","30"), ("港台动漫","42"), ("欧美动漫","31"), ("海外动漫","43")]),
+        ("剧情", "class", [("全部",""), ("情感","情感"), ("科幻","科幻"), ("热血","热血"), ("推理","推理"), ("搞笑","搞笑"), ("冒险","冒险"), ("萝莉","萝莉"), ("校园","校园"), ("动作","动作"), ("机战","机战"), ("运动","运动"), ("战争","战争"), ("少年","少年"), ("少女","少女"), ("社会","社会"), ("原创","原创"), ("亲子","亲子"), ("益智","益智"), ("励志","励志"), ("其他","其他")]),
+        ("地区", "area", [("全部",""), ("国产","国产"), ("日本","日本"), ("欧美","欧美"), ("其他","其他")]),
+        ("年份", "year", [("全部",""), ("2018","2018"), ("2017","2017"), ("2016","2016"), ("2015","2015"), ("2014","2014"), ("2013","2013"), ("2012","2012"), ("2011","2011"), ("2010","2010"), ("2009","2009"), ("2008","2008"), ("2007","2007"), ("2006","2006"), ("2005","2005"), ("2004","2004")]),
+        ("语言", "lang", [("全部",""), ("国语","国语"), ("英语","英语"), ("粤语","粤语"), ("闽南语","闽南语"), ("韩语","韩语"), ("日语","日语"), ("其它","其它")]),
+        ("字母", "letter", [("全部",""), ("A","A"), ("B","B"), ("C","C"), ("D","D"), ("E","E"), ("F","F"), ("G","G"), ("H","H"), ("I","I"), ("J","J"), ("K","K"), ("L","L"), ("M","M"), ("N","N"), ("O","O"), ("P","P"), ("Q","Q"), ("R","R"), ("S","S"), ("T","T"), ("U","U"), ("V","V"), ("W","W"), ("X","X"), ("Y","Y"), ("Z","Z"), ("0-9","0-9")]),
+        ("排序", "by", [("时间","time"), ("人气","hits"), ("评分","score")]),
+    ],
+    "24": [
+        ("类型", "type", [("全部",""), ("短剧大全","40"), ("AI漫剧","44")]),
+        ("字母", "letter", [("全部",""), ("A","A"), ("B","B"), ("C","C"), ("D","D"), ("E","E"), ("F","F"), ("G","G"), ("H","H"), ("I","I"), ("J","J"), ("K","K"), ("L","L"), ("M","M"), ("N","N"), ("O","O"), ("P","P"), ("Q","Q"), ("R","R"), ("S","S"), ("T","T"), ("U","U"), ("V","V"), ("W","W"), ("X","X"), ("Y","Y"), ("Z","Z"), ("0-9","0-9")]),
+        ("排序", "by", [("时间","time"), ("人气","hits"), ("评分","score")]),
+    ],
+}
+FILTERS = {tid: [(n,k,[{"n":a,"v":b} for a,b in vals]) for n,k,vals in dims]
+            for tid, dims in _FILTER_RAW.items()}
 
-FILTERS = {}
-for c in CLASSES:
-    FILTERS[c["type_id"]] = [
-        {"key": "sort_field", "name": "排序", "value": _SORTS},
-        {"key": "letter", "name": "字母", "value": _LETTERS},
-    ]
+# 子tid -> 所属一级分类 (防串类: 类型筛选值必须在当前分类子tid白名单内)
+_SUB2PARENT = {}
+for _pid, _dims in _FILTER_RAW.items():
+    for _n, _k, _vals in _dims:
+        if _k == "type":
+            for _nm, _v in _vals:
+                if _v:
+                    _SUB2PARENT[_v] = _pid
+for _c in CLASSES:
+    _SUB2PARENT.setdefault(_c["type_id"], _c["type_id"])
 
+# 维度 key 集合
+_DIM_KEYS = ("type", "class", "area", "year", "lang", "letter", "by")
 _SORT_CN = {"时间": "time", "最新": "time", "按更新": "time", "time": "time",
             "人气": "hits", "热门": "hits", "hits": "hits",
             "评分": "score", "score": "score"}
@@ -207,8 +253,14 @@ class Spider(Spider):
                     text = rsp.text or ""
                 else:
                     text = rsp.content.decode("utf-8", "ignore")
-                # CF 520/522/524 错误页极短, 直接重试
-                if len(text) > 1000:
+                # CF 520/522/524 错误页: 必须识别并重试, 绝不能当成功内容返回
+                # 否则筛选页拿到错误页/未筛选缓存页 -> 结果错乱串类 (本次返工根因之一)
+                low = text[:1500].lower()
+                is_err = (len(text) < 1000 or
+                          "520:" in low or "web server is returning" in low or
+                          "522:" in low or "524:" in low or
+                          "error code:" in low or "cloudflare" in low and len(text) < 12000)
+                if not is_err:
                     return text
                 last = text
                 self.log("  第%d次响应异常(len=%d), 重试: %s" %
@@ -288,18 +340,17 @@ class Spider(Spider):
         return self._card_list(html)
 
     def _extract_lane(self, html):
-        """lane 聚合页 (网站第2页起形态): 跳过'推荐'面板, 其余子类面板全部保留"""
-        videos = []
-        seen = set()
+        """lane 列表页 (网站第2页起形态): 跳过'推荐'面板, 只取卡片最多的主列表面板。
+        绝不合并多个子类面板——否则父分类页会把各子类卡片混进来(串类根源)。"""
+        best = ""
+        best_n = 0
         for title, seg in self._panels(html):
             if "推荐" in title:
                 continue
-            for v in self._card_list(seg):
-                if v["vod_id"] in seen:
-                    continue
-                seen.add(v["vod_id"])
-                videos.append(v)
-        return videos
+            n = len(re.findall(r'class="iqy-vodlist__thumb', seg))
+            if n > best_n:
+                best_n, best = n, seg
+        return self._card_list(best) if best else self._card_list(html)
 
     def _extract_home(self, html):
         """首页: 全部卡片去重"""
@@ -345,27 +396,60 @@ class Spider(Spider):
         self._stats_cache[str(tid)] = (pagecount, total)
         return pagecount, total
 
-    def _norm_filter(self, kind, val):
-        """筛选值清洗: 防 '全部'/显示名污染 URL"""
+    def _norm_filter(self, kind, val, tid=None):
+        """筛选值清洗: 值必须命中本分类面板白名单才生效 (防串类/脏值)。
+
+        TVBox 壳子可能回传显示名(如"国产剧")或值(如"13"), 两者都接受;
+        但任何值必须属于 tid 对应分类的该维度面板, 否则一律丢弃回落空。
+        """
         if val in (None, "", "全部", -1, "-1"):
             return ""
         val = str(val).strip()
+        if not val:
+            return ""
         if kind == "sort":
             return _SORT_CN.get(val, "")
-        if kind == "letter":
-            if re.match(r'^[A-Z]$', val) or val == "0-9":
-                return val
+
+        # 找到 tid 分类的该维度面板
+        dims = FILTERS.get(str(tid), [])
+        opts = []
+        for n, k, vals in dims:
+            if k == kind:
+                opts = vals
+                break
+        if not opts:
             return ""
+        for o in opts:  # o = {"n":显示名, "v":值}
+            if val == o["n"] or val == o["v"]:
+                return o["v"]
         return ""
 
-    def _build_stack_url2(self, tid, by="", letter=""):
+    def _parent_of(self, tid):
+        return _SUB2PARENT.get(str(tid), str(tid))
+
+    def _build_stack_url(self, tid, by="", cls="", area="", year="", lang="", letter=""):
+        """mytheme stack 路由: by/class/area 在 id 前, year/lang/letter 在 id 后。
+        段序源自网站筛选面板 href 实证 + 组合链接 /stack/by/{b}/id/{t}/letter/{L}.html。
+        """
         u = self.site_url + "/stack"
         if by:
             u += "/by/" + by
+        if cls:
+            u += "/class/" + urllib.parse.quote(cls)
+        if area:
+            u += "/area/" + urllib.parse.quote(area)
         u += "/id/" + str(tid)
+        if year:
+            u += "/year/" + year
+        if lang:
+            u += "/lang/" + urllib.parse.quote(lang)
         if letter:
             u += "/letter/" + urllib.parse.quote(letter)
         return u + ".html"
+
+    def _build_stack_url2(self, tid, by="", letter=""):
+        """兼容旧调用: 仅排序+字母"""
+        return self._build_stack_url(tid, by=by, letter=letter)
 
     def _build_lane_url(self, tid, page):
         return "%s/lane/%s-%d.html" % (self.site_url, tid, page)
@@ -385,6 +469,34 @@ class Spider(Spider):
         videos = self._extract_home(html)
         return {"list": videos[:40]}
 
+    # 兼容: 老壳子只传 sort_field/letter; 新壳子传 type/class/area/year/lang/letter/by
+    def _read_extend(self, tid, extend):
+        """返回清洗后的六维值 dict; 全部按本分类面板白名单校验 (防串类核心)。"""
+        parent = self._parent_of(tid)
+        def g(*keys):
+            for k in keys:
+                if k in extend and extend[k] not in (None, ""):
+                    return extend[k]
+            return ""
+        raw = {
+            "type":   g("type", "category", "cat"),
+            "class":  g("class", "plot", "剧情"),
+            "area":   g("area", "region", "地区"),
+            "year":   g("year", "年份"),
+            "lang":   g("lang", "language", "语言"),
+            "letter": g("letter", "初始", "字母"),
+            "by":     g("by", "sort_field", "sort", "排序"),
+        }
+        out = {}
+        for k, v in raw.items():
+            out[k] = self._norm_filter(k, v, parent)
+        # type 切子tid: 值必须是本分类的子tid白名单
+        if out["type"] and out["type"] not in _SUB2PARENT:
+            out["type"] = ""
+        if out["type"] and _SUB2PARENT.get(out["type"]) != parent:
+            out["type"] = ""  # 串类值丢弃
+        return out
+
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if pg else 1
         if isinstance(extend, str):
@@ -395,50 +507,61 @@ class Spider(Spider):
         if not extend:
             extend = {}
 
-        by = self._norm_filter("sort", extend.get("sort_field"))
-        letter = self._norm_filter("letter", extend.get("letter"))
+        f = self._read_extend(tid, extend)
+        # 类型 -> 切子tid (网站把子分类也做成 /stack/id/{子tid}.html)
+        url_tid = f["type"] or str(tid)
+        by, cls, area = f["by"], f["class"], f["area"]
+        year, lang, letter = f["year"], f["lang"], f["letter"]
+        has_filter = any((cls, area, year, lang, letter))
 
-        # 第1页(含筛选)走 stack 列表页(徽标+筛选, 与网站一致); 第2页起走 lane 聚合页(网站翻页原文)
-        # 兜底链: stack 520 耗尽 → lane/{tid}-{page} → lane/{tid} (CF 缓存命中率高, 绝不空)
+        self.log("category tid=%s pg=%s f=%s url_tid=%s" %
+                 (tid, page, f, url_tid))
+
+        # 第1页(含筛选): stack 列表页, 徽标实时可读, 与网站逐项对应
+        # 第2页起: 网站翻页形态是 lane 聚合页; 筛选态则保持 stack 分类纯净不带跨类面板
         videos = []
+        html = ""
         if page <= 1:
-            url = self._build_stack_url2(tid, by, letter)
-            self.log("category p1: %s" % url)
+            url = self._build_stack_url(url_tid, by, cls, area, year, lang, letter)
+            self.log("  stack: %s" % url)
             html = self._fetch(url)
             videos = self._extract_stack(html)
-            if not videos:
-                self.log("  stack 空, 兜底 lane 聚合页")
-                url2 = self._build_lane_url(tid, page)
-                html2 = self._fetch(url2, retries=3)
-                videos = self._extract_lane(html2)
-                if videos:
-                    html = html2
-                if not videos:
-                    html2 = self._fetch(self.site_url + "/lane/" + str(tid) + ".html", retries=3)
-                    videos = self._extract_lane(html2)
-                    if videos:
-                        html = html2
-        else:
-            url = self._build_lane_url(tid, page)
-            self.log("category p%d: %s" % (page, url))
-            html = self._fetch(url)
-            videos = self._extract_lane(html)
+            # 组合叠加若空(网站不支持多维叠加, 陷阱55): 逐个单维重试
+            if not videos and sum(1 for x in (cls, area, year, lang, letter) if x) > 1:
+                for k, v in (("class", cls), ("area", area), ("year", year),
+                             ("lang", lang), ("letter", letter)):
+                    if not v:
+                        continue
+                    one = self._build_stack_url(url_tid, by=by, **{k: v})
+                    self.log("  组合降级单维: %s" % one)
+                    h2 = self._fetch(one, retries=4)
+                    vids2 = self._extract_stack(h2)
+                    if vids2:
+                        videos, html = vids2, h2
+                        break
+        if not videos:
+            # 无筛选第1页兜底 lane 聚合页 (CF 缓存命中率高)
+            if page <= 1:
+                for u in (self._build_lane_url(url_tid, page),
+                          self.site_url + "/lane/" + str(url_tid) + ".html"):
+                    h2 = self._fetch(u, retries=3)
+                    vids2 = self._extract_lane(h2)
+                    if vids2:
+                        videos, html = vids2, h2
+                        break
+            else:
+                url = self._build_lane_url(url_tid, page)
+                self.log("  lane p%d: %s" % (page, url))
+                html = self._fetch(url)
+                videos = self._extract_lane(html)
 
         self.log("  HTML 长度: %d, 卡片: %d" % (len(html), len(videos)))
-
-        pagecount, total = self._page_info(html, tid)
+        pagecount, total = self._page_info(html, url_tid)
         if page > 1 and len(videos) == 0:
-            # lane 页失败兜底: 回退用缓存数量保持结构完整
-            pagecount, total = self._stats_cache.get(
-                str(tid), (page, page * 36))
-
-        self.log("  最终: %d 条, 页 %d/%d, 总数 %s" %
-                 (len(videos), page, pagecount, total))
-
-        return {
-            "list": videos, "page": page, "pagecount": pagecount,
-            "limit": 36, "total": total,
-        }
+            pagecount, total = self._stats_cache.get(str(url_tid), (page, page * 36))
+        self.log("  最终: %d 条, 页 %d/%d, 总数 %s" % (len(videos), page, pagecount, total))
+        return {"list": videos, "page": page, "pagecount": pagecount,
+                "limit": 36, "total": total}
 
     def searchContent(self, key, quick, pg="1"):
         page = int(pg) if pg else 1
