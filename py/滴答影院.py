@@ -18,14 +18,16 @@
       站点自身对 page>100 一律回落第 100 页，脚本封顶 100。
 列表区: 「最新XX」标题之后、分页「尾页」之前；顶部「XX推荐」、底部「XX榜」不计入。
 
-V4 网络层（击杀"清缓存后空白"）:
-  - 响应校验：Cloudflare 520/403 错误页一律判失败 → 立即换下一通道重试（源站抽风多发，
-    浏览器也是靠自动重试才"秒开"，脚本同思路）。
-  - 通道序：壳子 fetch(requests) ×2 → urllib ×1 → 备用域名；全程硬预算，绝不拖满壳子 30s。
-  - 域名池：www.loldyw.com / loldyw.com，成功域名粘性记忆（进程级）。
-  - 首页末次成功结果进程级缓存：homeContent 与 homeVideoContent 共享一次抓取；
-    抓取失败时回退上次成功卡片，首页不再空。
-  - IPv4 优先：设备有 IPv6 时 Cloudflare v6 链路不稳，强制先走 A 记录。
+V5 架构（照盖章陷阱138/BOSS7 首屏铁律重构）:
+  - init/homeContent/homeVideoContent 一律零网络毫秒级返回（真机弱 CPU 首屏同步联网必被壳子判空，
+    连分类导航一起拖空——陷阱138 十轮盖章结论）。
+  - 首屏数据三级本地链：后台预热数据 _WARM → 进程末次成功缓存 _LAST_HOME → 硬编码真实影片兜底
+    FALLBACK_CARDS（网络全灭+缓存全清也绝不空，BOSS7 终极兜底）。
+  - 真实数据由 init 起的 daemon 线程异步抓（只 start 不 wait），抓到写 _WARM 并回填缓存；
+    首屏对预热只做本地 Event 短等（盖章 libvio 模式，≤4s，数据一到立即放行，绝不同步联网）。
+  - 后台线程绝不碰 self.fetch（真机子线程 fetch 非线程安全，静默返回空——陷阱139），
+    自带独立网络栈：requests.Session（Cookie 持久化，对齐浏览器）→ 标准库 urllib。
+  - 分类/详情/搜索/播放为二级页面，允许有界同步取页（硬预算 + 响应验真 + 多域名重试）。
 
 简介统一加锁定前缀（逐字不可改）。
 """
@@ -34,25 +36,34 @@ import sys
 import json
 import time
 import socket
+import threading
 import urllib.parse
 
 sys.path.append('..')
 
-# ---- 优先 IPv4：有 A 记录只走 IPv4；无 A 记录时回退系统原解析（不因纯 IPv6 环境失效）----
-_orig_getaddrinfo = socket.getaddrinfo
+_addr_patched = [False]
 
 
-def _ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+def _patch_ipv4():
+    """IPv4 优先（A 记录优先，无 A 回退系统解析）；exec 零副作用，只在 init 时挂一次。"""
+    if _addr_patched[0]:
+        return
     try:
-        v4 = _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
-        if v4:
-            return v4
+        _orig = socket.getaddrinfo
+
+        def _ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
+            try:
+                v4 = _orig(host, port, socket.AF_INET, type, proto, flags)
+                if v4:
+                    return v4
+            except Exception:
+                pass
+            return _orig(host, port, family, type, proto, flags)
+
+        socket.getaddrinfo = _ipv4_first
+        _addr_patched[0] = True
     except Exception:
         pass
-    return _orig_getaddrinfo(host, port, family, type, proto, flags)
-
-
-socket.getaddrinfo = _ipv4_first
 
 try:
     from base.spider import Spider as _BaseSpider
@@ -82,21 +93,48 @@ except Exception:
             pass
 
 
-HOSTS = ["https://www.loldyw.com", "https://loldyw.com"]
+HOSTS = ["https://www.loldyw.com", "https://loldyw.com", "http://www.loldyw.com"]
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 PAGE_LIMIT = 36
 PAGE_CAP = 100
 # 壳子 SiteApi.homeContent() 里 homeContent(true)+homeVideoContent() 共用一次 30s 同步等待
-# （SiteViewModel.execute → Constant.TIMEOUT_VOD=30s，超时直接丢 Result.empty() ⇒ 首页空白）。
-# 冷启动时壳子还要先花 ~15s 下载脚本 + Python 启动，所以每次取页自带硬预算，绝不拖满 30s。
-HOME_BUDGET = 10.0
-CAT_BUDGET = 16.0
-DETAIL_BUDGET = 14.0
+# （SiteViewModel.execute → Constant.TIMEOUT_VOD=30s，超时直接丢 Result.empty() ⇒ 连分类墙都没了）。
+# 冷启动 30s 里壳子还要先扣掉：配置重载 + Python 启动 + 脚本下载（PyLoader OkHttp 最长 15s）。
+# 但 V5 首屏三方法已零网络毫秒级返回（陷阱138 铁律），首页路径只剩本地等待，无撞线风险。
+CAT_BUDGET = 12.0
+DETAIL_BUDGET = 12.0
 PLAY_BUDGET = 10.0
 SEARCH_BUDGET = 8.0
+HOME_WAIT = 3.0         # homeContent 对预热的本地 Event 短等上限（数据一到立即放行）
+HOME_WAIT2 = 3.0        # homeVideoContent 补刀短等上限（两段总等待 ≤6s，绝不拖壳子超时）
 DEFAULT_PIC = "/template/three/statics/img/load.gif"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
+
+# 终极兜底（BOSS7）：硬编码真实影片（2026-12-20 站点实时接口实测取得真实 id/名/图链）。
+# 网络全灭 + 缓存全清 + 预热未就绪时首页也绝不空；点进去时网络已恢复，详情/播放照常解析。
+FALLBACK_CARDS = [
+    {"vod_id": "/film/978528f.html", "vod_name": "春色韫韫之疯王爷把我当掌心宝第二季",
+     "vod_pic": "https://p.lzp261211.com/upload/vod/20261220-1/52b416e2f21e4b16a1376bbd94c98969.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978511f.html", "vod_name": "怒踹太子后错撩摄政王",
+     "vod_pic": "https://p.lzp261211.com/upload/vod/20261220-1/2db640096af706a7e5d7ec87e22dade4.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978487f.html", "vod_name": "穿越成陪葬妃，我与王爷共夺天下",
+     "vod_pic": "https://p.lzp261211.com/upload/vod/20261220-1/8a98c82d1a4f81e382b9430495afa921.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978467f.html", "vod_name": "锦帐春深：错嫁纨绔王爷",
+     "vod_pic": "https://p.lzp261211.com/upload/vod/20261220-1/d6d5c837b113d2abc3869cdeb663c5be.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978454f.html", "vod_name": "战神归来：猎王的养家路",
+     "vod_pic": "https://pic.wujintupian.com/upload/vod/20261220-1/d913e1dd6bd4440ab9e9b1579ab63598.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978433f.html", "vod_name": "二嫁侯门，王爷他蓄谋已久",
+     "vod_pic": "https://p.lzp261211.com/upload/vod/20261220-1/16d830c95b9e58fad43976274529fa04.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978407f.html", "vod_name": "快逃，大王又来巡山啦！",
+     "vod_pic": "https://p.lzp261211.com/upload/vod/20261220-1/9e5141f3d4f6a2a1fe82d05e514587ff.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978384f.html", "vod_name": "我是恋综王牌男嘉宾",
+     "vod_pic": "https://pic.youkupic.com/upload/vod/20261220-1/c0d99de476c3d9197aa15c8fefd88f53.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/978295f.html", "vod_name": "史前传承，透视医王",
+     "vod_pic": "https://pic.wujintupian.com/upload/vod/20261219-1/46765ad09878064c38b8247e37b7edd1.jpg", "vod_remarks": "已完结"},
+    {"vod_id": "/film/753103f.html", "vod_name": "金牌调解",
+     "vod_pic": "https://pic.wujintupian.com/upload/vod/20260630-1/8ca6bff4624c6dc4d41acaf1fda27176.jpg", "vod_remarks": "更新至第20261219期"},
+]
 
 # 成人/伦理类黑名单：纯 ID 精确剔除（不用标题词，避免误杀）。本站未见该类频道，保持空集。
 ADULT_IDS = set()
@@ -205,9 +243,12 @@ _INTRO_STOPS = ("播放地址", "观众心声", "相关推荐", "猜你喜欢", 
 _CF_ERR_MARKS = ("cf-error-details", "Error code 5", "error code: 10",
                  "Attention Required", "cf-browser-verification")
 
-# 进程级共享状态：粘性域名 + 首页末次成功缓存（spider 实例被壳子重建时也保留）
+# 进程级共享状态：粘性域名 + 首页末次成功缓存 + 预热数据/事件 + 会话（Cookie 持久化）
 _GOOD_HOST_IDX = [0]
 _LAST_HOME = {"cards": [], "ts": 0.0}
+_HOME_T0 = [0.0]
+_WARM = {"cards": None, "ev": threading.Event(), "started": False}
+_SESS = [None]
 
 
 def _atoi(v, default=0):
@@ -263,10 +304,78 @@ class Spider(_BaseSpider):
             }
             self.default_pic = DEFAULT_PIC
             self._play_cache = {}
-            self._home_ts = 0.0
+            _patch_ipv4()
+            self._start_warm()    # 只 start 不 wait，init 毫秒级返回（陷阱138 铁律）
             self.log("init site=" + self.site_url)
         except Exception as e:
             self.log("init FAIL", repr(e)[:120])
+
+    # ================= 后台预热（独立网络栈，绝不碰 self.fetch） =================
+    def _warm_fetch(self, url, timeout=9):
+        """预热线程专用取页：requests.Session（Cookie 持久化）→ 标准库 urllib，
+        不用 self.fetch（真机子线程 fetch 非线程安全，静默返回空——陷阱139）。"""
+        h = dict(self.headers)
+        sess = self._get_sess()
+        if sess is not None:
+            try:
+                r = sess.get(url, headers=h, timeout=timeout, verify=False)
+                r.encoding = "utf-8"
+                return r.text or ""
+            except Exception as e:
+                self.log("warm sess FAIL", url, repr(e)[:80])
+        return self._urllib_get(url, timeout=timeout, headers=h)
+
+    def _start_warm(self):
+        """起 daemon 预热线程（只 start 不 wait）；预热失败自动重试（自愈窗口 ~40s）。"""
+        try:
+            if _WARM["started"]:
+                return
+            _WARM["started"] = True
+            t = threading.Thread(target=self._warm_worker, daemon=True)
+            t.start()
+        except Exception as e:
+            self.log("warm start FAIL", repr(e)[:80])
+
+    def _warm_worker(self):
+        """后台抓首页卡片写 _WARM；失败重试 5 轮（每轮 4 段域名 × 2 通道），网络晚就绪也能补上。"""
+        for rnd in range(5):
+            for path in ("/", "/filter/id/1.html"):
+                idx = _GOOD_HOST_IDX[0] if 0 <= _GOOD_HOST_IDX[0] < len(HOSTS) else 0
+                for host in [HOSTS[idx]] + [x for i, x in enumerate(HOSTS) if i != idx]:
+                    try:
+                        html = self._warm_fetch(host + path, timeout=9)
+                        if not self._valid(html, "html"):
+                            continue
+                        cards = self._parse_cards(html, home=(path == "/"))
+                        if not cards and path == "/":
+                            cards = self._parse_cards(html)
+                        if cards:
+                            if path != "/" and _WARM["cards"]:
+                                break
+                            _WARM["cards"] = cards
+                            _LAST_HOME["cards"] = cards
+                            _LAST_HOME["ts"] = time.time()
+                            _WARM["ev"].set()
+                            self.log("warm OK %d cards (round %d)" % (len(cards), rnd + 1))
+                            return
+                    except Exception as e:
+                        self.log("warm FAIL", repr(e)[:80])
+            # 预热未成 → 等 8s 再来一轮（网络晚就绪自愈）
+            time.sleep(8.0)
+        self.log("warm giveup -> 首屏走兜底链")
+
+    def _local_cards(self, wait=0.0):
+        """首页三级本地链（零同步网络）：预热数据（Event 短等）→ 进程缓存 → 硬编码兜底。"""
+        try:
+            if wait > 0 and not _WARM["ev"].is_set():
+                _WARM["ev"].wait(wait)          # 本地等待，数据一到立即放行
+        except Exception:
+            pass
+        if _WARM.get("cards"):
+            return _WARM["cards"]
+        if _LAST_HOME.get("cards"):
+            return _LAST_HOME["cards"]
+        return FALLBACK_CARDS
 
     def _ensure(self):
         """任何回调先于 init 到达时自愈，不依赖 init 一定被调用过。"""
@@ -287,6 +396,9 @@ class Spider(_BaseSpider):
         try:
             if rsp is None:
                 return ""
+            # 部分壳子 base.fetch 直接返回 str（盖章文档：返回值是 str 不是 Response）
+            if isinstance(rsp, str):
+                return rsp
             t = getattr(rsp, "text", None)
             if callable(t):
                 try:
@@ -347,8 +459,46 @@ class Spider(_BaseSpider):
             self.log("urllib FAIL", url, repr(e)[:100])
             return ""
 
+    def _get_sess(self):
+        """进程级 requests.Session：复用连接 + 持久化 Cookie（CF __cf_bm），
+        对齐浏览器行为；requests 不可用时返回 None 走壳子 fetch。"""
+        if _SESS[0] is not None:
+            return _SESS[0]
+        try:
+            import requests as _requests
+            try:
+                import urllib3
+                urllib3.disable_warnings()
+            except Exception:
+                pass
+            s = _requests.Session()
+            s.verify = False
+            s.headers.update({"User-Agent": UA})
+            _SESS[0] = s
+            return s
+        except Exception:
+            return None
+
     def _try_one(self, url, ct, rt, h):
-        """单次请求：壳子 fetch（requests）优先，元组超时不支持就退化单值。"""
+        """单次请求：优先会话内 requests（带 Cookie），失败退壳子 fetch。"""
+        sess = self._get_sess()
+        if sess is not None:
+            try:
+                r = sess.get(url, headers=h, timeout=(ct, rt), verify=False,
+                             allow_redirects=True)
+                r.encoding = "utf-8"
+                return r.text or ""
+            except TypeError:
+                try:
+                    r = sess.get(url, headers=h, timeout=max(1.0, ct + rt), verify=False)
+                    r.encoding = "utf-8"
+                    return r.text or ""
+                except Exception as e:
+                    self.log("sess FAIL", url, repr(e)[:90])
+                    return ""
+            except Exception as e:
+                self.log("sess FAIL", url, repr(e)[:90])
+                return ""
         try:
             try:
                 rsp = self.fetch(url, headers=h, timeout=(ct, rt))
@@ -366,8 +516,8 @@ class Spider(_BaseSpider):
         绝不 sleep 空耗预算。"""
         t0 = time.time()
         total = float(budget or 10.0)
-        if total > 20.0:
-            total = 20.0
+        if total > 12.0:
+            total = 12.0
         h = dict(self.headers)
         if headers:
             h.update(headers)
@@ -596,43 +746,21 @@ class Spider(_BaseSpider):
         return 1
 
     # ================= 首页 =================
-    def _home_fetch(self, budget=None):
-        """抓首页并解析卡片；成功则更新进程级缓存，失败保留旧缓存。"""
-        b = float(budget or HOME_BUDGET)
-        html = self._http("/", budget=b, expect="html")
-        cards = []
-        if html:
-            cards = self._parse_cards(html, home=True)
-            if not cards:
-                cards = self._parse_cards(html)
-        if not cards and html:
-            # 首页结构异常时用电影第一页兜底（站内「最新」同序），只再花一次小预算
-            html2 = self._http("/filter/id/1.html", budget=min(6.0, b), expect="html")
-            if html2:
-                cards = self._parse_cards(html2)
-        if cards:
-            _LAST_HOME["cards"] = cards
-            _LAST_HOME["ts"] = time.time()
-        return cards
-
     def homeContent(self, filter=False):
+        """首屏零同步网络（陷阱138 铁律）：类目墙静态秒回 + 首页卡片走三级本地链。
+        对预热线程只做本地 Event 短等（≤3s，数据一到立即放行），真机弱 CPU 也不超时。"""
         try:
             self._ensure()
-            cards = []
-            try:
-                cards = self._home_fetch()
-            except Exception as e:
-                self.log("home fetch FAIL", repr(e)[:90])
-            if not cards:
-                # 抓取失败 → 回退进程级末次成功缓存（首页不空的关键）
-                cards = _LAST_HOME.get("cards") or []
+            self._start_warm()
+            _HOME_T0[0] = time.time()
+            cards = self._local_cards(wait=HOME_WAIT)
             fs = {}
             for c in CLASSES:
                 fs[c["type_id"]] = FILTERS.get(c["type_id"], [])
             res = {"class": CLASSES, "filters": fs}
             if cards:
                 # 壳子 SiteApi.homeContent：homeContent 的 list 与 homeVideoContent 的 list
-                # 二选一取非空；这里也带上首页卡片，任一返回为空首页都有片。
+                # 二选一取非空；这里也带上卡片，任一返回为空首页都有片。
                 res["list"] = cards[:60]
             self.log("homeContent -> %d" % len(cards))
             return res
@@ -641,23 +769,20 @@ class Spider(_BaseSpider):
             return {"class": CLASSES, "filters": {}}
 
     def homeVideoContent(self):
+        """首屏零同步网络（BOSS7 铁律）：本地三级链毫秒级返回，绝不发请求。
+        预热未就绪时返回硬编码真实影片兜底，网络全灭+缓存全清也绝不空。"""
         try:
             self._ensure()
-            fresh = (time.time() - float(_LAST_HOME.get("ts") or 0)) < 12.0
-            if fresh and _LAST_HOME.get("cards"):
-                cards = _LAST_HOME["cards"]          # homeContent 刚取过，直接复用（零请求）
-            else:
-                try:
-                    cards = self._home_fetch(budget=8.0)
-                except Exception:
-                    cards = []
-                if not cards:
-                    cards = _LAST_HOME.get("cards") or []
+            self._start_warm()
+            # 两段总等待刚性 ≤6s：homeContent 已等过的时间从这里扣掉
+            elapsed = (time.time() - _HOME_T0[0]) if _HOME_T0[0] else HOME_WAIT
+            wait2 = max(0.5, min(HOME_WAIT2, 6.0 - elapsed))
+            cards = self._local_cards(wait=wait2)
             self.log("homeVideo -> %d" % len(cards))
             return {"list": (cards or [])[:60]}
         except Exception as e:
             self.log("homeVideoContent FAIL", repr(e)[:120])
-            return {"list": []}
+            return {"list": FALLBACK_CARDS[:60]}
 
     # ================= 分类 =================
     def _ext_dict(self, extend):
