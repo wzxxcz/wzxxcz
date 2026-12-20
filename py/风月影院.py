@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-风月影院 nbspwww.zhongjie-solar.com | TVBox Python 爬虫 
+风月影院 nbspwww.zhongjie-solar.com | TVBox Python 爬虫
 关键:
   - MacCMS10 + mytheme(qqtv) 自定义路由家族:
       列表页 /stack/id/{tid}.html (36部/页, 徽标 1/N, 筛选=排序+字母, 组合 /stack/by/{by}/id/{tid}/letter/{L}.html)
@@ -124,8 +124,12 @@ _FILTER_RAW = {
         ("排序", "by", [("时间","time"), ("人气","hits"), ("评分","score")]),
     ],
 }
-FILTERS = {tid: [(n,k,[{"n":a,"v":b} for a,b in vals]) for n,k,vals in dims]
-            for tid, dims in _FILTER_RAW.items()}
+# 输出给 TVBox 的筛选面板必须是 dict: {"key","name","value"}
+# (与真机盖章成功的 yiqiys.py 完全一致; 用 tuple 会被壳子解析失败 -> 首页全空)
+FILTERS = {tid: [{"key": k, "name": n,
+                  "value": [{"n": a, "v": b} for a, b in vals]}
+                 for n, k, vals in dims]
+           for tid, dims in _FILTER_RAW.items()}
 
 # 子tid -> 所属一级分类 (防串类: 类型筛选值必须在当前分类子tid白名单内)
 _SUB2PARENT = {}
@@ -235,12 +239,38 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._stats_cache = {}   # tid -> (pagecount, total) 页1徽标现读缓存
-        self.log("init: site=%s" % self.site_url)
+        self.log("init: site=%s | VER=20251220d (filters dict/排序别名/fetch兼容)" % self.site_url)
+
+    # -------- 真机 fetch 签名兼容层 (与盖章成功的 yiqiys.py 一致) --------
+    # 不同壳子的 Spider.fetch 签名可能是 (url,headers,timeout)/(url,headers)/(url),
+    # 直接写死三参数会 TypeError -> 每次重试都失败 -> 全站"什么都没有"。
+    def _call_fetch(self, url, headers=None, timeout=None):
+        tries = []
+        if headers is not None and timeout is not None:
+            tries.append(lambda: self.fetch(url, headers=headers, timeout=timeout))
+        if headers is not None:
+            tries.append(lambda: self.fetch(url, headers=headers))
+        tries.append(lambda: self.fetch(url))
+        last = ""
+        for fn in tries:
+            try:
+                rsp = fn()
+                if rsp is None:
+                    continue
+                if hasattr(rsp, "text"):
+                    return rsp.text or ""
+                if hasattr(rsp, "content"):
+                    return rsp.content.decode("utf-8", "ignore")
+                return str(rsp) if not isinstance(rsp, bytes) else rsp.decode("utf-8", "ignore")
+            except TypeError:
+                continue
+            except Exception as e:
+                last = str(e)
+        if last:
+            self.log("fetch fail %s -> %s" % (url[:90], last))
+        return ""
 
     # -------- CF 520 抗连片: 重试是本站生命线 --------
-    # 本站规律: 源站动态页大面积间歇 520 (单次成功率约 10~30%),
-    # 但一旦某 URL 成功一次 200, CF 即缓存(cf-cache-status: HIT)后续秒开。
-    # 重试循环 = 自然加热 CF 缓存, 首次成功后同类请求稳定。
     def _fetch(self, url, timeout=18, headers=None, retries=10):
         h = dict(self.headers)
         if headers:
@@ -248,18 +278,15 @@ class Spider(Spider):
         last = ""
         for i in range(retries):
             try:
-                rsp = self.fetch(url, headers=h, timeout=timeout)
-                if hasattr(rsp, "text"):
-                    text = rsp.text or ""
-                else:
-                    text = rsp.content.decode("utf-8", "ignore")
-                # CF 520/522/524 错误页: 必须识别并重试, 绝不能当成功内容返回
-                # 否则筛选页拿到错误页/未筛选缓存页 -> 结果错乱串类 (本次返工根因之一)
-                low = text[:1500].lower()
-                is_err = (len(text) < 1000 or
-                          "520:" in low or "web server is returning" in low or
-                          "522:" in low or "524:" in low or
-                          "error code:" in low or "cloudflare" in low and len(text) < 12000)
+                text = self._call_fetch(url, headers=h, timeout=timeout)
+                # 只识别明确的 Cloudflare 错误页; 不再因页面偏短误判
+                # (筛选结果少的分类页面本来就可能较短, 旧判据会把它当错误丢掉)
+                low = text[:2000].lower()
+                is_err = (len(text) < 500 or
+                          "error code: 520" in low or "error code: 522" in low or
+                          "error code: 524" in low or
+                          "web server is returning an unknown error" in low or
+                          "attestation failed" in low)
                 if not is_err:
                     return text
                 last = text
@@ -407,15 +434,17 @@ class Spider(Spider):
         val = str(val).strip()
         if not val:
             return ""
-        if kind == "sort":
-            return _SORT_CN.get(val, "")
+        # 排序别名: 壳子可能回传"热门/最新/时间"等显示名, 实际 key 是 by
+        if kind in ("by", "sort"):
+            if val in _SORT_CN:
+                return _SORT_CN[val]
 
         # 找到 tid 分类的该维度面板
         dims = FILTERS.get(str(tid), [])
         opts = []
-        for n, k, vals in dims:
-            if k == kind:
-                opts = vals
+        for d in dims:
+            if d.get("key") == kind:
+                opts = d.get("value", [])
                 break
         if not opts:
             return ""
@@ -462,7 +491,14 @@ class Spider(Spider):
 
     # ===================== 对外接口 =====================
     def homeContent(self, filter=False):
-        return {"class": CLASSES, "filters": FILTERS}
+        # 兼容两种壳子: 有的读 homeVideoContent, 有的只读 homeContent.list
+        # 首屏同步带一批首页视频, 避免"什么都没有"
+        try:
+            hv = self.homeVideoContent()
+            vl = hv.get("list", [])[:40]
+        except Exception:
+            vl = []
+        return {"class": CLASSES, "filters": FILTERS, "list": vl}
 
     def homeVideoContent(self):
         html = self._fetch(self.site_url + "/")
