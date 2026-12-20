@@ -41,7 +41,9 @@ import urllib.parse
 sys.path.append('..')
 
 try:
-    from base.spider import Spider
+    # 壳子内走真实 base.spider（别名 _BaseSpider，保证 class 定义分支两侧都有定义——
+    # 若直接 import Spider 成功则 except 不执行、_BaseSpider 缺名 → 模块级 NameError 判死空箱）
+    from base.spider import Spider as _BaseSpider
 except ImportError:
     import requests as _rq
     try:
@@ -269,10 +271,17 @@ class Spider(_BaseSpider):
 
     # ---------- 首屏零网络链（陷阱138/139） ----------
     def _warm_fetch_html(self, path, timeout=9):
-        """后台线程专用独立网络栈（绝不碰 self.fetch——陷阱139）。"""
+        """后台线程专用独立网络栈（懒加载 requests 自建会话，
+        绝不碰 self.fetch / self._sess——真机子线程非线程安全，陷阱139）。"""
         try:
-            r = self._sess.get(HOST + path, headers={"User-Agent": UA},
-                               timeout=timeout)
+            import requests as _rq
+            try:
+                import urllib3 as _u3
+                _u3.disable_warnings()
+            except Exception:
+                pass
+            r = _rq.get(HOST + path, headers={"User-Agent": UA},
+                        timeout=timeout, verify=False)
             if r.status_code != 200 or not r.content:
                 return ""
             r.encoding = 'utf-8'
