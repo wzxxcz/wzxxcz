@@ -19,6 +19,13 @@
 列表区: 「最新XX」标题之后、分页「尾页」之前；顶部「XX推荐」、底部「XX榜」不计入。
 搜索:   suggest 接口的 page 参数服务端忽略，恒返第 1 页 20 条，故 pagecount=1。
 
+壳子时序契约（照 fish2018webhtv 源码 SiteApi/SiteViewModel/SiteLoader）:
+  - homeContent(true) 与 homeVideoContent() 在同一个 30s 同步等待里（Constant.TIMEOUT_VOD），
+    超时即 Result.empty() ⇒ 首页「更新推荐」空白。故每次取页都自带硬预算（7~15s），绝不让壳子等满。
+  - 壳子把 homeContent 返回的 list 与 homeVideoContent 的 list 二选一取非空：
+    homeContent 也带首页 list；homeVideoContent 复用同一次抓取结果（整次刷新只打 1 个请求）。
+  - 清空缓存会删掉 cacheDir（含 py 脚本缓存），冷启动更慢，预算刚性尤为重要。
+
 简介统一加锁定前缀（逐字不可改）。
 """
 import re
@@ -26,10 +33,7 @@ import sys
 import json
 import time
 import socket
-import ssl
-import base64
 import urllib.parse
-import urllib.request
 
 sys.path.append('..')
 
@@ -50,11 +54,6 @@ def _ipv4_first(host, port, family=0, type=0, proto=0, flags=0):
 socket.getaddrinfo = _ipv4_first
 
 try:
-    import requests as _requests
-except Exception:
-    _requests = None
-
-try:
     from base.spider import Spider as _BaseSpider
 except Exception:
     class _BaseSpider(object):
@@ -62,17 +61,21 @@ except Exception:
 
         def fetch(self, url, headers=None, timeout=None, **kw):
             h = dict(headers or {})
-            if _requests is not None:
-                r = _requests.get(url, headers=h, timeout=timeout or 15, verify=False)
+            try:
+                import requests
+                r = requests.get(url, headers=h, timeout=timeout or 15, verify=False)
                 r.encoding = "utf-8"
                 return r
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            req = urllib.request.Request(url, headers=h)
-            body = urllib.request.urlopen(req, timeout=timeout or 15, context=ctx).read()
-            return type("R", (), {"text": body.decode("utf-8", "ignore"),
-                                  "content": body, "headers": {}})()
+            except Exception:
+                import urllib.request
+                import ssl
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                req = urllib.request.Request(url, headers=h)
+                body = urllib.request.urlopen(req, timeout=timeout or 15, context=ctx).read()
+                return type("R", (), {"text": body.decode("utf-8", "ignore"),
+                                      "content": body, "headers": {}})()
 
         def log(self, msg):
             pass
@@ -83,6 +86,13 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 PAGE_LIMIT = 36
 PAGE_CAP = 100
+# 壳子 SiteApi.homeContent() 里 homeContent(true)+homeVideoContent() 共用一次 30s 同步等待
+# （SiteViewModel.execute → Constant.TIMEOUT_VOD=30s，超时直接丢 Result.empty() ⇒ 首页空白）。
+# 所以脚本内部每次取页都自带硬预算，绝不让壳子等满 30s。
+HOME_BUDGET = 7.0       # 首页一次取页总预算
+CAT_BUDGET = 15.0       # 分类页总预算（含二次等价地址）
+DETAIL_BUDGET = 12.0    # 详情页总预算
+PLAY_BUDGET = 10.0      # 播放页总预算
 DEFAULT_PIC = HOST + "/template/three/statics/img/load.gif"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
@@ -242,6 +252,10 @@ class Spider(_BaseSpider):
             }
             self.default_pic = DEFAULT_PIC
             self._play_cache = {}
+            if not isinstance(getattr(self, "_home_cards", None), list):
+                self._home_cards = []
+            self._home_ts = 0.0
+            self._home_ok = False
             self.log("init site=" + self.site_url)
         except Exception as e:
             self.log("init FAIL", repr(e)[:120])
@@ -255,10 +269,17 @@ class Spider(_BaseSpider):
                 self.headers = {"User-Agent": UA, "Referer": self.site_url + "/"}
             if not isinstance(getattr(self, "_play_cache", None), dict):
                 self._play_cache = {}
+            if not isinstance(getattr(self, "_home_cards", None), list):
+                self._home_cards = []
+            if not getattr(self, "_home_ts", 0):
+                self._home_ts = 0.0
         except Exception:
             self.site_url = HOST
             self.headers = {"User-Agent": UA, "Referer": HOST + "/"}
             self._play_cache = {}
+            self._home_cards = []
+            self._home_ts = 0.0
+            self._home_ok = False
 
     # ================= 请求 =================
     def _resp_text(self, rsp):
@@ -284,35 +305,55 @@ class Spider(_BaseSpider):
             pass
         return ""
 
-    def _urllib_get(self, url, timeout=15):
+    def _urllib_get(self, url, timeout=8, headers=None):
         try:
-            ctx = ssl.create_default_context()
+            import urllib.request as _rq
+            import ssl as _ssl
+            ctx = _ssl.create_default_context()
             ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            req = urllib.request.Request(url, headers=dict(self.headers))
-            resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
+            ctx.verify_mode = _ssl.CERT_NONE
+            req = _rq.Request(url, headers=dict(headers or self.headers))
+            resp = _rq.urlopen(req, timeout=max(1.0, float(timeout)), context=ctx)
             return resp.read().decode("utf-8", "ignore")
         except Exception as e:
             self.log("urllib FAIL", url, repr(e)[:100])
             return ""
 
-    def _http(self, url, timeout=15):
-        """GET 文本：壳子 fetch 优先（两种签名兼容），空/异常则 urllib 兜底；最多两轮。"""
-        h = dict(self.headers)
-        for i in range(2):
-            try:
+    def _http(self, url, timeout=None, budget=None, headers=None):
+        """GET 文本，总耗时不超过 budget 秒（壳子 30s 同步等待内必须返回）：
+        ① 壳子 fetch（requests）单次，连接/读超时按预算现切 ② 剩余预算够才走 urllib 兜底。
+        不做 sleep 轮询重试。"""
+        t0 = time.time()
+        try:
+            total = float(budget or timeout or 12.0)
+            if total > 20.0:
+                total = 20.0
+            h = dict(self.headers)
+            if headers:
+                h.update(headers)
+
+            left = total - (time.time() - t0)
+            if left > 1.5:
+                ct = max(1.0, min(3.5, left * 0.35))
+                rt = max(1.5, min(6.5, left - ct - 0.4))
                 try:
-                    rsp = self.fetch(url, headers=h, timeout=timeout)
-                except TypeError:
-                    rsp = self.fetch(url, headers=h)
-                txt = self._resp_text(rsp)
-                if txt:
-                    return txt
-            except Exception as e:
-                self.log("fetch FAIL", url, repr(e)[:100])
-            if i == 0:
-                time.sleep(0.3)
-        return self._urllib_get(url, timeout)
+                    try:
+                        rsp = self.fetch(url, headers=h, timeout=(ct, rt))
+                    except TypeError:
+                        rsp = self.fetch(url, headers=h, timeout=max(1.0, ct + rt))
+                    txt = self._resp_text(rsp)
+                    if txt:
+                        return txt
+                except Exception as e:
+                    self.log("fetch FAIL", url, repr(e)[:90])
+
+            left = total - (time.time() - t0)
+            if left > 1.2:
+                return self._urllib_get(url, timeout=left - 0.15, headers=h)
+            return ""
+        except Exception as e:
+            self.log("http FAIL", url, repr(e)[:90])
+            return ""
 
     # ================= 清洗 / 工具 =================
     def _fix_url(self, url):
@@ -493,13 +534,45 @@ class Spider(_BaseSpider):
         return 1
 
     # ================= 契约方法 =================
+    def _home_fetch(self, budget=None):
+        """抓首页并解析卡片；成功才刷新 _home_cards（失败保留上次成功结果）。"""
+        t0 = time.time()
+        b = float(budget or HOME_BUDGET)
+        html = self._http(self.site_url + "/", budget=b)
+        cards = []
+        if html:
+            cards = self._parse_cards(html, home=True)
+            if not cards:
+                cards = self._parse_cards(html)
+        left = b - (time.time() - t0)
+        if not cards and html and left > 2.5:
+            # 首页结构异常时用电影第一页兜底（站内「最新」同序），只能用剩余预算
+            html2 = self._http("%s/filter/id/1.html" % self.site_url, budget=left)
+            if html2:
+                cards = self._parse_cards(html2)
+        if cards:
+            self._home_cards = cards
+        self._home_ok = bool(cards)
+        self._home_ts = time.time()
+        return cards
+
     def homeContent(self, filter=False):
         try:
             self._ensure()
+            cards = []
+            try:
+                cards = self._home_fetch()
+            except Exception as e:
+                self.log("home fetch FAIL", repr(e)[:90])
             fs = {}
             for c in CLASSES:
                 fs[c["type_id"]] = FILTERS.get(c["type_id"], [])
-            return {"class": CLASSES, "filters": fs}
+            res = {"class": CLASSES, "filters": fs}
+            if cards:
+                # 壳子 SiteApi.homeContent：homeContent 的 list 与 homeVideoContent 的 list 二选一取非空；
+                # 这里也带上首页卡片，任一返回为空首页都有片。
+                res["list"] = cards[:60]
+            return res
         except Exception as e:
             self.log("homeContent FAIL", repr(e)[:120])
             return {"class": CLASSES, "filters": {}}
@@ -507,14 +580,15 @@ class Spider(_BaseSpider):
     def homeVideoContent(self):
         try:
             self._ensure()
-            html = self._http(self.site_url + "/")
-            cards = self._parse_cards(html, home=True)
-            if not cards:
-                cards = self._parse_cards(html)
-            if not cards:
-                cards = self._parse_cards(self._http(self.site_url + "/filter/id/1.html"))
+            fresh = (time.time() - float(getattr(self, "_home_ts", 0) or 0)) < 12.0
+            if fresh and getattr(self, "_home_ok", False) and self._home_cards:
+                cards = self._home_cards          # homeContent 刚取过，直接复用（零请求）
+            else:
+                cards = self._home_fetch(budget=(6.0 if fresh else HOME_BUDGET))
+                if not cards:
+                    cards = self._home_cards or []
             self.log("home -> %d" % len(cards))
-            return {"list": cards[:60]}
+            return {"list": (cards or [])[:60]}
         except Exception as e:
             self.log("homeVideoContent FAIL", repr(e)[:120])
             return {"list": []}
@@ -567,13 +641,22 @@ class Spider(_BaseSpider):
             if sub.isdigit():
                 tid = sub
 
+            t0 = time.time()
             url = self._filter_url(tid, page, ext)
-            html = self._http(url)
+            html = self._http(url, budget=9.0)
             cards = self._parse_cards(html)
-            if not cards:
-                time.sleep(0.4)
-                html = self._http(url)
-                cards = self._parse_cards(html)
+            if not cards and (time.time() - t0) < (CAT_BUDGET - 6.0):
+                # 二次机会：无筛选时换站点认的等价地址 /filter/id/<tid>.html?page=N，
+                # 有筛选时原地址再取一次；不 sleep 轮询
+                if not ext:
+                    alt = "%s/filter/id/%s.html%s" % (
+                        self.site_url, tid, ("?page=%d" % page) if page > 1 else "")
+                else:
+                    alt = url
+                html2 = self._http(alt, budget=max(3.0, CAT_BUDGET - (time.time() - t0)))
+                cards2 = self._parse_cards(html2)
+                if cards2:
+                    cards, html = cards2, html2
             if len(cards) > PAGE_LIMIT:
                 cards = cards[-PAGE_LIMIT:]
 
@@ -594,7 +677,7 @@ class Spider(_BaseSpider):
                 return {"list": [], "page": 1, "pagecount": 1, "limit": 1, "total": 0}
             url = "%s/index.php/ajax/suggest?mid=1&wd=%s" % (
                 self.site_url, urllib.parse.quote(kw))
-            txt = self._http(url, timeout=12)
+            txt = self._http(url, budget=8.0)
             data = None
             try:
                 data = json.loads(txt)
@@ -737,7 +820,7 @@ class Spider(_BaseSpider):
         if en.isdigit():
             en = en + "f"
         url = "%s/film/%s.html" % (self.site_url, en)
-        html = self._http(url)
+        html = self._http(url, budget=DETAIL_BUDGET)
         if not html:
             return {"list": []}
         text = self._text(html)
@@ -944,6 +1027,7 @@ class Spider(_BaseSpider):
             try:
                 s = urllib.parse.unquote(u)
                 if e == "2":
+                    import base64
                     pad = "=" * (-len(s) % 4)
                     cands.append(base64.b64decode(s + pad).decode("utf-8", "ignore"))
                 cands.append(s)
@@ -1064,7 +1148,7 @@ class Spider(_BaseSpider):
             if (not embed) and u.startswith("http") and u != base_url:
                 embed = u
                 if depth < 1:
-                    sub_html = self._http(u, timeout=12)
+                    sub_html = self._http(u, budget=6.0)
                     sub, _e = self._resolve(sub_html, u, depth + 1)
                     if sub:
                         return sub, embed
@@ -1082,7 +1166,7 @@ class Spider(_BaseSpider):
             hit = self._play_cache.get(play_page)
             if hit and now - hit[0] < 600:
                 return hit[1]
-            html = self._http(play_page)
+            html = self._http(play_page, budget=PLAY_BUDGET)
             url, embed = self._resolve(html, play_page, 0)
             if url:
                 res = {"parse": 0, "playUrl": "", "url": url,
