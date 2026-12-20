@@ -1,38 +1,23 @@
 # coding=utf-8
 """
 脚本文件: spider_loldyw.py
-滴答影院 loldyw.com | TVBox Python 爬虫
+滴答影院 www.loldyw.com | TVBox Python 爬虫
 
 站点结构:
-  - 首页:     /
-  - 分类筛选: /filter/id/<tid>.html                      （36 条/页 + 页头 N/M 总页）
-              筛选叠加: /filter/<by>/<v>/<area>/<v>/<class>/<v>/<lang>/<v>/<letter>/<v>/id/<tid>.html
-              翻页:     .../id/<tid>/page/<n>.html         （实测 /filter/id/1/page/2.html 生效）
-  - 分类频道: /genre/<tid>.html                          （频道页，多板块：推荐位 + 各子类横排）
-  - 详情:     /film/<vid>f.html
-  - 播放:     /watch/<vid>/<sid>/<nid>.html              （sid 即线路号，与详情页 tab 一一对应）
-  - 搜索:     /index.php/ajax/suggest?mid=1&wd=<kw>      JSON {code,page,pagecount,total,list[{id,name,pic}]}
-              注: /index.php/vod/search.html?wd= 与 /search/<kw>.html 在本站均落到随机详情页（假卡），
-                  搜索通道只认 ajax/suggest JSON，其余路径一律不采。
+  - 首页:   /
+  - 分类列表: /filter/id/<tid>.html              36 条/页，真分页
+  - 筛选叠加: /filter/[by/{time|hits|score}/][area/{地区}/][class/{剧情}/]
+                       [lang/{语言}/][letter/{A-Z|0-9}/]id/<tid>/
+                       [year/{年份}/][page/{n}].html      段序任意
+  - 频道页: /genre/<tid>.html （多板块，非分页，仅作首页兜底）
+  - 详情:   /film/<en>.html     （en 形如 753103f，带尾缀 f）
+  - 播放:   /watch/<en>/<sid>/<nid>.html
+  - 搜索:   /index.php/ajax/suggest?mid=1&wd=<kw>   JSON {code,page,pagecount,total,list[{id,name,en,pic}]}
 
-模板结构（页面渲染文本实测）:
-  - 卡片: 同一 /film/<id>f.html 两条锚点 ——
-          ① 封面锚点，锚内文本 = "<评分>分<备注>"（如 "5.0分正片"/"0.0分更新至第04集"）
-          ② 标题锚点，锚内文本 = 片名，title 属性亦为片名
-          其后紧跟 "主演：<逗号串>"
-          封面取值顺序：锚点属性 data-original / data-src → 锚内 <img> 的 data-original / src
-  - 详情: h1 片名；正文行 "分类：<x> 地区：<x> 年份：<x>" / "主演：..." / "导演：..." /
-          "更新：<日期>" / "简介：...详情"；完整简介位于 "剧情简介|叙事撮要|故事大要" 段
-          评分形如 "6.0 还行"
-  - 线路: 详情页 tab 锚点 href="/film/<vid>f.html#playlist<sid>"，锚文本 = 线路名
-          本站线路展示顺序为 3→2→1（极速高清 / 天堂高清 / 无尽4K），脚本严格按页面顺序输出
-  - 选集: /watch/<vid>/<sid>/<nid>.html，锚文本 = 集名
-  - 播放: 播放页内嵌 player_aaaa JSON（MacCMS 标准）+ iframe/直链兜底
-  - 分页: 页头 "1/19800" 为库总量；站内 page 上限 100（page>100 一律回落到第 100 页），
-          故 pagecount = min(ceil(总量/36), 100)，与网站可翻页深度完全一致
-
-  - 合规: 不做任何鉴权绕过；成人内容按 ID 黑名单精确剔除（纯 ID，不用标题词）。
-  - 实时: 每次调用现抓现解析，不落库；站点新增影片、搜索结果总数、总页数随站点同步变化。
+分类墙（站点侧栏原样）: 电影1 / 电视剧2 / 综艺片3 / 动漫4 / 短剧24
+分页上限: 站点自身对 page>100 一律回落第 100 页（page/101、150、500、?page=500 实测标题均为「第100页」），
+         故总页数取 min(站点页尾总页, 100)，与站点可见范围完全一致。
+页尾总页: 文本「1/N」优先；缺失时读「尾页」锚 /genre/<tid>-<N>.html 的 N（N 属于当前筛选结果集）。
 
 简介统一加锁定前缀（逐字不可改）。
 """
@@ -42,76 +27,39 @@ import json
 import time
 import socket
 import ssl
-import math
 import urllib.parse
 import urllib.request
 
 sys.path.append('..')
 
-# ---- 强制 IPv4：禁用 IPv6（出口 IPv6 不稳）----
+# ---- 优先 IPv4：有 A 记录就只走 IPv4；纯 IPv6 环境自动回退系统原解析（不会因此不可用）----
 _orig_getaddrinfo = socket.getaddrinfo
 
 
-def _ipv4_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    return [r for r in _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
-            if r[0] == socket.AF_INET]
-
-
-socket.getaddrinfo = _ipv4_getaddrinfo
-
-try:
-    import requests as _requests
+def _ipv4_first_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
     try:
-        import urllib3
-        urllib3.disable_warnings()
+        v4 = [r for r in _orig_getaddrinfo(host, port, socket.AF_INET, type, proto, flags)
+              if r[0] == socket.AF_INET]
+        if v4:
+            return v4
     except Exception:
         pass
-except ImportError:
-    _requests = None
+    return _orig_getaddrinfo(host, port, family, type, proto, flags)
 
-try:
-    from base.spider import Spider
-except ImportError:
-    class _BaseSpider:
-        def __init__(self):
-            self._session = None
 
-        @property
-        def _sess(self):
-            if self._session is None and _requests is not None:
-                self._session = _requests.Session()
-                self._session.verify = False
-                adapter = _requests.adapters.HTTPAdapter(
-                    pool_connections=10, pool_maxsize=10, max_retries=0)
-                self._session.mount('https://', adapter)
-                self._session.mount('http://', adapter)
-            return self._session
-
-        def fetch(self, url, headers=None, **kw):
-            timeout = kw.pop('timeout', 15)
-            r = self._sess.get(url, headers=headers, timeout=timeout, **kw)
-            r.encoding = 'utf-8'
-            return r
-
-        def log(self, *a, **kw):
-            try:
-                print("[loldyw]", *a)
-            except Exception:
-                pass
-
-    Spider = _BaseSpider
-
+socket.getaddrinfo = _ipv4_first_getaddrinfo
 
 HOST = "https://www.loldyw.com"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-DEFAULT_PIC = HOST + "/template/three/statics/img/load.gif"
 PAGE_LIMIT = 36
-PAGE_CAP = 100          # 站点硬上限：page>100 一律回落第 100 页
-
+PAGE_CAP = 100
+DEFAULT_PIC = HOST + "/template/three/statics/img/load.gif"
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
-# ===== 一级分类（站点导航原序：电影 / 电视剧 / 综艺片 / 动漫 / 短剧）=====
+# 成人/伦理片黑名单：纯 ID 精确剔除（不用标题词，避免误杀正常片）。本站未发现该类频道，保持空集。
+ADULT_IDS = set()
+
 CLASSES = [
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "2", "type_name": "电视剧"},
@@ -120,121 +68,86 @@ CLASSES = [
     {"type_id": "24", "type_name": "短剧"},
 ]
 
-# ===== 静态兜底筛选面板（逐项取自站点 /filter/id/<tid>.html 筛选区，运行时会先实时解析）=====
-# 组名 -> extend key
-GROUP_KEY = {"类型": "sub", "剧情": "class", "地区": "area",
-             "年份": "year", "语言": "lang", "字母": "letter", "排序": "by"}
 
-_FB = {
-    "1": {
-        "类型": [("动作片", "6"), ("喜剧片", "7"), ("爱情片", "8"), ("科幻片", "9"),
-                 ("剧情片", "10"), ("战争片", "11"), ("动画片", "41"),
-                 ("记录片", "12"), ("恐怖片", "39")],
-        "剧情": [("喜剧", "喜剧"), ("爱情", "爱情"), ("恐怖", "恐怖"), ("动作", "动作"),
-                 ("科幻", "科幻"), ("剧情", "剧情"), ("战争", "战争"), ("警匪", "警匪"),
-                 ("犯罪", "犯罪"), ("动画", "动画"), ("奇幻", "奇幻"), ("武侠", "武侠"),
-                 ("冒险", "冒险"), ("枪战", "枪战"), ("悬疑", "悬疑"), ("惊悚", "惊悚"),
-                 ("经典", "经典"), ("青春", "青春"), ("文艺", "文艺"), ("微电影", "微电影"),
-                 ("古装", "古装"), ("历史", "历史"), ("运动", "运动"), ("农村", "农村"),
-                 ("儿童", "儿童"), ("网络电影", "网络电影")],
-        "地区": [("大陆", "大陆"), ("香港", "香港"), ("台湾", "台湾"), ("美国", "美国"),
-                 ("法国", "法国"), ("英国", "英国"), ("日本", "日本"), ("韩国", "韩国"),
-                 ("德国", "德国"), ("泰国", "泰国"), ("印度", "印度"), ("意大利", "意大利"),
-                 ("西班牙", "西班牙"), ("加拿大", "加拿大"), ("其他", "其他")],
-        "年份": [(str(y), str(y)) for y in [2010] + list(range(2012, 2027))],
-        "语言": [("国语", "国语"), ("英语", "英语"), ("粤语", "粤语"), ("闽南语", "闽南语"),
-                 ("韩语", "韩语"), ("日语", "日语"), ("法语", "法语"), ("德语", "德语"),
-                 ("其它", "其它")],
-    },
-    "2": {
-        "类型": [("国产剧", "13"), ("香港剧", "14"), ("韩国剧", "15"), ("欧美剧", "16"),
-                 ("台湾剧", "22"), ("日本剧", "21"), ("泰国剧", "20"), ("海外剧", "23")],
-        "剧情": [("古装", "古装"), ("战争", "战争"), ("青春偶像", "青春偶像"), ("喜剧", "喜剧"),
-                 ("家庭", "家庭"), ("犯罪", "犯罪"), ("动作", "动作"), ("奇幻", "奇幻"),
-                 ("剧情", "剧情"), ("历史", "历史"), ("经典", "经典"), ("乡村", "乡村"),
-                 ("情景", "情景"), ("商战", "商战"), ("网剧", "网剧"), ("其他", "其他")],
-        "地区": [("内地", "内地"), ("韩国", "韩国"), ("香港", "香港"), ("台湾", "台湾"),
-                 ("日本", "日本"), ("美国", "美国"), ("泰国", "泰国"), ("英国", "英国"),
-                 ("新加坡", "新加坡"), ("其他", "其他")],
-        "年份": [(str(y), str(y)) for y in range(2010, 2027)],
-        "语言": [("国语", "国语"), ("英语", "英语"), ("粤语", "粤语"), ("闽南语", "闽南语"),
-                 ("韩语", "韩语"), ("日语", "日语"), ("其它", "其它")],
-    },
-    "3": {
-        "类型": [("大陆综艺", "25"), ("日韩综艺", "26"), ("港台综艺", "27"), ("欧美综艺", "28")],
-        "剧情": [("选秀", "选秀"), ("情感", "情感"), ("访谈", "访谈"), ("播报", "播报"),
-                 ("旅游", "旅游"), ("音乐", "音乐"), ("美食", "美食"), ("纪实", "纪实"),
-                 ("曲艺", "曲艺"), ("生活", "生活"), ("游戏互动", "游戏互动"),
-                 ("财经", "财经"), ("求职", "求职")],
-        "地区": [("内地", "内地"), ("港台", "港台"), ("日韩", "日韩"), ("欧美", "欧美")],
-        "年份": [(str(y), str(y)) for y in range(2018, 2003, -1)],
-        "语言": [("国语", "国语"), ("英语", "英语"), ("粤语", "粤语"), ("闽南语", "闽南语"),
-                 ("韩语", "韩语"), ("日语", "日语"), ("其它", "其它")],
-    },
-    "4": {
-        "类型": [("国产动漫", "29"), ("日本动漫", "30"), ("港台动漫", "42"),
-                 ("欧美动漫", "31"), ("海外动漫", "43")],
-        "剧情": [("情感", "情感"), ("科幻", "科幻"), ("热血", "热血"), ("推理", "推理"),
-                 ("搞笑", "搞笑"), ("冒险", "冒险"), ("萝莉", "萝莉"), ("校园", "校园"),
-                 ("动作", "动作"), ("机战", "机战"), ("运动", "运动"), ("战争", "战争"),
-                 ("少年", "少年"), ("少女", "少女"), ("社会", "社会"), ("原创", "原创"),
-                 ("亲子", "亲子"), ("益智", "益智"), ("励志", "励志"), ("其他", "其他")],
-        "地区": [("国产", "国产"), ("日本", "日本"), ("欧美", "欧美"), ("其他", "其他")],
-        "年份": [(str(y), str(y)) for y in range(2018, 2003, -1)],
-        "语言": [("国语", "国语"), ("英语", "英语"), ("粤语", "粤语"), ("闽南语", "闽南语"),
-                 ("韩语", "韩语"), ("日语", "日语"), ("其它", "其它")],
-    },
-    "24": {
-        "类型": [("短剧大全", "40"), ("AI漫剧", "44")],
-    },
+def _row(name, key, items, with_all=True):
+    val = [{"n": "全部", "v": ""}] if with_all else []
+    val += [{"n": n, "v": v} for n, v in items]
+    return {"name": name, "key": key, "value": val}
+
+
+def _letters():
+    return _row("字母", "letter", [(chr(c), chr(c)) for c in range(65, 91)] + [("0-9", "0-9")])
+
+
+_SORTS = _row("排序", "by", [("时间", "time"), ("人气", "hits"), ("评分", "score")], with_all=False)
+
+# 与站点实读面板逐项一致（2026-12-20 复核，行序与子项 0 差异）
+FILTERS = {
+    "1": [
+        _row("类型", "sub", [("动作片", "6"), ("喜剧片", "7"), ("爱情片", "8"), ("科幻片", "9"),
+                            ("剧情片", "10"), ("战争片", "11"), ("动画片", "41"),
+                            ("记录片", "12"), ("恐怖片", "39")]),
+        _row("剧情", "class", [(x, x) for x in [
+            "喜剧", "爱情", "恐怖", "动作", "科幻", "剧情", "战争", "警匪", "犯罪", "动画",
+            "奇幻", "武侠", "冒险", "枪战", "悬疑", "惊悚", "经典", "青春", "文艺", "微电影",
+            "古装", "历史", "运动", "农村", "儿童", "网络电影"]]),
+        _row("地区", "area", [(x, x) for x in [
+            "大陆", "香港", "台湾", "美国", "法国", "英国", "日本", "韩国", "德国",
+            "泰国", "印度", "意大利", "西班牙", "加拿大", "其他"]]),
+        _row("年份", "year", [(str(y), str(y)) for y in [2010] + list(range(2012, 2027))]),
+        _row("语言", "lang", [(x, x) for x in [
+            "国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语", "其它"]]),
+        _letters(), _SORTS,
+    ],
+    "2": [
+        _row("类型", "sub", [("国产剧", "13"), ("香港剧", "14"), ("韩国剧", "15"), ("欧美剧", "16"),
+                            ("台湾剧", "22"), ("日本剧", "21"), ("泰国剧", "20"), ("海外剧", "23")]),
+        _row("剧情", "class", [(x, x) for x in [
+            "古装", "战争", "青春偶像", "喜剧", "家庭", "犯罪", "动作", "奇幻", "剧情",
+            "历史", "经典", "乡村", "情景", "商战", "网剧", "其他"]]),
+        _row("地区", "area", [(x, x) for x in [
+            "内地", "韩国", "香港", "台湾", "日本", "美国", "泰国", "英国", "新加坡", "其他"]]),
+        _row("年份", "year", [(str(y), str(y)) for y in range(2010, 2027)]),
+        _row("语言", "lang", [(x, x) for x in [
+            "国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"]]),
+        _letters(), _SORTS,
+    ],
+    "3": [
+        _row("类型", "sub", [("大陆综艺", "25"), ("日韩综艺", "26"),
+                            ("港台综艺", "27"), ("欧美综艺", "28")]),
+        _row("剧情", "class", [(x, x) for x in [
+            "选秀", "情感", "访谈", "播报", "旅游", "音乐", "美食", "纪实", "曲艺",
+            "生活", "游戏互动", "财经", "求职"]]),
+        _row("地区", "area", [(x, x) for x in ["内地", "港台", "日韩", "欧美"]]),
+        _row("年份", "year", [(str(y), str(y)) for y in range(2018, 2003, -1)]),
+        _row("语言", "lang", [(x, x) for x in [
+            "国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"]]),
+        _letters(), _SORTS,
+    ],
+    "4": [
+        _row("类型", "sub", [("国产动漫", "29"), ("日本动漫", "30"), ("港台动漫", "42"),
+                            ("欧美动漫", "31"), ("海外动漫", "43")]),
+        _row("剧情", "class", [(x, x) for x in [
+            "情感", "科幻", "热血", "推理", "搞笑", "冒险", "萝莉", "校园", "动作", "机战",
+            "运动", "战争", "少年", "少女", "社会", "原创", "亲子", "益智", "励志", "其他"]]),
+        _row("地区", "area", [(x, x) for x in ["国产", "日本", "欧美", "其他"]]),
+        _row("年份", "year", [(str(y), str(y)) for y in range(2018, 2003, -1)]),
+        _row("语言", "lang", [(x, x) for x in [
+            "国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"]]),
+        _letters(), _SORTS,
+    ],
+    "24": [
+        _row("类型", "sub", [("短剧大全", "40"), ("AI漫剧", "44")]),
+        _letters(), _SORTS,
+    ],
 }
 
-_LETTERS = [{"n": c, "v": c} for c in
-            "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z".split()] + \
-           [{"n": "0-9", "v": "0-9"}]
-_SORT_ROW = {"key": "by", "name": "排序",
-             "value": [{"n": "时间", "v": "time"},
-                       {"n": "人气", "v": "hits"},
-                       {"n": "评分", "v": "score"}]}
 
-
-def _build_fallback_filters(tid):
-    rows = []
-    cfg = _FB.get(str(tid)) or {}
-    for gname in ("类型", "剧情", "地区", "年份", "语言", "字母", "排序"):
-        if gname == "字母":
-            rows.append({"key": "letter", "name": "字母",
-                         "value": [{"n": "全部", "v": ""}] + [dict(x) for x in _LETTERS]})
-            continue
-        if gname == "排序":
-            rows.append({"key": "by", "name": "排序",
-                         "value": [{"n": "时间", "v": "time"},
-                                   {"n": "人气", "v": "hits"},
-                                   {"n": "评分", "v": "score"}]})
-            continue
-        pairs = cfg.get(gname) or []
-        if not pairs:
-            continue
-        seen, vals = set(), []
-        for n, v in pairs:
-            if v in seen:
-                continue
-            seen.add(v)
-            vals.append({"n": n, "v": v})
-        rows.append({"key": GROUP_KEY[gname], "name": gname,
-                     "value": [{"n": "全部", "v": ""}] + vals})
-    return rows
-
-
-FALLBACK_FILTERS = {str(c["type_id"]): _build_fallback_filters(c["type_id"])
-                    for c in CLASSES}
-
-# ===== 成人内容 ID 黑名单（纯 ID 精确剔除，不用标题词，避免误杀）=====
-ADULT_IDS = set([])
-
-
-def is_adult(vid, title=""):
-    return str(vid) in ADULT_IDS
+def is_adult(vid):
+    try:
+        return str(vid) in ADULT_IDS
+    except Exception:
+        return False
 
 
 # ===== 正则 =====
@@ -250,13 +163,34 @@ _RE_ETAB = re.compile(r'href="[^"]*#(?:playlist|player)(\d+)"[^>]*>\s*([^<]{1,40
 _RE_META_DESC = re.compile(r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
 _RE_PAGE_LINK = re.compile(r'page/(\d+)\.html', re.I)
 _RE_PAGER_NUM = re.compile(r'(\d{1,6})\s*/\s*(\d{1,9})')
-_RE_PLAYER_JSON = re.compile(r'player_aaaa\s*=\s*(\{[\s\S]*?\})\s*(?:;|</script>)', re.I)
-_RE_PLAYER_URL = re.compile(r'"url"\s*:\s*"([^"]+)"', re.I)
 _RE_IFRAME = re.compile(r'<iframe\b[^>]*src="([^"]+)"', re.I)
 _RE_DIRECT = re.compile(r'(https?://[^\s"\'<>\\]+?\.(?:m3u8|mp4)[^\s"\'<>\\]*)', re.I)
 
 
-class Spider(Spider):
+try:
+    from base.spider import Spider as _BaseSpider
+except Exception:
+    class _BaseSpider(object):
+        """本地/无壳环境下的最小基类（真机走壳子提供的 base.spider.Spider）。"""
+
+        def fetch(self, url, headers=None, timeout=None):
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            req = urllib.request.Request(url, headers=headers or {})
+            rsp = urllib.request.urlopen(req, timeout=timeout or 15, context=ctx)
+            body = rsp.read().decode("utf-8", "ignore")
+            return type("R", (), {"text": body, "content": body.encode("utf-8"),
+                                  "headers": dict(rsp.headers)})()
+
+        def log(self, *a):
+            try:
+                print("[loldyw]", " ".join(str(x) for x in a))
+            except Exception:
+                pass
+
+
+class Spider(_BaseSpider):
 
     def getName(self):
         return "滴答影院"
@@ -278,14 +212,9 @@ class Spider(Spider):
         }
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
-        self._filter_cache = {}
-        self._home_filters = {}
-        self._list_cache = {}
-        self._home_cards = []
-        self._last_err = ""
         self.log("init: site=%s" % self.site_url)
 
-    # ---------- 请求通道 ----------
+    # ---------- 请求 ----------
     def _fetch(self, url, timeout=15, headers=None, retry=2):
         h = dict(self.headers)
         if headers:
@@ -306,7 +235,7 @@ class Spider(Spider):
             except Exception as e:
                 last = str(e)
             if i < retry - 1:
-                time.sleep(0.25)
+                time.sleep(0.2)
         self.log("fetch FAIL %s -> %s" % (url, str(last)[:80]))
         return ""
 
@@ -316,54 +245,26 @@ class Spider(Spider):
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             req = urllib.request.Request(url, headers=self.headers)
-            resp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-            return resp.read().decode("utf-8", "ignore")
+            return urllib.request.urlopen(req, timeout=timeout, context=ctx).read().decode(
+                "utf-8", "ignore")
         except Exception as e:
             self.log("urllib FAIL %s -> %s" % (url, str(e)[:80]))
             return ""
 
     def _get(self, url, timeout=15):
-        """三条取页通道：壳子 fetch → urllib → 强制 IPv4 直连（无 IPv4 环境自动跳过）。"""
-        txt = self._fetch(url, timeout=timeout, retry=1)
-        if not txt:
-            txt = self._fetch_urllib(url, timeout=timeout)
-        if not txt:
-            txt = self._fetch_ipv4(url, timeout=timeout)
-        if not txt:
-            self._last_err = self._last_err or ("取页失败 %s" % url)
-        return txt
-
-    def _fetch_ipv4(self, url, timeout=15):
-        """强制走 IPv4 的 A 记录直连（Host/SNI 用域名，证书不校验）。
-        用途：①纯 IPv6 环境里 DNS 只给 AAAA 时补一条 IPv4 通道；②壳子网络栈偶发不通时换栈重取。"""
-        try:
-            p = urllib.parse.urlparse(url)
-            host = p.hostname
-            if not host:
-                return ""
-            port = p.port or (443 if p.scheme == "https" else 80)
-            infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
-            if not infos:
-                return ""
-            ip = infos[0][4][0]
-            path = p.path or "/"
-            if p.query:
-                path += "?" + p.query
-            newurl = "%s://%s%s" % (p.scheme, ip, path)
-            h = dict(self.headers)
-            h["Host"] = host if port in (80, 443) else "%s:%s" % (host, port)
-            req = urllib.request.Request(newurl, headers=h)
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
-            rsp = urllib.request.urlopen(req, timeout=timeout, context=ctx)
-            txt = rsp.read().decode("utf-8", "ignore")
-            if txt:
-                self.log("IPv4 通道命中 %s -> %s" % (url, ip))
+        """一次 SDK 请求；结果不像页面（无 /film/ 且非 JSON）时用 urllib 再取一次。"""
+        txt = self._fetch(url, timeout=timeout)
+        if txt and ("/film/" in txt or self._looks_like_json(txt)):
             return txt
-        except Exception as e:
-            self._last_err = "IPv4通道失败 %s" % str(e)[:60]
-            return ""
+        alt = self._fetch_urllib(url, timeout=timeout)
+        return alt or txt
+
+    def _looks_like_json(self, txt):
+        try:
+            t = (txt or "").strip()
+            return t.startswith("{") or t.startswith("[")
+        except Exception:
+            return False
 
     # ---------- 工具 ----------
     def _fix_url(self, url):
@@ -371,7 +272,7 @@ class Spider(Spider):
             return ""
         url = url.strip().replace("\\/", "/").replace("&amp;", "&")
         if url.startswith("//"):
-            return "https:" + url
+            url = "https:" + url
         if url.startswith("http"):
             return url
         if url.startswith("/"):
@@ -390,17 +291,15 @@ class Spider(Spider):
         s = re.sub(r"\n\s*\n+", "\n", s)
         return s.strip()
 
-    def _strip_rank(self, name, pool=None):
-        """榜单锚文本可能带名次前缀（"1冻土追击"）。
-        仅当去掉前缀后的片名在同一页另有独立锚点出现时才剥离，避免误伤 "20岁，离岸生长"。"""
-        m = re.match(r'^(\d{1,2})(\D.{1,})$', name or "")
-        if m:
-            alt = m.group(2).strip()
-            if len(alt) >= 2 and pool is not None and alt in pool:
-                return alt
-        return name
+    def _strip_rank(self, name, pool):
+        """榜单名次前缀（如 '1金牌调解'）只在去前缀后确为同页另一条片名时才剥离。"""
+        m = re.match(r'^\s*\d{1,3}[.、]?\s*(.+)$', name or "")
+        if not m:
+            return name
+        rest = m.group(1).strip()
+        return rest if rest and rest in pool else name
 
-    # ---------- 卡片解析（锚点驱动，兼容各板块）----------
+    # ---------- 列表解析 ----------
     def _parse_cards(self, html, limit=0):
         cards, order = {}, []
         if not html:
@@ -436,7 +335,6 @@ class Spider(Spider):
                 cards[vid] = c
                 order.append(vid)
 
-            # 备注 / 评分锚
             ms = _RE_SCORE.match(itext)
             if ms:
                 if not c["vod_remarks"]:
@@ -447,13 +345,11 @@ class Spider(Spider):
                     c["vod_name"] = cand[:100]
             if tattr and not c["vod_name"] and not tattr.isdigit():
                 c["vod_name"] = tattr[:100]
-            # 后出现的更完整片名覆盖纯名次占位
             elif c["vod_name"].isdigit() and itext and not itext.isdigit() and not ms:
                 c["vod_name"] = (tattr or self._strip_rank(itext, pool))[:100]
             if not c["vod_pic"] and pic:
                 c["vod_pic"] = self._fix_url(pic)
 
-            # 主演：紧随标题锚点
             if not c.get("_actor_done"):
                 tail = html[m.end():m.end() + 320]
                 ma = _RE_ACTOR.search(tail)
@@ -478,140 +374,6 @@ class Spider(Spider):
         self.log("  卡片 %d 条" % len(out))
         return out
 
-    # ---------- 筛选面板实时解析（与站点一致，静态兜底）----------
-    def _parse_filter_panel(self, html, tid):
-        try:
-            if not html:
-                return []
-            # 面板区：从"已选"到首个卡片锚点之间
-            start = html.find("已选")
-            if start < 0:
-                start = 0
-            stop = html.find("/film/", start)
-            seg = html[start:stop if stop > start else len(html)]
-            if len(seg) < 50:
-                return []
-            marks = list(re.finditer(
-                r'>[^<>]{0,6}(类型|剧情|地区|年份|语言|字母|排序)[^<>]{0,6}<', seg))
-            if not marks:
-                return []
-            rows, used = [], set()
-            for i, mk in enumerate(marks):
-                gname = mk.group(1)
-                if gname in used:
-                    continue
-                body = seg[mk.end(): marks[i + 1].start() if i + 1 < len(marks) else len(seg)]
-                vals, seen = [], set()
-                for href, nm in re.findall(r'<a[^>]+href="([^"]*)"[^>]*>([^<]{1,20})</a>', body):
-                    nm = self._clean(nm)
-                    if not nm:
-                        continue
-                    path = href.split("?")[0].split("#")[0]
-                    mp2 = re.search(r'/filter/(.*?)\.html$', path)
-                    toks = [t for t in (mp2.group(1).split("/") if mp2 else []) if t]
-                    pairs = [(toks[i], toks[i + 1]) for i in range(0, len(toks) - 1, 2)]
-                    val = ""
-                    if gname == "类型":
-                        mm2 = re.search(r'/filter/id/(\d+)\.html', path)
-                        val = mm2.group(1) if mm2 else ""
-                    else:
-                        for k, v in pairs:
-                            if k in ("id", "page"):
-                                continue
-                            val = urllib.parse.unquote(v)
-                            break
-                    if nm == "全部":
-                        val = ""          # "全部"=清空该维度（站点该链接仅是其余维度的组合）
-                    elif not val:
-                        continue
-                    if val in seen:
-                        continue
-                    seen.add(val)
-                    vals.append({"n": nm, "v": val})
-                if not vals:
-                    continue
-                used.add(gname)
-                rows.append({"key": GROUP_KEY.get(gname, gname), "name": gname,
-                             "value": vals})
-            if not rows:
-                return []
-            # 面板至少要有"排序"或"字母"行，否则视为误判
-            keys = [r["key"] for r in rows]
-            if "by" not in keys and "letter" not in keys:
-                return []
-            self.log("  筛选面板 %s: %s" % (tid, ",".join(keys)))
-            return rows
-        except Exception as e:
-            self.log("panel FAIL:", repr(e)[:100])
-            return []
-
-    def _filters_for(self, tid):
-        tid = str(tid)
-        if tid in self._filter_cache:
-            return self._filter_cache[tid]
-        rows = []
-        try:
-            html = self._get("%s/filter/id/%s.html" % (self.site_url, tid), timeout=12)
-            rows = self._parse_filter_panel(html, tid)
-        except Exception:
-            rows = []
-        if not rows:
-            rows = FALLBACK_FILTERS.get(tid) or _build_fallback_filters(tid)
-        self._filter_cache[tid] = rows
-        return rows
-
-    def _diag_card(self, why):
-        """取不到任何数据时，用一张明确的卡片把原因显示出来（比白盒可诊断）。"""
-        try:
-            host = urllib.parse.urlparse(self.site_url).netloc or self.site_url
-            msg = ("⚠️ 站点未连通：%s ｜ %s" % (host, (why or self._last_err or "无响应")[:40]))
-            return [{"vod_id": "__diag__", "vod_name": msg[:70],
-                     "vod_pic": self.default_pic, "vod_remarks": "网络/通道诊断",
-                     "vod_content": "滴答影院 取页失败，非站点无片。原因：%s" % (why or self._last_err or "")}]
-        except Exception:
-            return []
-
-    # ---------- 首页 ----------
-    def homeContent(self, filter=False):
-        # 面板直接用内置静态表（已与站点逐项核对 0 差异）：首页不再额外抓 5 个页面，
-        # 避免冷启动连打十几个请求把站点风控点着，导致紧随其后的分类请求被挡成空箱。
-        try:
-            if not self._home_filters:
-                self._home_filters = {
-                    str(c["type_id"]):
-                        (FALLBACK_FILTERS.get(str(c["type_id"]))
-                         or _build_fallback_filters(str(c["type_id"])))
-                    for c in CLASSES}
-            return {"class": CLASSES, "filters": self._home_filters}
-        except Exception as e:
-            self.log("homeContent FAIL:", repr(e)[:120])
-            return {"class": CLASSES,
-                    "filters": {str(c["type_id"]): FALLBACK_FILTERS.get(str(c["type_id"]), [])
-                                for c in CLASSES}}
-
-    def homeVideoContent(self):
-        try:
-            html = self._get(self.site_url + "/")
-            videos = self._parse_cards(html)
-            if not videos:
-                merged, seen = [], set()
-                for c in CLASSES[:2]:
-                    h = self._get("%s/genre/%s.html" % (self.site_url, c["type_id"]))
-                    for v in self._parse_cards(h):
-                        if v["vod_id"] not in seen:
-                            seen.add(v["vod_id"])
-                            merged.append(v)
-                videos = merged
-            if videos:
-                self._home_cards = videos
-            if not videos:
-                videos = self._diag_card("首页取页失败")
-            self.log("home 推荐: %d 条" % len(videos))
-            return {"list": videos}
-        except Exception as e:
-            self.log("homeVideoContent FAIL:", repr(e)[:120])
-            return {"list": []}
-
     # ---------- 分类 / 筛选 / 分页 ----------
     def _build_url(self, tid, pg, ext):
         """拼筛选地址：/filter/[by][area][class][lang][letter]id/<tid>/[year][page/<n>].html"""
@@ -629,9 +391,8 @@ class Spider(Spider):
             url += "/page/%d" % int(pg)
         return url + ".html"
 
-    def _pagecount(self, html, page, cards):
-        """页尾分页区文本为 "<当前页>/<总页数>"（实测 电影 1/19800、短剧 2/2007）。
-        站点对 page>100 一律回落第 100 页（/page/150.html → 标题"第100页"），故上限 100。"""
+    def _pagecount(self, html, page):
+        """总页数：文本「1/N」优先 → 「尾页」锚 N → ±页链接 → 1；站点自身 100 页封顶。"""
         m = None
         for mm in _RE_PAGER_NUM.finditer(html or ""):
             try:
@@ -646,8 +407,6 @@ class Spider(Spider):
             m = mm
         if m:
             return max(page, min(int(m.group(2)), PAGE_CAP))
-        # 二选：页尾「尾页」锚 -> /genre/<tid>-<N>.html，N 就是当前筛选结果的总页数
-        # （站点模板把带筛选的尾页也写成 /genre/ 形式，但 N 是当前结果集的真实总页数）
         for mm in re.finditer(r'href="[^"]*?/genre/\d+-(\d{1,9})\.html"[^>]*>\s*尾页', html or ""):
             try:
                 return max(page, min(int(mm.group(1)), PAGE_CAP))
@@ -658,12 +417,28 @@ class Spider(Spider):
             return max(page, min(max(pages), PAGE_CAP))
         return max(page, 1)
 
+    def homeContent(self, filter=False):
+        try:
+            return {"class": CLASSES,
+                    "filters": {str(c["type_id"]): FILTERS.get(str(c["type_id"]), [])
+                                for c in CLASSES}}
+        except Exception:
+            return {"class": CLASSES, "filters": {}}
+
+    def homeVideoContent(self):
+        try:
+            html = self._get(self.site_url + "/")
+            videos = self._parse_cards(html, limit=24)
+            if not videos:
+                videos = self._parse_cards(
+                    self._get("%s/genre/1.html" % self.site_url), limit=24)
+            self.log("home 推荐: %d 条" % len(videos))
+            return {"list": videos}
+        except Exception as e:
+            self.log("homeVideoContent FAIL:", repr(e)[:120])
+            return {"list": []}
+
     def categoryContent(self, tid, pg, filter, extend):
-        """取分类页。冷启动（清缓存后）首屏请求极易偶发失败，
-        这里做「多轮 × 多变体地址」重试，并保留成功结果与首页卡片做兜底，
-        任何情况下都不把空列表交给壳子（空结果会被壳子写进缓存，必须清缓存才恢复）。"""
-        tid0 = str(tid or "1").strip() or "1"
-        page = 1
         try:
             if isinstance(extend, str):
                 try:
@@ -678,72 +453,28 @@ class Spider(Spider):
                 ext[k] = v
             page = int(pg) if str(pg).isdigit() and int(pg) > 0 else 1
             page = min(page, PAGE_CAP)
-            tid = tid0
+            tid = str(tid or "1").strip() or "1"
 
-            # 子分类（类型行）优先决定 tid
             sub = str(ext.get("sub", "") or "").strip()
             if sub and re.match(r'^\d+$', sub):
                 tid = sub
 
-            ekey = json.dumps(ext, sort_keys=True, ensure_ascii=False)
-
             url = self._build_url(tid, page, ext)
-            cands = [url, "%s/filter/id/%s.html?page=%d" % (self.site_url, tid, page)]
-            if page == 1 and not ext:
-                # 首页频道页与「最新」列表同序，作为第三条等价通道
-                cands.append("%s/genre/%s.html" % (self.site_url, tid))
-
-            html, cards = "", []
-            for rnd in (1, 2):
-                for u in (cands if rnd == 1 else cands[:2]):
-                    h = self._get(u, timeout=20)
-                    c = self._parse_cards(h)
-                    if c:
-                        html, cards = h, c
-                        break
-                if cards:
-                    break
-                time.sleep(0.5 * rnd)
-
+            html = self._get(url)
+            cards = self._parse_cards(html)
             if not cards:
-                # 兜底 1：同条件/同页上一次成功的列表
-                cards = self._list_cache.get((tid, page, ekey)) or []
-            if not cards:
-                # 兜底 2：首页推荐卡片（站点可达就一定有片）
-                if not self._home_cards:
-                    try:
-                        self._home_cards = self._parse_cards(
-                            self._get(self.site_url + "/", timeout=20)) or []
-                    except Exception:
-                        pass
-                cards = list(self._home_cards)
-            if not cards:
-                # 兜底 3：任意页已缓存的成功结果
-                for v in self._list_cache.values():
-                    if v:
-                        cards = list(v)
-                        break
-            if not cards:
-                # 兜底 4：把失败原因作为一张卡片显示出来
-                cards = self._diag_card("分类取页失败 tid=%s p=%d" % (tid, page))
-
-            pc = self._pagecount(html, page, cards)
-            if cards and cards[0].get("vod_id") != "__diag__":
-                self._list_cache[(tid, page, ekey)] = list(cards)
+                time.sleep(0.3)
+                html = self._get(url)
+                cards = self._parse_cards(html)
+            pc = self._pagecount(html, page)
             self.log("分类 tid=%s p=%d ext=%s -> %d 条 总页 %d"
                      % (tid, page, ext, len(cards), pc))
             return {"list": cards, "page": page, "pagecount": pc,
                     "limit": len(cards) or PAGE_LIMIT, "total": pc * PAGE_LIMIT}
         except Exception as e:
             self.log("categoryContent FAIL:", repr(e)[:120])
-            fallback = []
-            for v in list(self._list_cache.values()) + [self._home_cards]:
-                if v:
-                    fallback = list(v)
-                    break
-            return {"list": fallback, "page": page, "pagecount": 1,
-                    "limit": len(fallback) or PAGE_LIMIT,
-                    "total": (1 * PAGE_LIMIT) if fallback else 0}
+            return {"list": [], "page": 1, "pagecount": 1,
+                    "limit": PAGE_LIMIT, "total": 0}
 
     # ---------- 搜索（站点唯一真实通道：ajax/suggest JSON）----------
     def searchContent(self, key, quick, pg="1"):
@@ -756,14 +487,13 @@ class Spider(Spider):
                 self.site_url, urllib.parse.quote(kw))
             if page > 1:
                 url += "&page=%d" % page
-            txt = self._get(url, timeout=12)
+            txt = self._fetch(url, timeout=12)
             data = None
             try:
                 data = json.loads(txt)
             except Exception:
                 data = None
-            cards = []
-            pc, total = 1, 0
+            cards, pc, total = [], 1, 0
             if isinstance(data, dict):
                 pc = int(data.get("pagecount") or 1) or 1
                 total = int(data.get("total") or 0)
@@ -779,26 +509,12 @@ class Spider(Spider):
                         "vod_remarks": "",
                         "vod_subtitle": "",
                     })
-            if not cards:
-                cards = self._search_html(kw, page)
             self.log("search: %s p%d -> %d 条 (total=%s)" % (kw, page, len(cards), total))
             return {"list": cards, "page": page, "pagecount": pc,
                     "limit": len(cards) or 20, "total": total or len(cards)}
         except Exception as e:
             self.log("searchContent FAIL:", repr(e)[:120])
             return {"list": [], "page": 1, "pagecount": 1, "limit": 1, "total": 0}
-
-    def _search_html(self, kw, page):
-        """兜底：走筛选页 class 槽（站点 search 伪静态会落随机详情页，只作末位兜底并校验）。"""
-        try:
-            url = "%s/filter/class/%s/id/1.html" % (self.site_url, urllib.parse.quote(kw))
-            html = self._get(url, timeout=12)
-            if not html or "播放地址" in html and html.count("/film/") <= 3:
-                return []
-            cards = self._parse_cards(html)
-            return [c for c in cards if kw and kw in c["vod_name"]][:20]
-        except Exception:
-            return []
 
     def searchContentPage(self, key, quick, pg="1"):
         return self.searchContent(key, quick, pg)
@@ -817,11 +533,9 @@ class Spider(Spider):
                 return {"list": []}
             if not en:
                 en = vid + "f"
-            url = "%s/film/%s.html" % (self.site_url, en)
-            html = self._get(url)
+            html = self._get("%s/film/%s.html" % (self.site_url, en))
             if not html:
                 return {"list": []}
-
             text = self._clean(html)
 
             mn = _RE_H1.search(html)
@@ -832,7 +546,6 @@ class Spider(Spider):
             name = re.sub(r'\s*[-_|].*$', '', name or '').strip() or vid
 
             def _field(label, single=True):
-                """info 行字段：label 之后到下一个 label 之前的锚点文本（无锚点则取纯文本）。"""
                 try:
                     mm = re.search(label + r'[:：]\s*(?:</[^>]+>\s*)*', html)
                     if not mm:
@@ -868,23 +581,25 @@ class Spider(Spider):
                 md = re.search(r'导演[:：]\s*([^\n]{1,200}?)(?=\s*(?:编剧|更新|语言)[:：]|$)', text)
                 if md:
                     director = re.sub(r'\s*[,，]\s*', ', ', self._clean(md.group(1))).strip(" ,，/")
-            writer = _field("编剧", single=False)
 
-            # 站点有两次「更新：」——先上传日期，后「状态/日期」（HD/2026-09-25、第25集已完结/2026-10-10）
-            # 状态与日期必须取同一行，否则会拼出「状态/另一个日期」
+            # 站点有两次「更新：」——先上传日期，后「状态/日期」；状态与日期必须取同一行
             date, remarks = "", ""
-            mst = re.search(r'更新[:：]\s*([^\s/<]{1,30})\s*/\s*(\d{4}-\d{2}-\d{2})', text)
+            mst = re.search(r'更新[:：]\s*([^\s/<：:]{1,30}?)\s*/\s*(\d{4}-\d{2}-\d{2})', text)
             if mst:
-                remarks = self._clean(mst.group(1))
-                date = mst.group(2)
-            mdate = re.search(r'更新[:：]\s*(\d{4}-\d{2}-\d{2})', text)
-            if mdate and not date:
-                date = mdate.group(1)
+                st = self._clean(mst.group(1))
+                if st and not re.match(r'^\d{4}-\d{2}-\d{2}$', st):
+                    remarks, date = st, mst.group(2)
+            if not date:
+                mdate = (re.search(r'更新[:：]\s*(\d{4}-\d{2}-\d{2})', text)
+                         or re.search(r'(\d{4}-\d{2}-\d{2})', text))
+                date = mdate.group(1) if mdate else ""
             if not remarks:
-                mr = re.search(r'(\d{4}-\d{2}-\d{2})', text)
-                remarks = mr.group(1) if mr else ""
+                if date:
+                    remarks = date
+                else:
+                    mr = re.search(r'(\d{4}-\d{2}-\d{2})', text)
+                    remarks = mr.group(1) if mr else ""
 
-            # 评分："6.0 还行"
             score = ""
             ms = re.search(r'(\d+(?:\.\d+)?)\s*(?:分)?\s*(?:还行|力荐|推荐|较差|很差|不错|一般)', text)
             if ms:
@@ -892,14 +607,12 @@ class Spider(Spider):
                 if score in ("0", "0.0"):
                     score = ""
 
-            # 简介：本站标题随主题变体（剧情简介/故事提要/故事脉络/叙事撮要/故事大要…），
-            # 故优先按 #desc 锚点所在正文块取，标题词只作兜底，不硬绑某一个词。
-            _INTRO_LAB = (r'(?:剧情简介|故事提要|故事脉络|故事大要|叙事撮要|内容提要|剧情梗概|'
+            # 简介：标题随主题变体（剧情简介/故事提要/故事摘要/故事脉络…），按 #desc 锚点定位正文
+            _INTRO_LAB = (r'(?:剧情简介|故事提要|故事摘要|故事脉络|故事大要|叙事撮要|内容提要|剧情梗概|'
                           r'剧情介绍|内容简介|故事简介|影片简介)')
             _INTRO_STOP = (r'(?:播放地址|观众心声|相关推荐|剧集列表|猜你喜欢|网友评论|'
                            r'立即播放|</body)')
-            content = ""
-            seg = ""
+            content, seg = "", ""
             md0 = re.search(r'id=["\']desc["\']', html) or re.search(r'href=["\']#desc["\']', html)
             if md0:
                 tail = html[md0.start():md0.start() + 12000]
@@ -934,7 +647,6 @@ class Spider(Spider):
                 if mm2:
                     content = self._clean(mm2.group(1))
             content = self._clean(content)
-            # 站点同一段简介常前后重复渲染一次，去重取前半
             if content:
                 half = len(content) // 2
                 a, b = content[:half].strip(), content[half:].strip()
@@ -951,33 +663,32 @@ class Spider(Spider):
                 mo = re.search(r'<meta[^>]*property="og:image"[^>]*content="([^"]+)"', html, re.I)
                 pic = self._fix_url(mo.group(1)) if mo else (pic or self.default_pic)
 
-            # ===== 线路 + 选集（严格按详情页 tab 顺序；选集链接原文照用，不重拼）=====
-            # 只在「播放地址」区里取选集，避免页头海报锚（第25集已完结）与「立即播放」按钮混入
+            # 线路 + 选集：只在「播放地址」区取；选集链接原文照用（en 带尾缀 f）
             play_seg = html
             mp0 = re.search(r'播放地址', html)
             if mp0:
                 play_seg = html[mp0.start():]
-            groups = {}
-            for href, _en, sid, nid, ep in re.findall(
-                    r'href="(/watch/([^/"#?]+)/(\d+)/(\d+)\.html)"[^>]*>\s*([^<]{0,40}?)\s*<',
-                    play_seg):
-                s = str(int(sid))
-                nm = self._clean(ep)
-                if nm in ("立即播放", "播放", "详情", "更多", "下载", "APP下载"):
-                    nm = ""
-                groups.setdefault(s, []).append(
-                    (int(nid), nm, self._fix_url(href)))
-
-            tabs = []
+            groups, tabs = {}, []
             for sid, nm in _RE_ETAB.findall(play_seg):
                 nm = self._clean(nm)
                 if nm and nm not in [t[1] for t in tabs]:
                     tabs.append((str(int(sid)), nm))
+            for href, _en, sid, nid, ep in re.findall(
+                    r'href="(/watch/([^/"#?]+)/(\d+)/(\d+)\.html)"[^>]*>\s*([^<]{0,40}?)\s*<',
+                    play_seg):
+                nm = self._clean(ep)
+                if nm in ("立即播放", "播放", "详情", "更多", "下载", "APP下载"):
+                    nm = ""
+                groups.setdefault(str(int(sid)), []).append(
+                    (int(nid), nm, self._fix_url(href)))
+            if not groups:
+                m1 = re.search(r'href="(/watch/%s/1/1\.html)"' % re.escape(en), html) or \
+                     re.search(r'href="(/watch/[^/"#?]+/1/1\.html)"', html)
+                if m1:
+                    groups["1"] = [(1, "正片", self._fix_url(m1.group(1)))]
 
             def _eps_line(eps):
-                # 同一集链接可能被「立即播放」等按钮先出现，取有名字的那条
-                best = {}
-                order = []
+                best, order = {}, []
                 for n, t, h in sorted(eps, key=lambda x: x[0]):
                     if h not in best:
                         best[h] = (n, t)
@@ -988,25 +699,15 @@ class Spider(Spider):
                 return "#".join("%s$%s" % (best[h][1] or ("正片" if single else "第%d集" % best[h][0]), h)
                                 for h in order)
 
-            # 兜底：电影等单片页若选集区是脚本渲染，用「立即播放/海报」的 1/1 链接当正片
-            if not groups:
-                m1 = re.search(r'href="(/watch/%s/1/1\.html)"' % re.escape(en), html) or \
-                     re.search(r'href="(/watch/[^/"#?]+/1/1\.html)"', html)
-                if m1:
-                    groups["1"] = [(1, "正片", self._fix_url(m1.group(1)))]
-
-            play_from, play_url = [], []
-            used = set()
+            play_from, play_url, used = [], [], set()
             for sid, nm in tabs:
-                eps = groups.get(sid) or []
-                line = _eps_line(eps)
+                line = _eps_line(groups.get(sid) or [])
                 if not line:
                     continue
                 used.add(sid)
                 play_from.append(nm or ("线路%s" % sid))
                 play_url.append(line)
-            # tab 未覆盖但页面存在的线路（按 sid 数值序补齐，有则显示、无则不显示）
-            for sid in sorted(set(groups.keys()) - used, key=lambda x: int(x)):
+            for sid in sorted(set(groups) - used, key=lambda x: int(x)):
                 line = _eps_line(groups.get(sid) or [])
                 if not line:
                     continue
@@ -1039,15 +740,13 @@ class Spider(Spider):
 
     # ---------- 播放 ----------
     def _norm_url(self, u):
-        """URL 归一：还原 \\/ 、\\uXXXX、HTML 实体、协议相对、包裹引号。"""
         if not u:
             return ""
-        u = str(u).strip().strip('"\'' )
+        u = str(u).strip().strip('"\'')
         u = u.replace("\\/", "/").replace("&amp;", "&")
         if "\\u" in u:
             try:
-                u = re.sub(r'\\u([0-9a-fA-F]{4})',
-                           lambda m: chr(int(m.group(1), 16)), u)
+                u = re.sub(r'\\u([0-9a-fA-F]{4})', lambda m: chr(int(m.group(1), 16)), u)
             except Exception:
                 pass
         if u.startswith("//"):
@@ -1055,7 +754,6 @@ class Spider(Spider):
         return u.strip()
 
     def _is_media(self, u):
-        """只认真正的媒体地址：解析接口包裹（?url=）先把内层剥出来再判。"""
         try:
             p = urllib.parse.urlparse(u or "")
             path = (p.path or "").lower()
@@ -1066,7 +764,7 @@ class Spider(Spider):
                 return True
             if "url=" in q:
                 return False
-            if "m3u8" in q or "type=m3u8" in q or "format=m3u8" in q:
+            if "m3u8" in q:
                 return True
         except Exception:
             pass
@@ -1086,10 +784,9 @@ class Spider(Spider):
             pass
         return u
 
-    def _play_candidates(self, html, depth=0):
-        """按可信度从高到低吐出候选播放地址（覆盖 MacCMS 各种页面写法）。"""
+    def _play_candidates(self, html):
         out = []
-        # ① MacCMS 标准 player_aaaa（可能多次出现，取第一个能解析的）
+        # ① MacCMS 标准 player_aaaa（可能多次出现）
         for mj in re.finditer(r'player_aaaa\s*[=:]\s*(\{[\s\S]{0,8000}?\})\s*;?\s*(?:</script>|$)',
                               html or "", re.I):
             blob = mj.group(1)
@@ -1106,19 +803,18 @@ class Spider(Spider):
             u = self._decode_player_url(u, enc)
             if u:
                 out.append(u)
-        # ② MacPlayer / MacPlayerConfig 配置对象
+        # ② MacPlayer 配置
         for mj in re.finditer(r'MacPlayer(?:Config)?\s*=\s*(\{[\s\S]{0,6000}?\})\s*;', html or "", re.I):
             mu = re.search(r'["\']?url["\']?\s*:\s*["\']([^"\']+)["\']', mj.group(1), re.I)
             if mu:
                 u = self._decode_player_url(mu.group(1), 0)
                 if u:
                     out.append(u)
-        # ③ iframe
+        # ③ iframe ④ data-* / video|source ⑤ 明文直链
         for mi in _RE_IFRAME.finditer(html or ""):
             u = self._norm_url(mi.group(1))
             if u and not u.startswith("about"):
                 out.append(u)
-        # ④ data-video / data-url / data-play / video|source src
         for ma in re.finditer(r'(?:data-video|data-url|data-play|data-src)\s*=\s*["\']([^"\']{8,500})["\']',
                               html or "", re.I):
             u = self._norm_url(ma.group(1))
@@ -1128,10 +824,8 @@ class Spider(Spider):
             u = self._norm_url(mv.group(1))
             if u:
                 out.append(u)
-        # ⑤ 页面明文直链
         for md in _RE_DIRECT.finditer(html or ""):
             out.append(self._norm_url(md.group(1)))
-        # 去重保序
         seen, res = set(), []
         for u in out:
             if not u or u in seen:
@@ -1141,13 +835,11 @@ class Spider(Spider):
         return res
 
     def _resolve_play(self, play_page, depth=0):
-        """返回 (媒体直链, 播放器外壳地址)。媒体优先；取不到媒体则给壳子地址供嗅探。"""
         html = self._get(play_page, timeout=12)
         if not html:
             return "", ""
         embed = ""
-        for cand in self._play_candidates(html, depth):
-            # ?url= 包裹（解析接口）→ 先剥内层再判媒体
+        for cand in self._play_candidates(html):
             try:
                 _q = urllib.parse.urlparse(cand).query
                 if "url=" in (_q or ""):
@@ -1162,18 +854,11 @@ class Spider(Spider):
                 return cand, embed
             if not embed and cand.startswith("http"):
                 embed = cand
-                # 播放器外壳只追一层，从壳页里再取一次真链
                 if depth == 0:
                     sub, _ = self._resolve_play(cand, depth + 1)
                     if sub:
                         return sub, embed
         return "", embed
-
-    def _fetch_soft(self, url):
-        try:
-            return self._fetch(url, timeout=10, retry=1)
-        except Exception:
-            return ""
 
     def playerContent(self, flag, id, vipFlags):
         try:
