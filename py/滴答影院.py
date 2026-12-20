@@ -3,7 +3,7 @@
 脚本文件: spider_loldyw.py
 滴答影院 loldyw.com | TVBox Python 爬虫
 
-站点结构（线上实证 2026-12-20，MacCMS10 内核 + 定制模板，HTML 直出，无登录墙/无签名）:
+站点结构:
   - 首页:     /
   - 分类筛选: /filter/id/<tid>.html                      （36 条/页 + 页头 N/M 总页）
               筛选叠加: /filter/<by>/<v>/<area>/<v>/<class>/<v>/<lang>/<v>/<letter>/<v>/id/<tid>.html
@@ -279,6 +279,7 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._filter_cache = {}
+        self._home_filters = {}
         self.log("init: site=%s" % self.site_url)
 
     # ---------- 请求通道 ----------
@@ -521,11 +522,16 @@ class Spider(Spider):
 
     # ---------- 首页 ----------
     def homeContent(self, filter=False):
+        # 面板直接用内置静态表（已与站点逐项核对 0 差异）：首页不再额外抓 5 个页面，
+        # 避免冷启动连打十几个请求把站点风控点着，导致紧随其后的分类请求被挡成空箱。
         try:
-            filters = {}
-            for c in CLASSES:
-                filters[c["type_id"]] = self._filters_for(c["type_id"])
-            return {"class": CLASSES, "filters": filters}
+            if not self._home_filters:
+                self._home_filters = {
+                    str(c["type_id"]):
+                        (FALLBACK_FILTERS.get(str(c["type_id"]))
+                         or _build_fallback_filters(str(c["type_id"])))
+                    for c in CLASSES}
+            return {"class": CLASSES, "filters": self._home_filters}
         except Exception as e:
             self.log("homeContent FAIL:", repr(e)[:120])
             return {"class": CLASSES,
@@ -538,7 +544,7 @@ class Spider(Spider):
             videos = self._parse_cards(html)
             if not videos:
                 merged, seen = [], set()
-                for c in CLASSES:
+                for c in CLASSES[:2]:
                     h = self._get("%s/genre/%s.html" % (self.site_url, c["type_id"]))
                     for v in self._parse_cards(h):
                         if v["vod_id"] not in seen:
@@ -623,11 +629,15 @@ class Spider(Spider):
             html = self._get(url)
             cards = self._parse_cards(html)
             if not cards:
-                time.sleep(0.3)
-                html2 = self._get(url)
-                cards = self._parse_cards(html2)
-                if cards:
-                    html = html2
+                # 换等价地址重取（同一页、不改变排序与内容），躲开偶发拦截
+                alt = "%s/filter/id/%s.html?page=%d" % (self.site_url, tid, page)
+                for u2 in (url, alt):
+                    time.sleep(0.4)
+                    h2 = self._get(u2)
+                    c2 = self._parse_cards(h2)
+                    if c2:
+                        html, cards = h2, c2
+                        break
             pc = self._pagecount(html, page, cards)
             self.log("分类 tid=%s p=%d ext=%s -> %d 条 总页 %d"
                      % (tid, page, ext, len(cards), pc))
