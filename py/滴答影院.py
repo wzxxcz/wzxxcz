@@ -15,7 +15,7 @@
 
 分类墙: 电影1 / 电视剧2 / 综艺片3 / 动漫4 / 短剧24
 分页: 每页 36 条。页尾「尾页」锚 /genre/<tid>-<N>.html 的 N 为当前筛选结果集总页数；
-      站点自身对 page>100 一律回落第 100 页，脚本封顶 100。
+      深翻页实测通畅（/page/101 起正常出片），页数不封顶，页码超末页回末页口径。
 列表区: 「最新XX」标题之后、分页「尾页」之前；顶部「XX推荐」、底部「XX榜」不计入。
 
 V5 架构（照盖章陷阱138/BOSS7 首屏铁律重构）:
@@ -30,6 +30,12 @@ V5 架构（照盖章陷阱138/BOSS7 首屏铁律重构）:
   - 分类/详情/搜索/播放为二级页面，允许有界同步取页（硬预算 + 响应验真 + 多域名重试）。
 
 简介统一加锁定前缀（逐字不可改）。
+
+V6.2（筛选数量无条件一致，陷阱145/146/147 落地）:
+  - _page_total 增强：通用「锚+尾页」兜底（内嵌 span/实体不漏）+「共N页」兜底。
+  - 筛选态数量三层保险：_PC 缓存（解析成功即回灌，读/写同 key）→ 实测快照 _PC0
+    → 主分类页数估算兜底，绝不回 1 页；后台 _pc_worker 独立网络栈快检自愈（60s 防打爆）。
+  - 末页边界锁定：翻过真实末页时按末页口径止翻（缓存里的 pgc 即精确边界）。
 """
 import re
 import sys
@@ -258,11 +264,17 @@ _RE_SCORE_TXT = re.compile(r'^\s*(\d+(?:\.\d+)?)\s*分\s*(.*)$')
 _RE_PAGER_NUM = re.compile(r'(\d{1,7})\s*/\s*(\d{1,7})')
 _RE_TAIL_A = re.compile(r'href\s*=\s*["\'][^"\']*?-\d+-(\d+)\.html["\'][^>]*>\s*尾页')
 _RE_TAIL_B = re.compile(r'href\s*=\s*["\'][^"\']*?page[/=](\d+)[^"\']*["\'][^>]*>\s*尾页')
+# 真实 HTML 兜底形态：尾页锚内嵌 span/实体等标记时 >尾页 匹配不上，整锚捕获再从 href 提页码
+_RE_TAIL_ANCHOR = re.compile(r'<a[^>]*href\s*=\s*["\']([^"\']+)["\'][^>]*>((?:(?!</a>)[\s\S]){0,60}?)尾页', re.I)
+_RE_TAIL_ANCHOR_NUM_A = re.compile(r'-(\d+)\.html\s*$')
+_RE_TAIL_ANCHOR_NUM_B = re.compile(r'page[/=](\d+)')
+_RE_TOTAL_CN = re.compile(r'共\s*(\d{1,7})\s*页')
 
 _NAME_NOISE = ("详情", "更多", "立即播放", "播放", "下载", "APP下载", "展开", "收起", "正片")
 
 _INTRO_LABELS = ("剧情简介", "故事提要", "故事摘要", "故事脉络", "故事大要", "叙事撮要",
-                 "内容提要", "剧情梗概", "剧情介绍", "内容简介", "故事简介", "影片简介", "剧情")
+                 "内容提要", "剧情梗概", "剧情介绍", "内容简介", "故事简介", "影片简介",
+                 "故事钩沉", "情节曲线", "剧情")
 _INTRO_STOPS = ("播放地址", "观众心声", "相关推荐", "猜你喜欢", "网友评论", "剧集列表", "立即播放")
 
 # Cloudflare 错误页特征（520/403/521/522...），命中任何一条即判本次请求失败
@@ -275,6 +287,25 @@ _LAST_HOME = {"cards": [], "ts": 0.0}
 _HOME_T0 = [0.0]
 _WARM = {"cards": None, "ev": threading.Event(), "started": False}
 _SESS = [None]
+# 实时零头缓存：tid -> (末页实际条数, 采集时间)。网站更新后后台自愈线程刷新，
+# total 与站点侧栏同步更新（列表本体每次调用都实时取页，本就同步）。
+_TAIL = {}
+_TAIL_ING = {}
+_TAIL_TTL = 180.0
+# 筛选态总页数缓存（陷阱145/146/147 数量无条件一致架构）：key=_subset_key(tid,ext)。
+# 主流程解析成功即写入（主流程读 key 与后台探测写 key 统一，陷阱147②）；解析失手时
+# 读缓存，再落实测快照，再落主分类页数估算兜底——绝不回 1 页（否则壳子只回本页 36 条、
+# 翻不了页，用户以为只有 36 部，正是"筛选数量少很多"的真身，陷阱146）；后台线程快检自愈。
+_PC = {}
+_PC_ING = {}
+_PC_TRY = {}
+_PC_TTL = 180.0
+_PC_CD = 60.0
+# 实测快照打底（2026-12-20 web_fetch 站点原文实读，仅兜底层，后台自愈会用实时值覆盖）
+_PC0 = {
+    "7|": 2451, "13|": 1318, "25|": 346, "40|": 1325,
+    "1|class=喜剧": 24, "2|year=2026": 134, "2|letter=A": 99,
+}
 
 
 def _atoi(v, default=0):
@@ -755,14 +786,69 @@ class Spider(_BaseSpider):
             })
         return out
 
+    def _tail_for(self, tid, pc):
+        """末页零头：优先后台实测缓存（180s 新鲜期内直接用）；过期时起后台自愈线程
+        实测末页条数（绝不阻塞当前调用，首屏铁律同款思路）；无缓存落快照，再落整页 36。"""
+        now = time.time()
+        hit = _TAIL.get(tid)
+        if hit and (now - hit[1]) < _TAIL_TTL:
+            return hit[0]
+        try:
+            if not _TAIL_ING.get(tid) and pc >= 1:
+                _TAIL_ING[tid] = True
+                threading.Thread(target=self._tail_worker, args=(tid, int(pc)),
+                                 daemon=True).start()
+        except Exception:
+            try:
+                _TAIL_ING[tid] = False
+            except Exception:
+                pass
+        if hit:
+            return hit[0]
+        if tid in SITE_STATS:
+            _t, _p = SITE_STATS[tid]
+            _tail = _t - (_p - 1) * PAGE_LIMIT
+            if 1 <= _tail <= PAGE_LIMIT:
+                return _tail
+        return PAGE_LIMIT
+
+    def _tail_worker(self, tid, pc):
+        """后台末页零头自愈：独立网络栈 _warm_fetch（绝不碰 self.fetch——陷阱139），
+        数末页实际卡片数；失败也落时间戳防打爆，180s 后自动重试。"""
+        try:
+            url = "%s/filter/id/%s/page/%d.html" % (self.site_url, tid, pc)
+            html = self._warm_fetch(url, timeout=9)
+            cards = self._parse_cards(html) if html else []
+            n = len(cards) if cards else _TAIL.get(tid, (PAGE_LIMIT, 0))[0]
+            _TAIL[tid] = (n, time.time())
+        except Exception:
+            try:
+                _TAIL[tid] = (_TAIL.get(tid, (PAGE_LIMIT, 0))[0], time.time())
+            except Exception:
+                pass
+        finally:
+            try:
+                _TAIL_ING[tid] = False
+            except Exception:
+                pass
+
     def _page_total(self, html):
-        """总页数：尾页锚 /genre/<tid>-<N>.html → 文本「N/M」 → 1。"""
+        """总页数：尾页锚 /genre/<tid>-<N>.html → 通用锚+尾页（内嵌标记兜底）→ 文本「N/M」
+        → 共N页 → 1。真实 HTML 形态多变，解析失手由 _PC 缓存+快照+估算兜底（陷阱146）。"""
         try:
             html = html or ""
             m = _RE_TAIL_A.search(html) or _RE_TAIL_B.search(html)
             if m:
                 return max(1, _atoi(m.group(1), 1))
+            for mm in _RE_TAIL_ANCHOR.finditer(html):
+                href = (mm.group(1) or "").strip()
+                m2 = _RE_TAIL_ANCHOR_NUM_A.search(href) or _RE_TAIL_ANCHOR_NUM_B.search(href)
+                if m2:
+                    return max(1, _atoi(m2.group(1), 1))
             txt = self._clean(html[-6000:])
+            m = _RE_TOTAL_CN.search(txt)
+            if m:
+                return max(1, _atoi(m.group(1), 1))
             for a, b in reversed(_RE_PAGER_NUM.findall(txt)):
                 ia, ib = _atoi(a, 0), _atoi(b, 0)
                 if ia >= 1 and ib >= ia:
@@ -770,6 +856,79 @@ class Spider(_BaseSpider):
         except Exception:
             pass
         return 1
+
+    # ================= 筛选态数量三层保险（陷阱145/146/147） =================
+    def _subset_key(self, tid, ext):
+        """筛选组合缓存 key：by(排序)只重排不改集合必须去掉；主流程读 key 与后台探测
+        写 key 共用本函数，绝不允许两套 key（陷阱147②，key 不一致精确值永远读不到）。"""
+        try:
+            items = sorted((str(k), str(v)) for k, v in (ext or {}).items()
+                           if k != "by" and v)
+            return "%s|%s" % (tid, ";".join("%s=%s" % (a, b) for a, b in items))
+        except Exception:
+            return "%s|" % tid
+
+    def _pc_note(self, key, pgc):
+        """解析成功即回灌缓存：用户翻页全程每个响应都在喂精确值；翻到末页时此值即边界。"""
+        try:
+            pgc = int(pgc)
+            if pgc > 1:
+                _PC[key] = (pgc, time.time())
+        except Exception:
+            pass
+
+    def _pc_fallback(self, key, tid, ext):
+        """解析失手时的数量兜底：实时缓存 → 实测快照 → 主分类页数估算，绝不 1 页
+        （陷阱146②：未覆盖组合必须有估算兜底保证可翻页）；同时起后台快检自愈。"""
+        now = time.time()
+        hit = _PC.get(key)
+        if hit and hit[0] > 1:
+            if (now - hit[1]) >= _PC_TTL:
+                self._pc_heal(key, tid, ext)
+            return hit[0]
+        seed = _PC0.get(key)
+        if seed and seed > 1:
+            self._pc_heal(key, tid, ext)
+            return seed
+        self._pc_heal(key, tid, ext)
+        st = SITE_STATS.get(tid)
+        if st and st[1] > 1:
+            return st[1]
+        return 2
+
+    def _pc_heal(self, key, tid, ext):
+        """后台快检自愈（绝不阻塞当前调用，也绝不碰 self.fetch——陷阱139）。"""
+        try:
+            now = time.time()
+            if _PC_ING.get(key):
+                return
+            if now - _PC_TRY.get(key, 0.0) < _PC_CD:
+                return
+            _PC_ING[key] = True
+            _PC_TRY[key] = now
+            threading.Thread(target=self._pc_worker, args=(key, tid, ext),
+                             daemon=True).start()
+        except Exception:
+            try:
+                _PC_ING[key] = False
+            except Exception:
+                pass
+
+    def _pc_worker(self, key, tid, ext):
+        """后台取该筛选组合第 1 页解析真实总页数回灌 _PC；失败落时间戳防打爆。"""
+        try:
+            url = self._filter_url(tid, 1, ext)
+            html = self._warm_fetch(url, timeout=9)
+            pgc = self._page_total(html) if html else 1
+            if pgc > 1:
+                _PC[key] = (pgc, time.time())
+        except Exception:
+            pass
+        finally:
+            try:
+                _PC_ING[key] = False
+            except Exception:
+                pass
 
     # ================= 首页 =================
     def homeContent(self, filter=False):
@@ -880,23 +1039,30 @@ class Spider(_BaseSpider):
                 cards = cards[-PAGE_LIMIT:]
 
             # 页数不封顶：深翻页实测通畅（/page/101 起正常出片），回传站点自己的真实 pagecount；
-            # 页码超出站点末页时收到站点末页口径（与网站一致）
+            # 页码超出站点末页时收到站点末页口径（与网站一致）。
+            # 筛选态三层保险（陷阱145/146/147）：解析成功即回灌 _PC；解析失手走
+            # 缓存→实测快照→主类页数估算兜底，绝不同 1 页（否则壳子只回本页 36 条，
+            # 翻不了页=用户看到的"筛选数量少很多"）。
             pgc = self._page_total(html)
-            if pgc <= 1 and cards and not ext:
-                pgc = SITE_STATS.get(tid, (0, 0))[1] or 1
+            key = self._subset_key(tid, ext)
+            if pgc > 1:
+                self._pc_note(key, pgc)
+            elif cards:
+                pgc = self._pc_fallback(key, tid, ext)
             if cards:
                 pc = max(1, pgc)
                 page = max(1, min(page, pc))
             else:
+                # 空响应（翻过真实末页/瞬时失败）：走兜底拿边界，翻过末页按末页口径止翻，
+                # 防壳子对空页无限重试（陷阱146③末页边界信号锁定）
+                pgc = self._pc_fallback(key, tid, ext)
                 pc = max(page, 1)
-            # total 精确口径：主分类（无筛选）用快照零头，与侧栏片量逐个对齐；
+                if pgc > 1 and page > pgc:
+                    pc = pgc
+                    page = pgc
+            # total 精确口径：无筛选走实时零头（后台自愈，网站一更新数量同步更新）；
             # 有筛选时按整页估算（与站点差值 ≤1 页零头）
-            tail = PAGE_LIMIT
-            if not ext and tid in SITE_STATS:
-                _t, _p = SITE_STATS[tid]
-                _tail = _t - (_p - 1) * PAGE_LIMIT
-                if 1 <= _tail <= PAGE_LIMIT:
-                    tail = _tail
+            tail = PAGE_LIMIT if ext else self._tail_for(tid, pc)
             total = (pc - 1) * PAGE_LIMIT + tail
             self.log("cat tid=%s p=%d ext=%s -> %d/%d" % (tid, page, ext, len(cards), pc))
             return {"list": cards, "page": page, "pagecount": pc,
