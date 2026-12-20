@@ -2,12 +2,18 @@
 """
 大马猴影视 skykb.com | TVBox Python 爬虫 
 关键:
+  - 风控铁律 (curl_cffi 实证): 服务端按 TLS 指纹识别客户端, python 裸指纹
+      (urllib/requests) 列表放行但 get_detail 线路/search_aggregate 站外线路被
+      静默掐除(200+空数据); 浏览器指纹全放行 => 传输层优先 curl_cffi
+      impersonate=chrome131, 缺失时走 shell fetch + 空线路自动换通道重取
   - Vue SPA + ewave 家族 web API (/api.php/web/...), 签名体系:
       每请求现生成 x-aid/x-ave/x-time/x-nonc/x-sign (+x-platform: web + X-Client)
       sign = SHA256("finger={finger}&id={appId}&nonce={16字节hex随机}&sk={secretKey}&time={毫秒}&v=1").upper()
       常量 appId=cde75dbd61ce274e07e8ce29 finger=505a0e62069a061e07698eb4b6327d88
            secretKey=9b1fccddb6f8e1b385de7e6e736e050144a7f3a208130fff  (挖自 index-DCEjsse9.js)
-  - 路由: 分类列表 GET /api.php/web/filter/vod (type_id,class,area,year,sort,page,limit=24)
+  - 路由: 分类列表 GET /api.php/web/filter/vod (必须 type_name+type_id 字符串双传!
+          只传 type_id 服务端不按分类过滤 => 全站混杂+total 封顶1000 假值;
+          带 type_name 后精确过滤 total 真值; page,sort 默认hits,class,area,year)
           搜索   GET /api.php/web/search/index (wd,page,limit=15)
           详情   GET /api.php/web/vod/get_detail (vod_id) -> data[0] + vodplayer[]
           解码   POST /api.php/web/decode/url (protobuf: 1=url 2=vodFrom 3=ts 4=nonce 5=sign 6=appId 7=v=1)
@@ -43,6 +49,18 @@ import urllib.request
 import ssl
 
 sys.path.append('..')
+
+# 浏览器 TLS 指纹传输层 (2026-12-20 风控实证):
+#   服务端按 TLS 指纹识别客户端 —— python 裸指纹(urllib/requests) 列表接口放行,
+#   但 get_detail 线路 / search_aggregate 站外线路 被静默掐除(返回200但无播放数据);
+#   浏览器指纹放行一切。curl_cffi 模拟浏览器指纹后立即恢复。必须优先走此通道!
+try:
+    from curl_cffi import requests as _cf_requests
+    _HAS_CF = True
+except Exception:
+    _cf_requests = None
+    _HAS_CF = False
+_CF_IMPERSONATE = "chrome131"
 
 try:
     from base.spider import Spider
@@ -201,7 +219,7 @@ class Spider(Spider):
         }
         self.default_pic = self.site_url + "/nofound.svg?v=3"
         self._play_cache = {}
-        self.log("init: site=%s api=%s | VER=20251220b (全线路合并+播放现拉新鲜令牌+裸UA)" % (self.site_url, self.api))
+        self.log("init: site=%s api=%s | VER=20251220c (type_name分类修正+curl_cffi浏览器指纹+换通道重取)" % (self.site_url, self.api))
 
     # ===================== 签名体系 =====================
     def _signed_headers(self):
@@ -221,22 +239,47 @@ class Spider(Spider):
         return h
 
     # ===================== 网络层 =====================
+    def _http(self, url, headers, data=None, timeout=15):
+        """统一传输层: 优先 curl_cffi 浏览器TLS指纹; 缺失/失败时走 shell fetch。
+        self._alt_transport=True 时反转优先级 (风控换通道重试用)"""
+        cf = _cf_requests if _HAS_CF else None
+        primary_cf = (cf is not None) != bool(getattr(self, "_alt_transport", False))
+        if cf is not None and primary_cf:
+            try:
+                if data is not None:
+                    r = cf.post(url, headers=headers, data=data,
+                                impersonate=_CF_IMPERSONATE, timeout=timeout, verify=False)
+                else:
+                    r = cf.get(url, headers=headers,
+                               impersonate=_CF_IMPERSONATE, timeout=timeout, verify=False)
+                return r.content
+            except Exception as e:
+                self.log("cf 传输失败, 转备用通道: %s" % str(e)[:80])
+        # 备用: shell fetch / requests
+        try:
+            if data is not None:
+                rsp = self.fetch(url, headers=headers, data=data, timeout=timeout)
+            else:
+                rsp = self.fetch(url, headers=headers, timeout=timeout)
+            if hasattr(rsp, "content"):
+                return rsp.content
+            if hasattr(rsp, "text"):
+                return rsp.text.encode('utf-8', 'ignore')
+            return bytes(rsp)
+        except TypeError:
+            rsp = self.fetch(url, headers=headers)
+            if hasattr(rsp, "content"):
+                return rsp.content
+            return rsp.text.encode('utf-8', 'ignore')
+
     def _api_get(self, path, params=None, retries=3):
         q = urllib.parse.urlencode(params or {})
         url = "%s/%s%s" % (self.api, path, ("?" + q) if q else "")
         last = ""
         for i in range(retries):
             try:
-                rsp = self.fetch(url, headers=self._signed_headers(), timeout=15)
-                text = rsp.text if hasattr(rsp, "text") else \
-                    rsp.content.decode('utf-8', 'ignore')
-                return json.loads(text)
-            except TypeError:
-                try:
-                    rsp = self.fetch(url, headers=self._signed_headers())
-                    return json.loads(rsp.text)
-                except Exception as e:
-                    last = str(e)
+                raw = self._http(url, self._signed_headers(), timeout=15)
+                return json.loads(raw.decode('utf-8', 'ignore'))
             except Exception as e:
                 last = str(e)
                 try:
@@ -246,6 +289,17 @@ class Spider(Spider):
         self.log("api GET fail %s -> %s" % (path, last[:120]))
         return {"code": -1, "msg": last[:200], "data": []}
 
+    def _api_get_alt(self, path, params=None):
+        """换通道重试: 风控静默掐播放数据时, 翻转传输层优先级再取一次"""
+        try:
+            self._alt_transport = not bool(getattr(self, "_alt_transport", False))
+            d = self._api_get(path, params, retries=1)
+            self._alt_transport = not bool(getattr(self, "_alt_transport", False))
+            return d
+        except Exception:
+            self._alt_transport = False
+            return {"code": -1, "data": []}
+
     def _api_post_pb(self, url, body, retries=2):
         h = self._signed_headers()
         h["Content-Type"] = "application/x-protobuf"
@@ -253,18 +307,9 @@ class Spider(Spider):
         last = ""
         for i in range(retries):
             try:
-                rsp = self.fetch(url, headers=h, data=body, timeout=15)
-                if hasattr(rsp, "content"):
-                    return rsp.content
-                if hasattr(rsp, "text"):
-                    return rsp.text.encode('utf-8', 'ignore')
-                return bytes(rsp)
-            except TypeError:
-                try:
-                    rsp = self.fetch(url, headers=h)
-                    return rsp.content if hasattr(rsp, "content") else rsp.text.encode('utf-8', 'ignore')
-                except Exception as e:
-                    last = str(e)
+                raw = self._http(url, h, data=body, timeout=15)
+                if raw:
+                    return raw
             except Exception as e:
                 last = str(e)
                 try:
@@ -357,12 +402,23 @@ class Spider(Spider):
             except Exception:
                 extend = {}
         extend = extend or {}
+        # 网站同款 (type.js/index.js pr 实证): 必须传 type_name + type_id(字符串)!
+        # 只传 type_id 服务端不按分类过滤 => 全站混杂(电视剧混进电影) + total 封顶1000 假值
+        # 带 type_name 后服务端精确过滤 => total 真值实时透传
+        tid_name = ""
+        for c in CLASSES:
+            if str(c["type_id"]) == str(tid):
+                tid_name = c["type_name"]
+                break
         params = {
-            "type_id": int(tid) if str(tid).isdigit() else tid,
+            "type_id": str(tid),
             "page": page,
-            "limit": 24,
         }
-        for k in _DIM_KEYS:
+        if tid_name:
+            params["type_name"] = tid_name
+        # 网站默认 sort=hits (pr: sort: t.sort ?? "hits")
+        params["sort"] = self._norm_filter("sort", extend.get("sort", "hits"), tid) or "hits"
+        for k in ("class", "area", "year"):
             v = self._norm_filter(k, extend.get(k, ""), tid)
             if v:
                 params[k] = v
@@ -379,8 +435,8 @@ class Spider(Spider):
             pagecount = page if videos else 1
         if not total:
             total = pagecount * 24
-        self.log("category tid=%s pg=%s f=%s -> %d条 total=%s pc=%s"
-                 % (tid, page, params, len(videos), total, pagecount))
+        self.log("category tid=%s(%s) pg=%s f=%s -> %d条 total=%s pc=%s"
+                 % (tid, tid_name, page, params, len(videos), total, pagecount))
         return {"list": videos, "page": page, "pagecount": pagecount,
                 "limit": 24, "total": total}
 
@@ -402,6 +458,33 @@ class Spider(Spider):
     def searchContentPage(self, key, quick, pg="1"):
         return self.searchContent(key, quick, pg)
 
+    # ===================== 详情/聚合 (带风控换通道重取) =====================
+    def _detail_data(self, vod_id):
+        """get_detail + 空线路检测: 风控静默掐线路(200但无播放数据)时换通道重取"""
+        params = {"vod_id": int(vod_id) if str(vod_id).isdigit() else vod_id}
+        d = self._api_get("vod/get_detail", params)
+        arr = d.get("data") or []
+        if not (isinstance(arr, list) and arr
+                and str(arr[0].get("vod_play_from") or "").strip()):
+            d2 = self._api_get_alt("vod/get_detail", params)
+            arr2 = d2.get("data") or []
+            if isinstance(arr2, list) and arr2 \
+                    and str(arr2[0].get("vod_play_from") or "").strip():
+                d, arr = d2, arr2
+        return d, (arr if isinstance(arr, list) else [])
+
+    def _aggregate_data(self, vod_id):
+        """search_aggregate + 空数据检测换通道"""
+        params = {"vod_id": int(vod_id) if str(vod_id).isdigit() else vod_id}
+        agg = self._api_get("internal/search_aggregate", params)
+        lst = agg.get("data") or []
+        if not isinstance(lst, list) or not lst:
+            agg2 = self._api_get_alt("internal/search_aggregate", params)
+            lst2 = agg2.get("data") or []
+            if isinstance(lst2, list) and lst2:
+                agg, lst = agg2, lst2
+        return agg, (lst if isinstance(lst, list) else [])
+
     def detailContent(self, ids):
         if not ids:
             return {"list": []}
@@ -409,9 +492,8 @@ class Spider(Spider):
         if vod_id.startswith("http"):
             m = re.search(r"(\d+)", vod_id)
             vod_id = m.group(1) if m else ""
-        d = self._api_get("vod/get_detail", {"vod_id": int(vod_id) if vod_id.isdigit() else vod_id})
-        arr = d.get("data")
-        if not isinstance(arr, list) or not arr:
+        d, arr = self._detail_data(vod_id)
+        if not arr:
             self.log("detail empty: %s" % d.get("msg", ""))
             return {"list": []}
         it = arr[0]
@@ -480,11 +562,8 @@ class Spider(Spider):
         internal.sort(key=lambda x: (x[0], x[1]))
 
         external = []  # (sort, idx, show, frm, eps, cfg)
-        try:
-            agg = self._api_get("internal/search_aggregate", {"vod_id": int(vod_id) if vod_id.isdigit() else vod_id})
-        except Exception:
-            agg = {}
-        for j, r in enumerate(agg.get("data") or []):
+        agg, agg_arr = self._aggregate_data(vod_id)
+        for j, r in enumerate(agg_arr):
             if not isinstance(r, dict):
                 continue
             pu = str(r.get("vod_play_url") or "")
@@ -605,13 +684,8 @@ class Spider(Spider):
     def _fresh_token_decode(self, vod_id, frm, epname):
         """令牌过期兜底: 重拉 get_detail 取新鲜 dmh1 令牌, 按线路from+集名定位再解码
         (网站 play.js PlayTokenExpiredError 逻辑同款, 9001/9002 过期即换新令牌)"""
-        try:
-            d = self._api_get("vod/get_detail",
-                              {"vod_id": int(vod_id) if str(vod_id).isdigit() else vod_id})
-        except Exception:
-            return ""
-        arr = d.get("data") or []
-        if not isinstance(arr, list) or not arr:
+        d, arr = self._detail_data(vod_id)
+        if not arr:
             return ""
         it = arr[0]
         frms = str(it.get("vod_play_from") or "").split("$$$")
@@ -649,12 +723,8 @@ class Spider(Spider):
 
     def _fresh_external_url(self, vod_id, frm, epname):
         """站外聚合直链也短时效(暴风404实证): 播放时重拉 search_aggregate 取新鲜直链"""
-        try:
-            agg = self._api_get("internal/search_aggregate",
-                                {"vod_id": int(vod_id) if str(vod_id).isdigit() else vod_id})
-        except Exception:
-            return ""
-        for r in (agg.get("data") or []):
+        agg, arr = self._aggregate_data(vod_id)
+        for r in arr:
             if not isinstance(r, dict):
                 continue
             f = str(r.get("vod_play_from") or r.get("site_key") or "").strip()
