@@ -241,7 +241,7 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._stats_cache = {}   # tid -> (pagecount, total) 页1徽标现读缓存
-        self.log("init: site=%s | VER=20251220g (真实HTML实证: 详情全字段/线路/去重)" % self.site_url)
+        self.log("init: site=%s | VER=20251220h (出口统一规范化去重网关 + 修LITE解包雷)" % self.site_url)
 
     # -------- 真机 fetch 签名兼容层 (与盖章成功的 yiqiys.py 一致) --------
     # 不同壳子的 Spider.fetch 签名可能是 (url,headers,timeout)/(url,headers)/(url),
@@ -329,30 +329,94 @@ class Spider(Spider):
         s = re.sub(r"\n{2,}", "\n", s)
         return s.strip()
 
+    # ===================== 出口统一去重网关 (新战术) =====================
+    # 旧战术: 在 _card_list 里用"精确标题"seen_name 去重。
+    # 漏洞: "云初令"/"云初令 "(带NBSP)/"云\u200b初令"(零宽)/全角"雲初令" 都绕得过;
+    #       且 LITE 正则解包崩溃时去重整段失效 -> 真机清缓存重启仍重复。
+    # 新战术: 不依赖任何单个正则, 在 home/category/search 三个出口统一按
+    #        (数字ID 或 规范化标题+备注) 去重一次, 一锤定音。
+    def _norm_key(self, s):
+        """规范化: 全角->半角, 去零宽/空白/标点, 小写。用于抗同名异写。"""
+        if not s:
+            return ""
+        s = str(s)
+        # 全角 ASCII -> 半角, 全角空格 -> 普通空格
+        s = "".join(chr(ord(c) - 0xFEE0) if 0xFF01 <= ord(c) <= 0xFF5E else c
+                    for c in s)
+        s = s.replace("\u3000", " ").replace("\xa0", " ")
+        # 去零宽/格式控制符 (U+200B..U+200F / U+FEFF / U+2028/2029)
+        s = re.sub(r"[\u200b-\u200f\u2028\u2029\ufeff]", "", s)
+        # 去所有空白与常见标点, 英文小写
+        s = re.sub(r"[\s\-\.,·、：:！!？?（）()「」『』《》〈〉\[\]【】\"'‘’“”_/\\|]+", "", s)
+        return s.lower()
+
+    def _vid_key(self, v):
+        """从 vod_id 抓稳定数字 ID (z10639968 -> '10639968')。"""
+        try:
+            m = re.search(r"[zZ](\d+)", str(v.get("vod_id", "")))
+            return m.group(1) if m else ""
+        except Exception:
+            return ""
+
+    def _dedupe(self, videos):
+        """出口去重: 以规范化标题为主键(抗同名异写/零宽/全角), ID为辅助。
+        用户铁律: 网站只有一部"云初令", 我们就只能出一个。
+        标题相同的不同写法(含空格/零宽/繁简同名)一律压成第一个。保序稳态。"""
+        out = []
+        seen_name = set()
+        seen_id = set()
+        for v in videos:
+            if not isinstance(v, dict):
+                continue
+            name = self._norm_key(v.get("vod_name", ""))
+            vid = self._vid_key(v)
+            # 主键: 规范化标题; 辅键: 数字ID (防止空标题时同名不同ID漏网)
+            if name:
+                if name in seen_name:
+                    continue
+                seen_name.add(name)
+            elif vid:
+                if vid in seen_id:
+                    continue
+                seen_id.add(vid)
+            else:
+                continue
+            out.append(v)
+        return out
+
     # -------- 卡片/面板提取 --------
     def _card_list(self, html):
         videos = []
         seen = set()       # 按 ID 去重
-        seen_name = set()  # 按标题去重: 网站模板每张卡写两遍, 同名不同ID也只留一个
-        for rex in (_RE_CARD, _RE_CARD_LITE):
-            for href, alt, pic, _score, remark in rex.findall(html):
-                if href in seen:
-                    continue
-                nm = self._clean(alt)[:100]
-                if nm and nm in seen_name:
-                    continue
-                seen.add(href)
-                if nm:
-                    seen_name.add(nm)
-                videos.append({
-                    "vod_id":      href,
-                    "vod_name":    self._clean(alt)[:100],
-                    "vod_pic":     self._fix_url(pic) or self.default_pic,
-                    "vod_remarks": self._clean(remark)[:40],
-                })
-            if videos:
-                return videos
-        return videos
+        seen_name = set()  # 按规范化标题去重
+        # 注意: _RE_CARD 有5组, _RE_CARD_LITE 只有4组(无score)。
+        # 旧代码对两者统一用5变量解包 -> LITE一旦命中就 ValueError 崩整段。
+        # 这里分别解包, 兜底路径不再埋雷。
+        def add(href, alt, pic, remark):
+            if href in seen:
+                return
+            nm = self._clean(alt)[:100]
+            nk = self._norm_key(nm)
+            if nk and nk in seen_name:
+                return
+            seen.add(href)
+            if nk:
+                seen_name.add(nk)
+            videos.append({
+                "vod_id":      href,
+                "vod_name":    nm,
+                "vod_pic":     self._fix_url(pic) or self.default_pic,
+                "vod_remarks": self._clean(remark)[:40],
+            })
+
+        for href, alt, pic, _score, remark in _RE_CARD.findall(html):
+            add(href, alt, pic, remark)
+        if videos:
+            return self._dedupe(videos)
+        # 兜底: LITE 无评分位, 4组解包
+        for href, alt, pic, remark in _RE_CARD_LITE.findall(html):
+            add(href, alt, pic, remark)
+        return self._dedupe(videos)
 
     def _panels(self, html):
         """按 h3 标题切面板: 返回 [(标题, 面板html)]"""
@@ -505,7 +569,7 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         html = self._fetch(self.site_url + "/")
-        videos = self._extract_home(html)
+        videos = self._dedupe(self._extract_home(html))
         return {"list": videos[:40]}
 
     # 兼容: 老壳子只传 sort_field/letter; 新壳子传 type/class/area/year/lang/letter/by
@@ -598,7 +662,9 @@ class Spider(Spider):
         pagecount, total = self._page_info(html, url_tid)
         if page > 1 and len(videos) == 0:
             pagecount, total = self._stats_cache.get(str(url_tid), (page, page * 36))
-        self.log("  最终: %d 条, 页 %d/%d, 总数 %s" % (len(videos), page, pagecount, total))
+        videos = self._dedupe(videos)
+        self.log("  最终(去重后): %d 条, 页 %d/%d, 总数 %s" %
+                 (len(videos), page, pagecount, total))
         return {"list": videos, "page": page, "pagecount": pagecount,
                 "limit": 36, "total": total}
 
@@ -608,7 +674,7 @@ class Spider(Spider):
         self.log("search: %s" % url)
         html = self._fetch(url)
         self.log("  HTML 长度: %d" % len(html))
-        videos = self._card_list(html)
+        videos = self._dedupe(self._card_list(html))
         pagecount = 1
         m = _RE_SCAN_BADGE.search(html)
         if m:
