@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 大马猴影视 skykb.com | TVBox Python 爬虫 
-关键 (2026-12-20 真实API实证):
+关键:
   - Vue SPA + ewave 家族 web API (/api.php/web/...), 签名体系:
       每请求现生成 x-aid/x-ave/x-time/x-nonc/x-sign (+x-platform: web + X-Client)
       sign = SHA256("finger={finger}&id={appId}&nonce={16字节hex随机}&sk={secretKey}&time={毫秒}&v=1").upper()
@@ -12,8 +12,19 @@
           详情   GET /api.php/web/vod/get_detail (vod_id) -> data[0] + vodplayer[]
           解码   POST /api.php/web/decode/url (protobuf: 1=url 2=vodFrom 3=ts 4=nonce 5=sign 6=appId 7=v=1)
                  响应 protobuf: field1=code field2=msg field3=真实直链(m3u8/mp4)
-  - 剧集 url 是 dmh1. 开头加密串, 全部线路统一走 decode/url 解码后 parse:0 直链播放
-      (lzm3u8=云播m3u8 / Ace=mp4 / RR / jsm3u8极速 / bfzym3u8暴风 / ikm3u8爱坤, 顺序=网站原序)
+  - 剧集 url 是 dmh1. 开头加密串 = 短时效令牌! (网站 play.js 有 PlayTokenExpiredError
+      9001 逻辑: 过期即重拉详情换新令牌再解码, 我们完全同款):
+      playerContent 播放时先用打包令牌试解码, 失败(9001/9002过期/无效)立即重拉
+      get_detail 取新鲜令牌按线路from+集名定位再解码 => 网站秒播放同款体验
+  - 线路全景 (2026-12-20 play.js 挖掘实证): 网站播放页5条线路 =
+      站内 get_detail (vod_play_from$$$段, lzm3u8云播/Ace/RR...) 
+      + 站外聚合 GET /api.php/web/internal/search_aggregate?vod_id=xxx
+        (极速jsm3u8/暴风bfzym3u8/爱坤ikm3u8, 全明文直链无需解码)
+      合并顺序: 站内按 vodplayer.sort (0/4/5) 在前, 站外 sort=99 在后 =>
+      云播 ACE 极速 暴风 爱坤, 与网站完全一致
+  - 播放头铁律: 直链一律裸 UA, 绝不带 Referer! (暴风 baofeng12.com 带
+      Referer 直接404 实证; 极速/爱坤/云播 lzcdn27 裸UA 全200)
+  - RR 线路 after_parse_status=1: 解码后包 mediaProxy?vodFrom=&url= 再播
   - 数量实时同步: filter/vod 响应外层 total/pageCount 直接透传 (服务端 total 封顶1000,
       剧集p42=16条/p43=0条实证, 网站一变我们跟着变, 零写死)
   - 排序: hits人气 / time最新 / score评分 / year年份 (4项, 挖自 TypePage)
@@ -190,7 +201,7 @@ class Spider(Spider):
         }
         self.default_pic = self.site_url + "/nofound.svg?v=3"
         self._play_cache = {}
-        self.log("init: site=%s api=%s | VER=20251220a (SHA256签名+protobuf解码+数量透传)" % (self.site_url, self.api))
+        self.log("init: site=%s api=%s | VER=20251220b (全线路合并+播放现拉新鲜令牌+裸UA)" % (self.site_url, self.api))
 
     # ===================== 签名体系 =====================
     def _signed_headers(self):
@@ -426,15 +437,24 @@ class Spider(Spider):
         if score in ("0", "0.0", "None"):
             score = ""
 
-        # ===== 线路/剧集: vod_play_from $$$ 顺序=网站原序; vodplayer 给显示名 =====
-        play_from_raw = str(it.get("vod_play_from") or "").split("$$$")
-        play_url_raw = str(it.get("vod_play_url") or "").split("$$$")
+        # ===== 线路/剧集: 站内 get_detail + 站外 search_aggregate 合并, 顺序=网站原序 =====
+        # 站内: vod_play_from$$$ 各段, 显示名/排序取 vodplayer (sort 0/4/5)
+        # 站外: internal/search_aggregate, site_name 显示名 (极速/暴风/爱坤), sort=99 在后
         vp = {}
         for v in (d.get("vodplayer") or []):
             if isinstance(v, dict) and v.get("from"):
                 vp[str(v["from"]).strip().lower()] = v
 
-        play_from, play_url = [], []
+        def _vp_sort(frm, idx):
+            cfg = vp.get(str(frm).strip().lower()) or {}
+            try:
+                return (float(cfg.get("sort")) if str(cfg.get("sort", "")).strip() != "" else 1000.0 + idx)
+            except Exception:
+                return 1000.0 + idx
+
+        play_from_raw = str(it.get("vod_play_from") or "").split("$$$")
+        play_url_raw = str(it.get("vod_play_url") or "").split("$$$")
+        internal = []  # (sort, idx, show, frm, eps, cfg)
         for i, frm in enumerate(play_from_raw):
             frm = frm.strip()
             seg = play_url_raw[i] if i < len(play_url_raw) else ""
@@ -447,12 +467,61 @@ class Spider(Spider):
                 if "$" not in e:
                     continue
                 nm, u = e.split("$", 1)
-                if u:
-                    # url 打包 "from||加密串", playerContent 拆开还原 (decode 必须用 from 原值)
-                    eps.append("%s$%s||%s" % (self._clean(nm), frm, u))
+                if not nm or not u:
+                    continue
+                nm = self._clean(nm)
+                # 打包: frm||vodid||集名||令牌或直链 [|AP=解码后需过mediaProxy]
+                pack = "%s||%s||%s||%s" % (frm, vod_id, nm, u)
+                if str(cfg.get("after_parse_status")) == "1":
+                    pack += "||AP"
+                eps.append("%s$%s" % (nm, pack))
             if eps:
-                play_from.append(show)
-                play_url.append("#".join(eps))
+                internal.append((_vp_sort(frm, i), i, show, frm, eps, cfg))
+        internal.sort(key=lambda x: (x[0], x[1]))
+
+        external = []  # (sort, idx, show, frm, eps, cfg)
+        try:
+            agg = self._api_get("internal/search_aggregate", {"vod_id": int(vod_id) if vod_id.isdigit() else vod_id})
+        except Exception:
+            agg = {}
+        for j, r in enumerate(agg.get("data") or []):
+            if not isinstance(r, dict):
+                continue
+            pu = str(r.get("vod_play_url") or "")
+            if not pu:
+                continue
+            frm = str(r.get("vod_play_from") or r.get("site_key") or "").strip()
+            if not frm:
+                continue
+            show = (self._clean(r.get("site_name")) or self._clean(r.get("external_display_name")) or frm)
+            eps = []
+            for e in pu.split("$$$")[0].split("#"):
+                if "$" not in e:
+                    continue
+                nm, u = e.split("$", 1)
+                if not nm or not u:
+                    continue
+                nm = self._clean(nm)
+                pack = "%s||%s||%s||%s" % (frm, vod_id, nm, u)
+                if str(r.get("after_parse_status")) == "1":
+                    pack += "||AP"
+                eps.append("%s$%s" % (nm, pack))
+            if eps:
+                try:
+                    srt = float(r.get("sort") or 99)
+                except Exception:
+                    srt = 99.0
+                # 与网站一致: 同 sort 按 API 数组原序 (1e3+l 仅兜底)
+                external.append((srt if srt != 99 else 1000.0 + j, j, show, frm, eps, r))
+        external.sort(key=lambda x: (x[0], x[1]))
+
+        # 站内(自然 sort 0/4/5)在前, 站外(99→1000+j)在后: 直接按 sort 合并排序
+        all_sources = sorted(internal + external, key=lambda x: (x[0], x[1]))
+
+        play_from, play_url = [], []
+        for srt, idx, show, frm, eps, cfg in all_sources:
+            play_from.append(show)
+            play_url.append("#".join(eps))
 
         if not play_url:
             self.log("detail 无剧集: %s" % name)
@@ -533,41 +602,141 @@ class Spider(Spider):
         self.log("decode %s/%s -> code=%s url=%s" % (vod_from, enc[:24], code, real[:90]))
         return real if real.startswith("http") else ""
 
+    def _fresh_token_decode(self, vod_id, frm, epname):
+        """令牌过期兜底: 重拉 get_detail 取新鲜 dmh1 令牌, 按线路from+集名定位再解码
+        (网站 play.js PlayTokenExpiredError 逻辑同款, 9001/9002 过期即换新令牌)"""
+        try:
+            d = self._api_get("vod/get_detail",
+                              {"vod_id": int(vod_id) if str(vod_id).isdigit() else vod_id})
+        except Exception:
+            return ""
+        arr = d.get("data") or []
+        if not isinstance(arr, list) or not arr:
+            return ""
+        it = arr[0]
+        frms = str(it.get("vod_play_from") or "").split("$$$")
+        segs = str(it.get("vod_play_url") or "").split("$$$")
+        names, encs = [], []
+        for i, f in enumerate(frms):
+            if f.strip().lower() != str(frm).strip().lower():
+                continue
+            for e in (segs[i] if i < len(segs) else "").split("#"):
+                if "$" not in e:
+                    continue
+                nm, u = e.split("$", 1)
+                names.append(self._clean(nm))
+                encs.append(u)
+        if not encs:
+            return ""
+        idx = None
+        for k, nm in enumerate(names):
+            if nm == epname:
+                idx = k
+                break
+        if idx is None:
+            # 集名容错: 去前导零/纯数字比对
+            try:
+                want = re.sub(r"^第0*", "第", epname)
+                for k, nm in enumerate(names):
+                    if re.sub(r"^第0*", "第", nm) == want:
+                        idx = k
+                        break
+            except Exception:
+                pass
+        if idx is None:
+            idx = 0
+        return self._decode_play_url(encs[idx], frm)
+
+    def _fresh_external_url(self, vod_id, frm, epname):
+        """站外聚合直链也短时效(暴风404实证): 播放时重拉 search_aggregate 取新鲜直链"""
+        try:
+            agg = self._api_get("internal/search_aggregate",
+                                {"vod_id": int(vod_id) if str(vod_id).isdigit() else vod_id})
+        except Exception:
+            return ""
+        for r in (agg.get("data") or []):
+            if not isinstance(r, dict):
+                continue
+            f = str(r.get("vod_play_from") or r.get("site_key") or "").strip()
+            if f.lower() != str(frm).strip().lower():
+                continue
+            names, urls = [], []
+            for e in str(r.get("vod_play_url") or "").split("$$$")[0].split("#"):
+                if "$" not in e:
+                    continue
+                nm, u = e.split("$", 1)
+                names.append(self._clean(nm))
+                urls.append(u)
+            idx = None
+            for k, nm in enumerate(names):
+                if nm == epname:
+                    idx = k
+                    break
+            if idx is None:
+                try:
+                    want = re.sub(r"^第0*", "第", epname)
+                    for k, nm in enumerate(names):
+                        if re.sub(r"^第0*", "第", nm) == want:
+                            idx = k
+                            break
+                except Exception:
+                    pass
+            if idx is None:
+                idx = 0
+            return urls[idx] if urls else ""
+        return ""
+
+    def _media_proxy(self, frm, url):
+        """after_parse_status=1 线路 (RR): 解码后包 mediaProxy 再播"""
+        q = urllib.parse.urlencode({"vodFrom": frm, "url": url})
+        return self.site_url + "/api.php/proxy/media?" + q
+
     def playerContent(self, flag, id, vipFlags):
         raw = str(id)
         now = int(time.time())
         if raw in self._play_cache:
             ts, res = self._play_cache[raw]
-            if now - ts < 600:
+            if now - ts < 120:
                 return res
 
-        url = ""
+        # 打包格式: frm||vodid||集名||令牌或直链[||AP]  (裸直链原始 http 开头也兼容)
+        # 网站同款: 每次播放都现拉新鲜数据(令牌/直链均短时效), 打包值仅作兜底
+        url, sniff_url = "", ""
+        parts = raw.split("||")
         if raw.startswith("http"):
             url = raw
+        elif len(parts) >= 4:
+            frm, vod_id, epname, target = parts[0], parts[1], parts[2], parts[3]
+            ap = parts[4] if len(parts) > 4 else ""
+            sniff_url = "%s/play/%s#sid=%s&nid=1" % (self.site_url, vod_id, frm)
+            if target.startswith("http"):
+                # 站外聚合明文直链: 现拉新直链, 失败用打包兜底
+                url = self._fresh_external_url(vod_id, frm, epname) or target
+            else:
+                # dmh1 令牌: 现拉新鲜令牌解码(9001/9002 过期同款), 打包令牌兜底
+                url = self._fresh_token_decode(vod_id, frm, epname)
+                if not url:
+                    url = self._decode_play_url(target, frm)
+            if url and ap == "AP":
+                url = self._media_proxy(frm, url)
+        elif len(parts) == 2:
+            # 旧格式兼容: from||令牌
+            frm, enc = parts
+            url = self._decode_play_url(enc, frm) if not enc.startswith("http") else enc
         else:
-            # detailContent 打包 "from||加密串" (decode 必须用线路 from 原值, flag 只是显示名)
-            if "||" in raw:
-                vod_from, enc = raw.split("||", 1)
-            else:
-                enc, vod_from = raw, ""
-            if enc.startswith("http"):
-                url = enc
-            else:
-                url = self._decode_play_url(enc, vod_from)
+            url = raw if raw.startswith("http") else ""
 
-        if url and (".m3u8" in url.lower() or ".mp4" in url.lower()
-                    or "/api.php/proxy/media" in url):
-            res = {"parse": 0, "playUrl": "", "url": url,
-                   "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
-        elif url:
-            # mediaProxy 代理形态或裸直链
-            res = {"parse": 0, "playUrl": "", "url": url,
-                   "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
+        # 播放头铁律: 裸 UA, 绝不带 Referer (暴风带 Referer 404 实证)
+        hdr = {"User-Agent": UA}
+        if url:
+            res = {"parse": 0, "playUrl": "", "url": url, "header": hdr}
+        elif sniff_url:
+            # 兜底: 嗅探网站真实播放页 (SPA 解码后仍是 m3u8 请求, 可嗅探)
+            res = {"parse": 1, "playUrl": "", "url": sniff_url, "header": hdr}
         else:
-            # 兜底: 嗅探播放页
-            res = {"parse": 1, "playUrl": "", "url": self.site_url,
-                   "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
-        self._play_cache[raw] = (now, res)
+            res = {"parse": 1, "playUrl": "", "url": self.site_url, "header": hdr}
+        if res.get("parse") == 0:
+            self._play_cache[raw] = (now, res)
         return res
 
     def localProxy(self, param):
