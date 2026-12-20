@@ -493,14 +493,9 @@ class Spider(Spider):
 
     # ===================== 对外接口 =====================
     def homeContent(self, filter=False):
-        # 兼容两种壳子: 有的读 homeVideoContent, 有的只读 homeContent.list
-        # 首屏同步带一批首页视频, 避免"什么都没有"
-        try:
-            hv = self.homeVideoContent()
-            vl = hv.get("list", [])[:40]
-        except Exception:
-            vl = []
-        return {"class": CLASSES, "filters": FILTERS, "list": vl}
+        # 只返回分类+筛选。首页列表由 homeVideoContent 单独提供。
+        # 曾经在这里也塞 list, 结果同时支持两个接口的壳子把影片显示两遍(云初令重复根因)。
+        return {"class": CLASSES, "filters": FILTERS}
 
     def homeVideoContent(self):
         html = self._fetch(self.site_url + "/")
@@ -739,13 +734,12 @@ class Spider(Spider):
     def _detail_scope(self, html):
         """详情页主信息区: 从封面/标题起, 到"相关推荐/猜你喜欢"或剧集区之前。
         演员/导演只在此区内匹配, 杜绝误取推荐位的同名 label。"""
-        start = html.find("iqy-content__thumb")
-        if start < 0:
-            start = html.find('<h1 class="title"')
-        if start < 0:
-            return html
+        # 从页面开头起, 只截掉尾部"相关推荐/猜你喜欢"。
+        # 绝不从封面/title 起截: 正文的主演/导演/分类可能排在封面之前,
+        # 一起截掉会导致详情页只剩年份地区(曾经踩过的坑)。
+        start = 0
         end = len(html)
-        for mark in ("相关推荐", "猜你喜欢", "猜你", "iqy-vodlist",
+        for mark in ("相关推荐", "猜你喜欢", "猜你更喜欢", "iqy-vodlist",
                      "playlist1", "playlist-1"):
             p = html.find(mark, start)
             if p > start:
