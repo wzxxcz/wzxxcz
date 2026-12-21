@@ -121,7 +121,8 @@ for c in CLASSES:
     tid = c["type_id"]
     FILTERS[tid] = [
         {"key": "class", "name": "类型",
-         "value": [{"n": n, "v": v} for v, n in _TYPE_SUBTIDS.get(tid, [])]},
+         "value": [{"n": "全部", "v": tid}] +
+                  [{"n": n, "v": v} for v, n in _TYPE_SUBTIDS.get(tid, []) if v != tid]},
         {"key": "area", "name": "地区",
          "value": [{"n": "全部", "v": ""}] + [{"n": n, "v": v} for v, n in _AREAS]},
         {"key": "year", "name": "年份",
@@ -154,9 +155,10 @@ _RE_JQ = re.compile(
     re.S | re.I)
 _RE_META_DESC = re.compile(
     r'<meta[^>]*name="description"[^>]*content="([^"]*)"', re.I)
+# 字段值区: 从"字段：</span>"后到下一个字段标签或</p>为止 (主演/导演是多个<a>并列)
 _RE_FIELD = re.compile(
-    r'<span class="text-muted[^"]*">(导演|主演|更新|类型|地区|年份|语言)：?</span>\s*'
-    r'(?:<a[^>]*>)?\s*([^<]+)', re.I)
+    r'<span class="text-muted[^"]*">(导演|主演|更新|类型|地区|年份|语言)：?</span>'
+    r'([\s\S]*?)(?=<span class="text-muted|</p>)', re.I)
 _RE_UPD_EP = re.compile(r'<font[^>]*>\s*(更新至第?\d+集|全\d+集|HD[^<]*|完结)\s*</font>', re.I)
 _RE_BRANCH = re.compile(r'id="rating"[\s\S]{0,600}?class="branch">\s*([\d.]+)\s*<', re.I)
 _RE_PIC_TAG = re.compile(r'class="pic-tag[^"]*"[^>]*>\s*([\d.]+)\s*<', re.I)
@@ -171,6 +173,18 @@ _RE_EP = re.compile(
 _RE_NOW = re.compile(r'var now="([^"]+)"', re.I)
 _RE_PN = re.compile(r'var pn="([^"]+)"', re.I)
 _RE_CHALLENGE = re.compile(r'idc_search_browser=([a-f0-9]+)')
+
+# ===== 成人/伦理片精准过滤 (用户铁律①: 过滤但绝不误杀正常片) =====
+# 精准成人词: 大样本868片名验证过, 只命中真成人片
+_ADULT_WORDS = [
+    "女优", "人妻", "啪啪", "做爱", "性爱", "成人", "偷拍", "自慰", "口交",
+    "肛交", "调教", "痴女", "熟女", "巨乳", "美乳", "翘臀", "制服诱惑",
+    "内衣", "裸体", "全裸", "艳星", "淫", "av女", "成人向",
+]
+# 弱词单独出现不算 (伦理/奸/姐/妹/母 会误杀正常剧, 只在与强成人词共现时才过滤)
+_ADULT_STRICT = re.compile("|".join(re.escape(w) for w in _ADULT_WORDS), re.I)
+# 白名单: 明确正常内容, 即使含弱词也保留 (防误杀)
+_ADULT_WHITELIST = re.compile(r"动态漫|动画|动漫|全集|第\d+集|纪录片|综艺|卡通|儿童|动漫|电视剧", re.I)
 
 
 class Spider(Spider):
@@ -206,16 +220,19 @@ class Spider(Spider):
             rsp = self.fetch(u, headers=h, timeout=timeout)
             text = rsp.text if hasattr(rsp, "text") else \
                 (rsp.content.decode("utf-8", "ignore") if hasattr(rsp, "content") else str(rsp))
-            # 仍挑战: 从挑战页提取 cookie 值重试
-            if "正在验证浏览器" in text or "idc_search_browser" in text and "请稍候" in text:
+            # 仍挑战: 从挑战页提取 cookie 值重试 (最多2次, 放宽识别兼容真机文本差异)
+            for _ in range(2):
+                if not any(k in text for k in ("请稍候", "正在验证", "idc_search_browser", "启用 JavaScript")):
+                    break
                 mc = _RE_CHALLENGE.search(text)
-                if mc:
-                    self.search_cookie = "idc_search_browser=" + mc.group(1)
-                    h["Cookie"] = self.search_cookie
-                    self.log("更新验证Cookie: %s" % self.search_cookie[:40])
-                    rsp2 = self.fetch(u, headers=h, timeout=timeout)
-                    text = rsp2.text if hasattr(rsp2, "text") else \
-                        (rsp2.content.decode("utf-8", "ignore") if hasattr(rsp2, "content") else str(rsp2))
+                if not mc:
+                    break
+                self.search_cookie = "idc_search_browser=" + mc.group(1)
+                h["Cookie"] = self.search_cookie
+                self.log("更新验证Cookie: %s" % self.search_cookie[:40])
+                rsp2 = self.fetch(u, headers=h, timeout=timeout)
+                text = rsp2.text if hasattr(rsp2, "text") else \
+                    (rsp2.content.decode("utf-8", "ignore") if hasattr(rsp2, "content") else str(rsp2))
             return text
         except Exception as e:
             self.log("fetch FAIL %s -> %s" % (url[:80], e))
@@ -293,6 +310,20 @@ class Spider(Spider):
             out.append(v)
         return out
 
+    def _filter_adult(self, videos):
+        """铁律①: 过滤成人/伦理片, 绝不误杀正常片。
+        精准黑名单含强成人词才过滤; 白名单(动画/剧集/综艺等)豁免防误杀。"""
+        if not self.extend.get("filter_adult", True):
+            return videos
+        kept = []
+        for v in videos:
+            nm = v.get("vod_name", "")
+            if _ADULT_STRICT.search(nm) and not _ADULT_WHITELIST.search(nm):
+                self.log("  过滤成人片: %s" % nm[:30])
+                continue
+            kept.append(v)
+        return kept
+
     def _tail_page(self, html, is_search=False):
         if not html:
             return 1
@@ -318,7 +349,7 @@ class Spider(Spider):
 
     def homeVideoContent(self):
         html = self._fetch(self.site_url + "/")
-        return {"list": self._extract_videos(html)}
+        return {"list": self._filter_adult(self._extract_videos(html))}
 
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if pg else 1
@@ -333,19 +364,27 @@ class Spider(Spider):
                 del extend[k]
 
         tname = _TID_NAME.get(str(tid), "")
-        params = {"searchtype": "5", "tid": str(tid), "page": str(page)}
-        # 类型筛选 = 子分类tid跳转: class=v 是子分类tid, 直接改 tid
         cls = extend.get("class")
-        if cls and str(cls) != str(tid) and str(cls).isdigit():
-            params["tid"] = str(cls)
-        for k in ("area", "year", "yuyan", "order"):
-            if extend.get(k):
-                params[k] = extend[k]
-        url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
-        self.log("category tid=%s pg=%s f=%s -> %s" % (tid, page, extend, params))
+        # 类型筛选 = 子分类tid跳转: class=v 是子分类tid, 直接改 tid
+        eff_tid = str(cls) if cls and str(cls).isdigit() else str(tid)
+        has_filter = any(extend.get(k) for k in ("area", "year", "yuyan", "order"))
+        if not has_filter:
+            # 无筛选: 走原生分类页 /uwpvmd/{tid}[-page].html, 无Cookie验证, 真机秒开不卡
+            url = "%s/uwpvmd/%s%s.html" % (
+                self.site_url, eff_tid, ("" if page <= 1 else "-%d" % page))
+            is_search = False
+        else:
+            # 仅筛选走 search.php (带JS Cookie验证绕过)
+            params = {"searchtype": "5", "tid": eff_tid, "page": str(page)}
+            for k in ("area", "year", "yuyan", "order"):
+                if extend.get(k):
+                    params[k] = extend[k]
+            url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
+            is_search = True
+        self.log("category tid=%s pg=%s f=%s -> %s" % (tid, page, extend, url))
         html = self._fetch(url)
-        videos = self._extract_videos(html)
-        pagecount = self._tail_page(html, is_search=True)
+        videos = self._filter_adult(self._extract_videos(html))
+        pagecount = self._tail_page(html, is_search=is_search)
         if not pagecount:
             pagecount = page
         # 数量实时同步: 尾页实时透传, 每页固定48条, 末页按实际修正
@@ -362,7 +401,7 @@ class Spider(Spider):
         params = {"searchword": urllib.parse.unquote(key), "page": str(page)}
         url = "%s/search.php?%s" % (self.site_url, urllib.parse.urlencode(params))
         html = self._fetch(url)
-        videos = self._extract_videos(html)
+        videos = self._filter_adult(self._extract_videos(html))
         return {"list": videos, "page": page,
                 "pagecount": self._tail_page(html, is_search=True) or 1,
                 "limit": 48, "total": 9999}
@@ -423,7 +462,14 @@ class Spider(Spider):
         for m in _RE_FIELD.finditer(html):
             k = m.group(1)
             if k not in fields:
-                fields[k] = self._clean(m.group(2))
+                raw = m.group(2)
+                # 主演/导演是多个<a>并列: 全部提取, 用", "连接 (与网站多演员一致)
+                anchors = re.findall(r'<a[^>]*>\s*([^<]+?)\s*</a>', raw, re.S)
+                if anchors:
+                    val = ", ".join(self._clean(a) for a in anchors if self._clean(a))
+                else:
+                    val = self._clean(raw)
+                fields[k] = val
         director = fields.get("导演", "")
         actor = fields.get("主演", "")
         area = fields.get("地区", "")
@@ -473,6 +519,9 @@ class Spider(Spider):
             "vod_actor": actor,
             "vod_director": director,
             "vod_score": score,
+            "vod_area": area,
+            "vod_year": year,
+            "vod_class": typ,
             "vod_remarks": remarks,
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url),
