@@ -881,12 +881,6 @@
             "api": "./py/水牛影院网.py"
         },
         {
-            "key": "看剧AI",
-            "name": "🍊看剧影视",
-            "type": 3,
-            "api": "./py/看剧AIxcz.py"
-        },
-        {
             "key": "vidhub视频库",
             "name": "🍊vidhub视频库",
             "type": 3,
