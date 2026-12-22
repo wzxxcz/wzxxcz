@@ -783,6 +783,16 @@
             "timeout": 60
         },
         {
+            "key": "鬼鬼",
+            "name": "🍊鬼鬼搜索",
+            "type": 3,
+            "api": "csp_GuiGui",
+            "searchable": 1,
+            "quickSearch": 0,
+            "filterable": 0,
+            "timeout": 60
+        },
+        {
             "key": "5",
             "name": "🍊小橙子影视",
             "type": 3,
@@ -1826,6 +1836,23 @@
             "name": "💡视界影视",
             "type": 3,
             "api": "./py/视界影视.py"
+        },
+        {
+            "key": "多多影视2",
+            "name": "💡多多影视2",
+            "type": 3,
+            "api": "csp_YunDuo",
+            "searchable": 1,
+            "quickSearch": 1,
+            "filterable": 1,
+            "ext": {
+                "host": "https://dduotv.com",
+                "id": "WF-2c064bc5b3400788f31b848849bc3a60f835423ba2dfe69d7ea93974c216e4f2",
+                "dev": "com.web.player",
+                "sk": "WEB-50a8e9c84a1dc05669a692ded99a2dac46527229e607a7be15db88dbc59059d1",
+                "x_client": "8f3d2a1c7b6e5d4c9a0b1f2e3d4c5b6a",
+                "web-sign": "ddtvf65f3a83d8d9ad6f"
+            }
         },
         {
             "key": "师兄",
