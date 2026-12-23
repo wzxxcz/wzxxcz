@@ -8,7 +8,7 @@ VS影院 www.vssdy.com | TVBox Python 爬虫
   - 目录:    /catalog/<PinDao>-<DiQu>-<NianDai>-<LeiXing>---<sort>-<pageidx>-<size>.html
              10 段槽位: 0=频道 1=地区 2=年代 3=类型 4~6 空 7=排序(0 按时间 / 1 按人气) 8=页索引 9=size
              翻页: ?order=<sort>&page=<0 基页索引>&size=28（实测每页 28 卡；页脚「尾页」锚给出真实总页数）
-  - 频道:    电影 / 电视剧 / 动漫 / 综艺 / 体育赛事 / 短剧 / 其他（labs_s.js PinDao 原序；短剧独立一级分类，不并入电视剧）
+  - 频道:    电影 / 电视剧 / 动漫 / 综艺 / 体育赛事 / 短剧（短剧独立一级分类，不并入电视剧；站方「其他」频道为空分类，按用户定不展示）
   - 筛选:    labs_s.js 静态共享 地区 30 项 / 年代 2026~2000+其他 / 类型 36 项 + 排序两键（按时间 / 按人气），逐字照抄
   - 详情:    /resource/<id>.html                    h1.title 片名；p.data 类型(频道+剧情标签)/地区/年份/主演/导演/更新；
              封面 data-original；剧情介绍在 #desc 内 div.col-pd（可能为空或“暂无简介”）
@@ -106,7 +106,6 @@ CLASSES = [
     {"type_id": "综艺", "type_name": "综艺"},
     {"type_id": "体育赛事", "type_name": "体育赛事"},
     {"type_id": "短剧", "type_name": "短剧"},
-    {"type_id": "其他", "type_name": "其他"},
 ]
 
 # ===================== 筛选面板（labs_s.js 原文逐字提取，站方原序） =====================
