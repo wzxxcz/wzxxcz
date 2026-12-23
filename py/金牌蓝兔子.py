@@ -33,8 +33,10 @@
   - 播放:    GET /api/mw-movie/anonymous/v2/video/episode/url?clientType=1&id=<vodId>&nid=<nid>
              返回 {data:{list:[{flag,needLogin,resolution,resolutionName,url,newFlag}]}}
              站点固定 3 档原序: 1080 蓝光 → 720 高清 → 480 标清（url 为 blbtgg CDN 直链 m3u8，auth_key 约 12h）
-             匿名默认（站点前端 find(e=>e.flag)）落在 标清；三档实测未登录均可直接播放
-             线路 = 按 API 返回的清晰度顺序动态生成（蓝光/高清/标清），集 id 编码: /vod/play/<vid>/1/<nid>/<resolution>
+             站点详情/播放页播放列表只有一条线路「金牌影院播放器」，选集名逐字取 episodeList.name（电影=蓝光，剧=1/2/3…）
+             选集链接 /vod/play/<vid>/sid/<nid>；清晰度是播放器内档位（1080P蓝光/720P高清/480P标清）
+             站点前端 searchResolution：游客 find(e=>e.flag) → 480 标清（正片不走登录专享）；登录才 list[0]，游客无 flag 取 list 末项
+             playerContent 严格按站点游客默认档取流返 parse:0 直链
   - 签名:    SIGNKEY=cb808529bae6b6be45ecfab29a4889bc
              e=params(按 key 字典序, 字符串形式) → q="k1=v1&k2=v2"
              g = q + "&key=" + SIGNKEY + "&t=" + t(毫秒)
@@ -280,14 +282,14 @@ def _clean(s):
 
 
 def _clean_content(s):
-    """简介正文：保留段落换行，去标签/实体。"""
+    """简介正文：逐字对齐站点 chunk_detailpage 的 P.j(vodContent) 渲染：
+       去注释/DOCTYPE/script/style 块 → 去所有 HTML 标签（不插空格、<br> 不转换换行）→ 原样保留文本。"""
     try:
-        s = str(s or '').strip()
-        s = s.replace('\r\n', '\n').replace('\r', '\n')
-        s = re.sub(r'<br\s*/?>', '\n', s, flags=re.I)
-        s = re.sub(r'<[^>]+>', '', s)
-        s = (s.replace('&nbsp;', ' ').replace('&amp;', '&').replace('&quot;', '"')
-             .replace('&#39;', "'").replace('&lt;', '<').replace('&gt;', '>'))
+        s = str(s or '')
+        s = re.sub(r'<!--[\s\S]*?-->', '', s)
+        s = re.sub(r'<!DOCTYPE\b[^>]*>', '', s, flags=re.I)
+        s = re.sub(r"""<(script|style)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>[\s\S]*?</\1\s*>""", "", s, flags=re.I)
+        s = re.sub(r"""</?[a-zA-Z][\w:-]*(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>""", "", s)
         return s.strip()
     except Exception:
         return ''
@@ -317,17 +319,9 @@ def _quote(v):
 
 
 def _ep_name(tid1, raw):
-    """选集按钮文案 = 站点播放页标题同款规则（chunk_playpage）:
-       电视剧/动漫/短剧 纯数字 → 「第 N 集」；综艺 → 原名；电影 → 原名（如 蓝光）。"""
-    nm = (raw or '').strip()
-    if not nm:
-        return "正片"
-    try:
-        if tid1 in ("2", "4", "88") and re.match(r'^\d+$', nm):
-            return "第 %s 集" % nm
-    except Exception:
-        pass
-    return nm
+    """选集按钮文案 = 站点播放列表组件逐字原样渲染 e.name（电影=蓝光；剧集=1/2/3…；不改成「第 N 集」）。"""
+    nm = str(raw if raw is not None else '').strip()
+    return nm or "正片"
 
 
 def _card_from_item(it):
@@ -339,7 +333,9 @@ def _card_from_item(it):
     pic = _clean(it.get("vodPic")) or _clean(it.get("vodPicSlide")) or DEFAULT_PIC
     remarks = (_clean(it.get("vodRemarks")) or _clean(it.get("vodVersion"))
                or _clean(it.get("vodDuration")))
-    sub = _clean(it.get("vodActor"))
+    # 站点卡片「主演：A/B/C」用斜杠分隔，逐字对齐
+    actor_parts = [x.strip() for x in str(it.get("vodActor") or "").split(",") if x.strip()]
+    sub = "/".join(actor_parts)
     return {
         "vod_id": "/detail/" + vid,
         "vod_name": name,
@@ -992,13 +988,10 @@ class Spider(_BaseSpider):
         name = _clean(d.get("vodName")) or str(vid)
         pic = _clean(d.get("vodPic")) or _clean(d.get("vodPicSlide")) or DEFAULT_PIC
 
-        # 简介：原文 + 锁定前缀（一字不改）
+        # 简介：站点详情页 chunk_detailpage 的 P.j(vodContent) 去标签原文 + 锁定前缀（一字不改）
+        # 站点 vodContent 为空时「简介：」后空白（不是「暂无简介」），按契约空简介只返回前缀
         intro = _clean_content(d.get("vodContent"))
-        if not intro:
-            intro = _clean_content(d.get("vodBlurb"))
-        if not intro:
-            intro = "暂无简介"
-        content = intro if intro.startswith(INTRO_PREFIX) else (INTRO_PREFIX + intro)
+        content = INTRO_PREFIX + intro
 
         actor = _join_names(d.get("vodActor"))
         director = _join_names(d.get("vodDirector"))
@@ -1017,7 +1010,13 @@ class Spider(_BaseSpider):
         # 备注：站点 vodRemarks → 片长 → 版本（沙丘这类电影 remarks 空，站点详情显 片长）
         remarks = (_clean(d.get("vodRemarks")) or _clean(d.get("vodDuration"))
                    or _clean(d.get("vodVersion")))
-        vod_sub = _clean(d.get("vodSub"))
+        # 副标题(别名)：站点 chunk_detailpage 把 vodSub.split(",") 逐项渲染，项间空白间隔；无则显示「未知」
+        sub_parts = []
+        for x in str(d.get("vodSub") or "").split(","):
+            x = _clean(x)
+            if x and x not in sub_parts:
+                sub_parts.append(x)
+        vod_sub = " ".join(sub_parts) if sub_parts else "未知"
         vod_class = _clean(d.get("vodClass")) or _clean(d.get("typeName"))
         type_name = _clean(d.get("typeName"))
         year = _clean(d.get("vodYear"))
@@ -1027,7 +1026,7 @@ class Spider(_BaseSpider):
         area = _clean(d.get("vodArea"))
         lang = _clean(d.get("vodLang"))
 
-        # 剧集：按站点 episodeList.sort 升序（站点选集顺序）
+        # 剧集：站点播放列表组件按 API episodeList 原序 map 渲染（不重排、不改名）
         eps = []
         for e in (d.get("episodeList") or []):
             if not isinstance(e, dict):
@@ -1035,43 +1034,17 @@ class Spider(_BaseSpider):
             nid = e.get("nid")
             if nid in (None, "", 0):
                 continue
-            eps.append({"nid": str(nid), "name": _clean(e.get("name")),
-                        "sort": _atoi(e.get("sort"), 0)})
-        eps.sort(key=lambda x: (x["sort"], _atoi(x["nid"], 0)))
+            eps.append({"nid": str(nid), "name": _clean(e.get("name"))})
 
         play_from, play_url = "", ""
         if eps:
-            # 线路 = 站点 episode/url 返回的清晰度列表原序（1080 蓝光 → 720 高清 → 480 标清）
-            res_list = self._episode_urls(vid, eps[0]["nid"])
-            if not res_list:
-                res_list = self._episode_urls(vid, eps[0]["nid"])
-            lines = []
-            if isinstance(res_list, list) and res_list:
-                seen_r = set()
-                for it in res_list:
-                    if not isinstance(it, dict):
-                        continue
-                    res = str(it.get("resolution") or "").strip()
-                    if not res:
-                        continue
-                    rn = _clean(it.get("resolutionName")) or ("线路" + res)
-                    key = res + "|" + rn
-                    if key in seen_r:
-                        continue
-                    seen_r.add(key)
-                    lines.append((rn, res))
-            if not lines:
-                lines = [("蓝光", "1080"), ("高清", "720"), ("标清", "480")]
-            froms, urls = [], []
-            for rn, res in lines:
-                segs = []
-                for e in eps:
-                    segs.append("%s$/vod/play/%s/1/%s/%s" % (
-                        _ep_name(tid1, e["name"]), vid, e["nid"], res))
-                froms.append(rn)
-                urls.append("#".join(segs))
-            play_from = "$$$".join(froms)
-            play_url = "$$$".join(urls)
+            # 站点详情/播放页播放列表只有一条线路「金牌影院播放器」，链接 /vod/play/<vid>/sid/<nid>
+            segs = []
+            for e in eps:
+                segs.append("%s$/vod/play/%s/sid/%s" % (
+                    _ep_name(tid1, e["name"]), vid, e["nid"]))
+            play_from = "金牌影院播放器"
+            play_url = "#".join(segs)
 
         res = {
             "vod_id": "/detail/" + str(vid),
@@ -1135,10 +1108,12 @@ class Spider(_BaseSpider):
             raw = str(id or "").strip()
             if raw.startswith("http"):
                 return {"parse": 0, "playUrl": "", "url": raw, "header": header, "danmaku": ""}
-            m = re.search(r'/vod/play/(\d+)/(\d+)/(\d+)(?:/([^/?#]+))?', raw)
+            # 站点选集路由：/vod/play/<vid>/sid/<nid>（详情页播放列表）或 /vod/play/<vid>/1/<nid>（数字选集）
+            # 兼容旧版显式清晰度 4 段 /vod/play/<vid>/1/<nid>/<resolution>
+            m = re.search(r'/vod/play/(\d+)/(?:sid|\d+)/(\d+)(?:/([^/?#]+))?', raw)
             if not m:
                 return {"parse": 1, "playUrl": "", "url": HOST + "/", "header": header, "danmaku": ""}
-            vid, sid, nid, res = m.group(1), m.group(2), m.group(3), (m.group(4) or "")
+            vid, nid, res = m.group(1), m.group(2), (m.group(3) or "")
 
             lst = self._episode_urls(vid, nid)
             if not lst:
@@ -1154,22 +1129,13 @@ class Spider(_BaseSpider):
                     if str(it.get("resolution") or "").strip() == res:
                         pick = it
                         break
-            if pick is None and flag:
-                for it in lst:
-                    if _clean(it.get("resolutionName")) == str(flag).strip():
-                        pick = it
-                        break
             if pick is None and lst:
-                # 匿名默认：站点前端 find(e=>e.flag) 命中的线路（标清 / 免登录）
+                # 站点 chunk_playpage searchResolution 游客逻辑（无 userResolution）：
+                # c = list.find(e=>e.flag) → 命中返回 c（本站=480 标清）；无 flag 游客取 list 末项
                 for it in lst:
                     if it.get("flag") is True:
                         pick = it
                         break
-                if pick is None:
-                    for it in lst:
-                        if it.get("needLogin") is False:
-                            pick = it
-                            break
                 if pick is None:
                     pick = lst[-1]
 
@@ -1177,14 +1143,15 @@ class Spider(_BaseSpider):
             if url:
                 url = url.replace("\\u0026", "&").replace("&amp;", "&")
                 try:
-                    self.log("play vid=%s nid=%s res=%s -> %s" % (vid, nid, res or flag, url[:90]))
+                    self.log("play vid=%s nid=%s res=%s -> %s" % (
+                        vid, nid, (pick or {}).get("resolution"), url[:90]))
                 except Exception:
                     pass
                 return {"parse": 0, "playUrl": "", "url": url, "header": header, "danmaku": ""}
 
             # 兜底：回落站点播放页（H5 自行解析）
             return {"parse": 1, "playUrl": "",
-                    "url": "%s/vod/play/%s/%s/%s" % (HOST, vid, sid, nid),
+                    "url": "%s/vod/play/%s/sid/%s" % (HOST, vid, nid),
                     "header": header, "danmaku": ""}
         except Exception as e:
             try:
