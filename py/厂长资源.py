@@ -210,6 +210,9 @@ _RE_DETAIL_SKETCH = re.compile(
     r'<span[^>]*class="[^"]*detail-sketch[^"]*"[^>]*>([\s\S]*?)</span>', re.S | re.I)
 _RE_DETAIL_P = re.compile(
     r'<div[^>]*class="[^"]*detail[^"]*"[^>]*>\s*<p>([\s\S]*?)</p>', re.S | re.I)
+# 网站默认展示的简介段: <p><b style=red>简介: ...</p>
+_RE_INTRO_P = re.compile(
+    r'<p>\s*<b[^>]*>\s*简介\s*[:：]\s*</b>([\s\S]*?)</p>', re.S | re.I)
 _RE_META_DESC = re.compile(
     r'<meta[^>]*name=["\']description["\'][^>]*content=["\']([^"\']*)["\']', re.I)
 
@@ -515,9 +518,10 @@ class Spider(Spider):
                 # 网站原样以空格分隔各链接文本, 不额外加逗号
                 meta[label] = " ".join(vals)
 
-        # 简介: 优先网站展开后的完整剧情, 保留原文换行/缩进, 多层兜底; 加固定前缀
+        # 简介: 与网站默认展示一致 —— 优先可见的 <p>简介: 段, 其次 detail-sketch,
+        # 最后才兜底隐藏的 detail-content(点"详情"才展开, 常含多余花絮段), 保留原文换行/缩进
         content = ""
-        for pat in (_RE_DETAIL_CONTENT, _RE_DETAIL_SKETCH, _RE_DETAIL_P):
+        for pat in (_RE_INTRO_P, _RE_DETAIL_P, _RE_DETAIL_SKETCH, _RE_DETAIL_CONTENT):
             m = pat.search(html)
             if m:
                 content = self._clean_intro(m.group(1))
