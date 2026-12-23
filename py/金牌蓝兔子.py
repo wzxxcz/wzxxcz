@@ -35,8 +35,9 @@
              站点固定 3 档原序: 1080 蓝光 → 720 高清 → 480 标清（url 为 blbtgg CDN 直链 m3u8，auth_key 约 12h）
              站点详情/播放页播放列表只有一条线路「金牌影院播放器」，选集名逐字取 episodeList.name（电影=蓝光，剧=1/2/3…）
              选集链接 /vod/play/<vid>/sid/<nid>；清晰度是播放器内档位（1080P蓝光/720P高清/480P标清）
-             站点前端 searchResolution：游客 find(e=>e.flag) → 480 标清（正片不走登录专享）；登录才 list[0]，游客无 flag 取 list 末项
-             playerContent 严格按站点游客默认档取流返 parse:0 直链
+             站点清晰度菜单三档原序 [1080蓝光,720高清,480标清]，三档匿名直链实测均 200 可播；
+            V1.2 画质优先：默认取最高清晰度（1080 蓝光），异常无 url 时回落其它档
+             playerContent 默认取最高清晰度档（1080 蓝光）直链返 parse:0，画质优先（V1.2）
   - 签名:    SIGNKEY=cb808529bae6b6be45ecfab29a4889bc
              e=params(按 key 字典序, 字符串形式) → q="k1=v1&k2=v2"
              g = q + "&key=" + SIGNKEY + "&t=" + t(毫秒)
@@ -1130,14 +1131,20 @@ class Spider(_BaseSpider):
                         pick = it
                         break
             if pick is None and lst:
-                # 站点 chunk_playpage searchResolution 游客逻辑（无 userResolution）：
-                # c = list.find(e=>e.flag) → 命中返回 c（本站=480 标清）；无 flag 游客取 list 末项
+                # V1.2 画质优先：站点播放器清晰度菜单三档原序 [1080蓝光,720高清,480标清]，
+                # 三档匿名直链实测均 200 可播 → 默认取 resolution 数值最高档（1080 蓝光）；
+                # 若最高档缺 url 则自动落到下一档，全部缺失才回落首项
+                best, best_val = None, -1
                 for it in lst:
-                    if it.get("flag") is True:
-                        pick = it
-                        break
-                if pick is None:
-                    pick = lst[-1]
+                    if not str(it.get("url") or "").strip():
+                        continue
+                    try:
+                        rv = int(re.sub(r"\D", "", str(it.get("resolution") or "")) or 0)
+                    except Exception:
+                        rv = 0
+                    if rv > best_val:
+                        best, best_val = it, rv
+                pick = best or lst[0]
 
             url = str((pick or {}).get("url") or "").strip()
             if url:
