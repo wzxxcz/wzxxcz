@@ -93,6 +93,8 @@ PAGE_LIMIT = 28  # 站点 /catalog 目录实测每页 28 卡（?size=28）
 SEARCH_LIMIT = 24  # 站点 /search 实测每页 24 卡
 CAT_BUDGET = 12.0
 HOME_WAIT = 3.0
+HOME_TTL = 45.0  # 首页预热保鲜期：超过即后台刷新（网站一更新，下次进首页就换新）
+WARM_TRIES = 4   # 预热失败重试次数（首页 50x/503 抖动时自愈）
 NET_GAP = 2.0  # 站内两次请求最小间隔（秒）：/catalog IP 限速保护（实测 2s 间隔连发 25 次不封）
 DEFAULT_PIC = HOST + "/dydysf/yj_pic/img/load.jpg"
 
@@ -186,7 +188,7 @@ _RE_SA = re.compile(r'<a href="/play/(\d+)-(\d+)-(\d+)\.html"')
 _RE_RESOURCE = re.compile(r'/resource/(\d+)')
 
 # ===================== 模块级缓存 =====================
-_WARM = {"ok": False, "cards": []}
+_WARM = {"ok": False, "cards": [], "ts": 0.0, "running": False}
 _LAST_HOME = {"cards": None}
 _PC = {}
 _PC_ING = {}
@@ -225,6 +227,39 @@ def _clean(s):
         return (s or '').strip()
 
 
+def _clean_names(names):
+    """主演/导演锚文本清洗：去含空格合并链；去「拼人名」垃圾锚（如 齐妙闫薇儿孟剑波魏杰 = 其余人名依次拼接）；保序去重。"""
+    try:
+        names = [x for x in names if x and (' ' not in x)]
+        others_all = list(names)
+        kept = []
+        for x in names:
+            junk = False
+            if len(x) >= 6:
+                rem = x
+                used = 0
+                cands = sorted(set(y for y in others_all if y and y != x), key=len, reverse=True)
+                guard = 0
+                while rem and guard < 16:
+                    guard += 1
+                    hit = False
+                    for y in cands:
+                        if rem.startswith(y):
+                            rem = rem[len(y):]
+                            used += 1
+                            hit = True
+                            break
+                    if not hit:
+                        break
+                if used >= 2 and rem == "":
+                    junk = True
+            if not junk and x not in kept:
+                kept.append(x)
+        return kept
+    except Exception:
+        return names
+
+
 def _quote(v):
     try:
         return urllib.parse.quote(str(v), safe='')
@@ -239,8 +274,7 @@ class Spider(_BaseSpider):
     # ---------- 生命周期 ----------
     def init(self, extend=""):
         try:
-            t = threading.Thread(target=self._warm_worker, daemon=True)
-            t.start()
+            self._kick_warm()
         except Exception:
             pass
 
@@ -307,18 +341,36 @@ class Spider(_BaseSpider):
         except Exception:
             return ""
 
+    def _kick_warm(self):
+        """启动一次后台预热（同一时刻只跑一个；已 ok 也可再来刷新）。"""
+        try:
+            if _WARM.get("running"):
+                return
+            _WARM["running"] = True
+            t = threading.Thread(target=self._warm_worker, daemon=True)
+            t.start()
+        except Exception:
+            _WARM["running"] = False
+
     def _warm_worker(self):
         try:
-            html = self._warm_fetch_html("/", timeout=10)
-            if not html:
-                return
-            cards = self._parse_list_cards(html)
-            if cards:
-                _WARM["ok"] = True
-                _WARM["cards"] = cards
-                _LAST_HOME["cards"] = cards
+            for i in range(max(1, WARM_TRIES)):
+                try:
+                    html = self._warm_fetch_html("/", timeout=10)
+                except Exception:
+                    html = ""
+                cards = self._parse_list_cards(html) if html else []
+                if cards:
+                    _WARM["ok"] = True
+                    _WARM["cards"] = cards
+                    _WARM["ts"] = time.time()
+                    _LAST_HOME["cards"] = cards
+                    break
+                time.sleep(1.2 + 1.2 * i)
         except Exception:
             pass
+        finally:
+            _WARM["running"] = False
 
     def homeContent(self, filter=False):
         return {"class": CLASSES, "filters": FILTERS}
@@ -326,10 +378,17 @@ class Spider(_BaseSpider):
     def homeVideoContent(self):
         try:
             if _WARM["ok"] and _WARM["cards"]:
+                # 保鲜期外：后台异步刷新（绝不阻塞），本次先回现有实时卡
+                try:
+                    if time.time() - _WARM.get("ts", 0.0) > HOME_TTL:
+                        self._kick_warm()
+                except Exception:
+                    pass
                 return {"list": _WARM["cards"]}
             if _LAST_HOME.get("cards"):
+                self._kick_warm()
                 return {"list": _LAST_HOME["cards"]}
-            # 首屏短等（只等预热，绝不同步联网）
+            # 首屏短等（只等预热线程，绝不在主线程同步联网）
             try:
                 deadline = time.time() + HOME_WAIT
                 while time.time() < deadline:
@@ -340,6 +399,8 @@ class Spider(_BaseSpider):
                 pass
             if _LAST_HOME.get("cards"):
                 return {"list": _LAST_HOME["cards"]}
+            # 预热还没成（首页 50x 抖动/限速）：再后台补一次，本次先回兜底
+            self._kick_warm()
             cards = []
             for pid, name, pic, remarks, sub in FALLBACK_CARDS:
                 cards.append({"vod_id": pid, "vod_name": name, "vod_pic": pic,
@@ -759,13 +820,13 @@ class Spider(_BaseSpider):
             ma = re.search(r'主演：</span>([\s\S]*?)</p>', html)
             if ma:
                 names = [_clean(x) for x in re.findall(r'<a[^>]*>([^<]+)</a>', ma.group(1))]
-                names = [x for x in names if x and (' ' not in x)]
+                names = _clean_names(names)
                 actor = ", ".join(names)
             director = ""
             md = re.search(r'导演：</span>([\s\S]*?)</p>', html)
             if md:
                 names = [_clean(x) for x in re.findall(r'<a[^>]*>([^<]+)</a>', md.group(1))]
-                names = [x for x in names if x and (' ' not in x)]
+                names = _clean_names(names)
                 director = ", ".join(names)
             # 更新时间 → vod_subtitle（契约：编剧/更新时间并入副标题）
             uptime = ""
