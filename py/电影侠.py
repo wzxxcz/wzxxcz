@@ -1,13 +1,14 @@
 # coding=utf-8
 """
-电影侠 dyx00.com | TVBox Python 爬虫
+电影侠 dyx00.com | TVBox Python 爬虫 
 关键:
   - 全站浏览器 UA 防盗链 (无 UA 返回 403)
   - 5 个一级分类 / 多维筛选栏均现抓网站页面解析, 零写死
   - 网站分页仅有「下一页」, 用实时并发指数+二分探测尾页, 总数 = (尾页-1)*每页真实条数 + 尾页真实条数
   - 搜索 token (t) 现抓首页隐藏域实时获取
   - 详情页线路 source-item-label 与 episode-list 按 DOM 原序逐块配对
-  - 播放页 playSource.src 直接输出 m3u8 直链, parse:0
+  - 播放页 playSource.src 现抓直出 m3u8 直链, parse:0, 请求头与网站浏览器 xgplayer 一致
+    (精确播放页 Referer + Origin; 播放页单发优先, 不缓存, 不换线路/不改顺序)
   - 简介添加指定前缀
 """
 import re
@@ -139,9 +140,12 @@ _RE_EPISODE_LIST = re.compile(
 _RE_EPISODE_ITEM = re.compile(
     r'<a href="(/play/[^"]+)"[^>]*class="episode-item"[^>]*>([\s\S]*?)</a>', re.I)
 
-# 播放
+# 播放: 兼容 const/let/var + 单/双引号, 以及 playSource 内换行/空格
 _RE_PLAY_SOURCE = re.compile(
-    r'const\s+playSource\s*=\s*\{\s*src\s*:\s*"([^"]+)"', re.I)
+    r'(?:const|let|var)\s+playSource\s*=\s*\{[\s\S]{0,200}?src\s*:\s*'
+    r'(["\'])(https?:[^"\']+)\1', re.I)
+_RE_ANY_VIDEO_SRC = re.compile(
+    r'["\'](https?:[^"\']+\.(?:m3u8|mp4)(?:\?[^"\']*)?)["\']', re.I)
 
 # 搜索
 _RE_SEARCH_TOKEN = re.compile(r'name="t"\s+value="([^"]+)"', re.I)
@@ -579,20 +583,49 @@ class Spider(Spider):
         }]}
 
     # ---------- 播放 ----------
+    def _play_header(self, referer):
+        """与网站浏览器 xgplayer 同源同头: 播放页精确 Referer + Origin"""
+        return {
+            "User-Agent": UA,
+            "Referer": referer or (self.site_url + "/"),
+            "Origin": self.site_url,
+            "Accept": "*/*",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        }
+
     def playerContent(self, flag, id, vipFlags):
+        """与网站 gogogo() 完全一致: 现抓播放页 -> 直接返回 playSource.src, parse:0"""
+        id = str(id or "").strip()
+        # 兼容部分壳子把 "集名$地址" 整串透传的情况
+        if "$" in id:
+            id = id.rsplit("$", 1)[-1].strip()
+        if "#" in id and not id.startswith("http"):
+            id = id.split("#", 1)[0].strip()
         play_page = id if id.startswith("http") else self._fix_url(id)
-        h = self._fetch(play_page)
-        m = _RE_PLAY_SOURCE.search(h) if h else None
-        if m:
-            src = _html.unescape(m.group(1).replace("\\/", "/")).strip()
+        ph = self._play_header(play_page)
+        # 单发直连优先, 避免 8 发并发抢答在真机触发站点限流; 失败才走多层防御
+        h = self._single(play_page, 18, ph) or self._fetch(play_page, 18, ph)
+        src = ""
+        for _ in range(3):
+            if not h:
+                break
+            m = _RE_PLAY_SOURCE.search(h) or _RE_ANY_VIDEO_SRC.search(h)
+            if m:
+                raw = m.group(2) if m.lastindex and m.lastindex >= 2 else m.group(1)
+                src = _html.unescape(raw.replace("\\/", "/")).strip()
             if src:
                 return {
                     "parse": 0, "playUrl": "", "url": src,
-                    "header": {"User-Agent": UA, "Referer": self.site_url + "/"},
+                    "header": ph,
                 }
+            # 该线路网站自身 src 为空或页面异常时, 现抓一次刷新 (不换线路/不改顺序)
+            h = self._single(play_page, 18, ph)
+        # 网站自身无源的线路, 与网站一致回退播放页
         return {
             "parse": 1, "playUrl": "", "url": play_page,
-            "header": {"User-Agent": UA, "Referer": self.site_url + "/"},
+            "header": ph,
         }
 
     def localProxy(self, param):
