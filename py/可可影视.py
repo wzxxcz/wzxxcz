@@ -72,6 +72,7 @@ CLASSES = [
     {"type_id": "2", "type_name": "电视剧"},
     {"type_id": "3", "type_name": "综艺"},
     {"type_id": "4", "type_name": "动漫"},
+    {"type_id": "5", "type_name": "短剧"},
 ]
 
 # 分类行: 网站 /vod/1/{tid}/{class}/0/0/0/0/0 的 seg2; 时间行: seg3
@@ -97,7 +98,7 @@ _CLASSES_MAP = {
         ("欧美剧", "25"), ("日本剧", "26"), ("韩国剧", "27"), ("泰国剧", "28"),
         ("海外剧", "29"), ("Netflix自制剧", "213"), ("女频恋爱", "214"),
         ("反转爽剧", "215"), ("古装仙侠", "216"), ("年代穿越", "217"),
-        ("脑洞悬疑", "218"), ("现代都市", "219"), ("短剧大全", "307"),
+        ("脑洞悬疑", "218"), ("现代都市", "219"),
     ],
     "3": [
         ("全部分类", "0"), ("大陆综艺", "30"), ("港台综艺", "31"), ("日韩综艺", "32"),
@@ -114,11 +115,15 @@ _CLASSES_MAP = {
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
-    FILTERS[_tid] = [
-        {"key": "class", "name": "分类",
-         "value": [{"n": n, "v": v} for n, v in _CLASSES_MAP.get(_tid, [("全部分类", "0")])]},
-        {"key": "year", "name": "时间", "value": _YEARS},
-    ]
+    if _tid == "5":
+        # 短剧独立一级分类 = 网站「短剧大全」2/307, 自身无子分类行, 仅年代行
+        FILTERS[_tid] = [{"key": "year", "name": "时间", "value": _YEARS}]
+    else:
+        FILTERS[_tid] = [
+            {"key": "class", "name": "分类",
+             "value": [{"n": n, "v": v} for n, v in _CLASSES_MAP.get(_tid, [("全部分类", "0")])]},
+            {"key": "year", "name": "时间", "value": _YEARS},
+        ]
 
 PAGE_SIZE = 48
 SEARCH_PAGE_SIZE = 48
@@ -300,8 +305,13 @@ class Spider(Spider):
         if cls == "全部" or yr in ("全部", "全部时间"):
             cls = "0" if cls == "全部" else cls
             yr = "0" if yr in ("全部", "全部时间") else yr
+        # 短剧一级分类(type_id=5)映射到网站电视剧 tid=2 下的「短剧大全」子分类 307
+        site_tid = str(tid)
+        if site_tid == "5":
+            site_tid = "2"
+            cls = "307"
         return "%s/vod/%d/%s/%s/%s/0/0/0/0" % (
-            self.site_url, max(1, int(pg) if pg else 1), tid, cls, yr)
+            self.site_url, max(1, int(pg) if pg else 1), site_tid, cls, yr)
 
     def _build_search_url(self, key, pg=1):
         return "%s/public/auto/search1.html?keyword=%s&page=%d" % (
