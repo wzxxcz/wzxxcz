@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-看看鸭 kankanya.me | TVBox Python 爬虫
+看看鸭 kankanya.me | TVBox Python 爬虫 
 站点形态: mxprocms / mx001 主题, HTML 直出 + 人机验证 JS 盾(robot.php) + kkyplayer 加密播放 API。
 
 反爬盾(已实证):
@@ -68,6 +68,12 @@
   搜索页每页 16 卡, 同法实时算尾页/总数; 搜索频繁会出「系统提示」限流页 -> 退避重试。
   不缓存页面/总数, 网站更新即同步。
 
+多域名自动优选:
+  候选域名 6 个: www.kankanya.pro[推荐] / .fun / .me / .tv / .la / .art;
+  首次请求前并发探测各域名首页(含人机验证页也算可达), 选延迟最低的可用域名;
+  站点请求超时/5xx/连续挑战失败时自动切换下一可用域名并重建 Session(盾 Cookie 按域名隔离);
+  每 300s 重新优选; 也可在 extend JSON 传 "host" 或 "hosts":[...] 手动指定优先域名。
+
 脚本文件名: spider_kankanya.py (交付 api 链接须含 .py 后缀, 满足壳子 isPy 判定)。
 """
 import re
@@ -133,6 +139,15 @@ except ImportError:
 
 
 HOST = "https://www.kankanya.me"
+HOSTS = [
+    "https://www.kankanya.pro",   # 推荐
+    "https://www.kankanya.fun",
+    "https://www.kankanya.me",
+    "https://www.kankanya.tv",
+    "https://www.kankanya.la",
+    "https://www.kankanya.art",
+]
+_HOST_TTL = 300.0
 NAME = "看看鸭"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -437,10 +452,16 @@ class Spider(_BaseSpider):
             self.extend = json.loads(extend) if extend else {}
         except Exception:
             self.extend = {}
-        self.site_url = HOST
+        self._kk_hosts = self._init_hosts()
+        self.site_url = self._kk_hosts[0]
+        self._kk_host_order = list(self._kk_hosts)
+        self._kk_host_idx = 0
+        self._kk_host_checked = 0.0
+        self._kk_bad_hosts = {}
         self._kk_sess_obj = None
+        self._kk_sess_host = ""
         self._last_search_ts = 0.0
-        self.log("init: site=%s ua=Chrome126" % self.site_url)
+        self.log("init: hosts=%d default=%s ua=Chrome126" % (len(self._kk_hosts), self.site_url))
 
     def destroy(self):
         try:
@@ -479,11 +500,204 @@ class Spider(_BaseSpider):
         if not hasattr(self, '_kk_sess_obj'):
             self.init("")
 
-    # ---------------- 网络层（同源 Session + 人机验证盾闭环） ----------------
+    # ---------------- 网络层（多域名自动优选 + 同源 Session + 人机验证盾闭环） ----------------
+    def _init_hosts(self):
+        cands = []
+        ex = self.extend if isinstance(self.extend, dict) else {}
+        raw = ex.get("hosts")
+        if isinstance(raw, str):
+            raw = [x.strip() for x in raw.split(",") if x.strip()]
+        if isinstance(raw, (list, tuple)):
+            for h in raw:
+                h = str(h or "").strip().rstrip('/')
+                if h.startswith("http://") or h.startswith("https://"):
+                    cands.append(h)
+        h1 = str(ex.get("host") or "").strip().rstrip('/')
+        if h1.startswith("http://") or h1.startswith("https://"):
+            cands.insert(0, h1)
+        for h in HOSTS:
+            if h not in cands:
+                cands.append(h)
+        out = []
+        for h in cands:
+            if h not in out:
+                out.append(h)
+        return out
+
+    def _is_own_host(self, host):
+        try:
+            h = (str(host or '').split(':')[0]).lower()
+            for x in HOSTS:
+                if h == urllib.parse.urlsplit(x).netloc.lower():
+                    return True
+            return bool(re.match(r'^(?:www\.)?kankanya\.(?:pro|fun|me|tv|la|art)$', h))
+        except Exception:
+            return False
+
+    def _set_site_url(self, host):
+        host = str(host or "").strip().rstrip('/')
+        if not host:
+            return
+        if host != getattr(self, 'site_url', ''):
+            self.log("switch host -> %s" % host)
+            self.site_url = host
+            self._reset_session()
+
+    def _probe_one_host(self, host):
+        t0 = time.time()
+        try:
+            import requests as _rq_local
+            s = _rq_local.Session()
+            try:
+                s.headers.update({
+                    "User-Agent": UA,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "zh-CN,zh;q=0.9",
+                })
+                r = s.get(host + "/", timeout=(2.0, 3.2), allow_redirects=True)
+                html = r.text or ''
+                if getattr(r, 'status_code', 0) == 200 and len(html) >= 1500:
+                    if ('看看鸭' in html or '人机验证' in html or 'robot.php' in html
+                            or 'module-poster-item' in html or 'maccms' in html.lower()):
+                        return (host, time.time() - t0)
+            finally:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        except Exception:
+            return None
+        return None
+
+    def _probe_hosts(self):
+        hosts_all = list(getattr(self, '_kk_hosts', HOSTS) or HOSTS)
+        bad = getattr(self, '_kk_bad_hosts', {}) or {}
+        now0 = time.time()
+        hosts = [h for h in hosts_all if not (h in bad and (now0 - bad[h]) < 1800)]
+        if not hosts:
+            hosts = hosts_all
+        results = []
+        try:
+            import threading
+            lock = threading.Lock()
+
+            def worker(h):
+                res = self._probe_one_host(h)
+                if res:
+                    try:
+                        with lock:
+                            results.append(res)
+                    except Exception:
+                        results.append(res)
+
+            ths = []
+            for h in hosts:
+                t = threading.Thread(target=worker, args=(h,))
+                try:
+                    t.daemon = True
+                except Exception:
+                    pass
+                t.start()
+                ths.append(t)
+            deadline = time.time() + 5.5
+            for t in ths:
+                left = deadline - time.time()
+                if left <= 0:
+                    break
+                t.join(left)
+        except Exception as e:
+            self.log("parallel probe FAIL -> sequential:", e)
+            results = []
+            for h in hosts:
+                res = self._probe_one_host(h)
+                if res:
+                    results.append(res)
+        if results:
+            order_idx = {h: i for i, h in enumerate(hosts)}
+            results.sort(key=lambda x: (round(x[1], 2), order_idx.get(x[0], 99)))
+            self.log("host probe: " + ", ".join("%s=%.2fs" % (h, dt) for h, dt in results))
+        return results
+
+    def _select_best_host(self, force=False):
+        now = time.time()
+        if (not force and getattr(self, '_kk_host_checked', 0.0)
+                and (now - self._kk_host_checked) < _HOST_TTL):
+            return self.site_url
+        ranked = self._probe_hosts()
+        if ranked:
+            order = [h for h, _ in ranked]
+            for h in self._kk_hosts:
+                if h not in order:
+                    order.append(h)
+            self._kk_host_order = order
+            self._kk_host_idx = 0
+            self._set_site_url(order[0])
+        else:
+            self.log("host probe none reachable; keep %s" % self.site_url)
+        self._kk_host_checked = now
+        return self.site_url
+
+    def _is_wrong_site(self, html):
+        try:
+            h = str(html or '')
+            # www.kankanya.pro 当前实测指向「蛋蛋鸭」(clone/misbrand, 首页 74 卡/全分类 84843),
+            # 与目标站点「看看鸭」数据不一致, 必须识别并跳过, 绝不拿错站数据充数。
+            if '蛋蛋鸭' in h:
+                return True
+            mt = re.search(r'<title[^>]*>(.*?)</title>', h[:20000], re.I | re.S)
+            if mt:
+                title = _clean(mt.group(1))
+                if title and ('看看鸭' not in title) and ('蛋蛋鸭' in title):
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _ban_host(self, host):
+        try:
+            if not hasattr(self, '_kk_bad_hosts') or not isinstance(self._kk_bad_hosts, dict):
+                self._kk_bad_hosts = {}
+            self._kk_bad_hosts[host] = time.time()
+            order = [h for h in getattr(self, '_kk_host_order', []) if h != host]
+            if not order:
+                order = [h for h in getattr(self, '_kk_hosts', HOSTS) if h != host]
+            self._kk_host_order = order or list(getattr(self, '_kk_hosts', HOSTS))
+            if getattr(self, 'site_url', '') == host and self._kk_host_order:
+                self._set_site_url(self._kk_host_order[0])
+                self._kk_host_idx = 0
+            self.log("ban invalid mirror host=%s -> next=%s" % (host, self.site_url))
+        except Exception as e:
+            self.log("ban host ERR:", e)
+
+    def _rotate_host(self, failed=None):
+        order = list(getattr(self, '_kk_host_order', []) or getattr(self, '_kk_hosts', HOSTS))
+        if len(order) <= 1:
+            return False
+        cur = getattr(self, 'site_url', '')
+        idx = order.index(cur) if cur in order else -1
+        for step in range(1, len(order)):
+            cand = order[(idx + step) % len(order)]
+            if cand != cur:
+                self._kit_host_note = failed
+                self._set_site_url(cand)
+                self._kk_host_idx = (idx + step) % len(order)
+                self.log("rotate host (failed=%s) -> %s" % (failed or cur, cand))
+                return True
+        return False
+
     def _get_session(self):
         self._ensure()
-        if self._kk_sess_obj is not None:
-            return self._kk_sess_obj
+        cur_host = getattr(self, 'site_url', HOST)
+        old = getattr(self, '_kk_sess_obj', None)
+        if old is not None and getattr(self, '_kk_sess_host', '') == cur_host:
+            return old
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+            self._kk_sess_obj = None
+            self._kk_sess_host = ""
         try:
             import requests
         except Exception as e:
@@ -495,7 +709,7 @@ class Spider(_BaseSpider):
                 "User-Agent": UA,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "zh-CN,zh;q=0.9",
-                "Referer": self.site_url + "/",
+                "Referer": cur_host + "/",
                 "Connection": "keep-alive",
             })
             adapter = requests.adapters.HTTPAdapter(
@@ -503,9 +717,11 @@ class Spider(_BaseSpider):
             s.mount('http://', adapter)
             s.mount('https://', adapter)
             self._kk_sess_obj = s
+            self._kk_sess_host = cur_host
         except Exception as e:
             self.log("session init FAIL:", e)
             self._kk_sess_obj = None
+            self._kk_sess_host = ""
         return self._kk_sess_obj
 
     def _reset_session(self):
@@ -516,14 +732,27 @@ class Spider(_BaseSpider):
             except Exception:
                 pass
         self._kk_sess_obj = None
+        self._kk_sess_host = ""
+
+    def _default_pic(self):
+        return self.site_url + "/mxtheme/images/load.gif"
 
     def _abs_url(self, url):
         u = str(url or "").strip()
         if not u:
             return ""
         if u.startswith("//"):
-            return "https:" + u
+            u = "https:" + u
         if u.startswith("http://") or u.startswith("https://"):
+            try:
+                sp = urllib.parse.urlsplit(u)
+                if self._is_own_host(sp.netloc):
+                    # 任何本站旧/备用域名都路由到当前最优域名
+                    return (self.site_url + (sp.path or "/")
+                            + (("?" + sp.query) if sp.query else "")
+                            + (("#" + sp.fragment) if sp.fragment else ""))
+            except Exception:
+                pass
             return u
         if u.startswith("/"):
             return self.site_url + u
@@ -595,22 +824,46 @@ class Spider(_BaseSpider):
 
     def _get_html(self, url, referer=None, timeout=20, tries=5, search_mode=False):
         self._ensure()
+        self._select_best_host()
         url = self._abs_url(url)
         if not url:
             return ""
-        for attempt in range(max(1, tries)):
+        max_attempts = max(1, tries)
+        if len(getattr(self, '_kk_hosts', [])) > 1:
+            max_attempts = max(max_attempts, min(12, len(self._kk_hosts) * 2))
+        same_fail = 0
+        chal_count = 0
+        for attempt in range(max_attempts):
+            url = self._abs_url(url)
+            ref_now = self._abs_url(referer) if referer else (self.site_url + "/")
+            host_now = self.site_url
             s = self._get_session()
             if s is None:
                 return ""
-            headers = {"Referer": referer or (self.site_url + "/")}
+            headers = {"Referer": ref_now or (self.site_url + "/")}
             try:
                 r = s.get(url, headers=headers, timeout=timeout)
                 html = r.text or ''
                 if self._is_challenge(html):
-                    self.log("challenge hit attempt=%d url=%s" % (attempt, url[:120]))
-                    self._solve_challenge(s, url, html, timeout=timeout)
+                    self.log("challenge hit attempt=%d host=%s url=%s" % (
+                        attempt, host_now, url[:120]))
+                    solved = self._solve_challenge(s, url, html, timeout=timeout)
+                    if solved:
+                        chal_count += 1
+                        if chal_count <= 2:
+                            continue
+                    # 挑战持续/求解失败：换域名重试
+                    chal_count = 0
+                    same_fail = 0
+                    self._rotate_host(host_now)
                     continue
                 if getattr(r, 'status_code', 0) == 200 and html.strip():
+                    if self._is_wrong_site(html):
+                        self.log("WRONG SITE identity host=%s url=%s -> reject" % (host_now, url[:100]))
+                        self._ban_host(host_now)
+                        same_fail = 0
+                        chal_count = 0
+                        continue
                     if search_mode and self._is_search_throttle(html):
                         wait = min(7.0, 2.0 + 1.5 * attempt)
                         self.log("search throttle attempt=%d wait=%.1fs" % (attempt, wait))
@@ -619,47 +872,58 @@ class Spider(_BaseSpider):
                         self._reset_session()
                         continue
                     return html
+                same_fail += 1
                 if getattr(r, 'status_code', 0) in (403, 429, 500, 502, 503):
                     time.sleep(1.0 + 0.8 * attempt)
                 else:
                     time.sleep(0.5 + 0.4 * attempt)
             except Exception as e:
-                self.log("GET FAIL attempt=%d url=%s -> %s" % (attempt, url[:100], e))
+                same_fail += 1
+                self.log("GET FAIL attempt=%d host=%s url=%s -> %s" % (
+                    attempt, host_now, url[:100], e))
                 time.sleep(0.8 + 0.6 * attempt)
+            if same_fail >= 2:
+                self._rotate_host(host_now)
+                same_fail = 0
         return ""
 
     def _post_kky_api(self, vid, play_url):
         self._ensure()
-        for attempt in range(3):
+        for attempt in range(5):
+            play_now = self._abs_url(play_url)
+            host_now = self.site_url
             s = self._get_session()
             if s is None:
                 return {}
             try:
-                r = s.post(self.site_url + '/kkyplayer/api.php', data={"vid": vid}, timeout=20, headers={
+                r = s.post(host_now + '/kkyplayer/api.php', data={"vid": vid}, timeout=20, headers={
                     "User-Agent": UA,
-                    "Referer": play_url,
-                    "Origin": self.site_url,
+                    "Referer": play_now,
+                    "Origin": host_now,
                     "X-Requested-With": "XMLHttpRequest",
                     "Accept": "application/json, text/javascript, */*; q=0.01",
                     "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 })
                 text = r.text or ''
                 if self._is_challenge(text):
-                    self._get_html(play_url, tries=2)
+                    self._get_html(play_now, tries=2)
                     continue
                 try:
                     j = json.loads(text)
                     if isinstance(j, dict) and isinstance(j.get('data'), dict):
                         return j
                 except Exception:
-                    self.log("api non-json attempt=%d status=%s len=%d head=%s" % (
-                        attempt, getattr(r, 'status_code', 0), len(text), text[:80].replace('\n', ' ')))
+                    self.log("api non-json attempt=%d host=%s status=%s len=%d head=%s" % (
+                        attempt, host_now, getattr(r, 'status_code', 0), len(text),
+                        text[:80].replace('\n', ' ')))
             except Exception as e:
-                self.log("api FAIL attempt=%d -> %s" % (attempt, e))
+                self.log("api FAIL attempt=%d host=%s -> %s" % (attempt, host_now, e))
             try:
-                self._get_html(play_url, tries=2)
+                self._get_html(play_now, tries=2)
             except Exception:
                 pass
+            if attempt >= 1 and self.site_url == host_now:
+                self._rotate_host(host_now)
             time.sleep(0.6 + 0.5 * attempt)
         return {}
 
@@ -703,7 +967,7 @@ class Spider(_BaseSpider):
                 ta = _RE_ATTR_TITLE.search(attrs)
                 if ta:
                     title = _clean(ta.group(1))
-            pic = self._card_pic(body) or DEFAULT_PIC
+            pic = self._card_pic(body) or self._default_pic()
             nm = _RE_NOTE.search(body)
             note = _clean(nm.group(1)) if nm else ""
             videos.append({
@@ -739,7 +1003,7 @@ class Spider(_BaseSpider):
                 ta = _RE_ATTR_TITLE.search(blk)
                 if ta:
                     title = _clean(ta.group(1))
-            pic = self._card_pic(blk) or DEFAULT_PIC
+            pic = self._card_pic(blk) or self._default_pic()
             nm = _RE_NOTE.search(blk)
             note = _clean(nm.group(1)) if nm else ""
             infos = _RE_CARD_INFO.findall(blk)
@@ -1101,7 +1365,7 @@ class Spider(_BaseSpider):
                 if mo:
                     pic = self._fix_pic(mo.group(1))
             if not pic:
-                pic = DEFAULT_PIC
+                pic = self._default_pic()
 
             year, area, vclass = self._extract_tags(html)
             meta = self._extract_meta(html)
