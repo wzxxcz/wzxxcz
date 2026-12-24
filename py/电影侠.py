@@ -4,13 +4,14 @@
 关键:
   - 全站浏览器 UA 防盗链 (无 UA 返回 403)
   - 5 个一级分类 / 多维筛选栏均现抓网站页面解析, 零写死
-  - 网站分页仅有「下一页」, 用实时并发指数+二分探测尾页, 总数 = (尾页-1)*每页真实条数 + 尾页真实条数
+  - 网站分页仅有「下一页」, 用实时并发指数定位+区间整段并发扫描探测尾页(当前页与探测并行), 总数 = (尾页-1)*每页真实条数 + 尾页真实条数
   - 搜索 token (t) 现抓首页隐藏域实时获取
   - 详情页线路 source-item-label 与 episode-list 按 DOM 原序逐块配对
   - 播放页 playSource.src 现抓直出 m3u8 直链, parse:0, 不缓存, 不换线路/不改顺序
   - 致命陷阱1: <script> 内 JS 字符串禁止 html.unescape, 否则 &timestamp= -> ×tamp= 签名 403
   - 致命陷阱2: 秒播 2130x 入口 302 -> 1130x 真流; 2130x 缓存 m3u8 的 ts 是 OK 占位导致卡顿
   - 播放器头严格对齐网站 xgplayer fetchOptions(referrer:no-referrer, Origin:''), 不带 Referer
+  - 成人/伦理精准过滤: 仅按片名词表剔除, 不误杀正常影片, 不影响其余影片数量实时同步
   - 简介添加指定前缀
 """
 import re
@@ -117,6 +118,13 @@ _RE_CARD_PIC = re.compile(
     r'data-original="([^"]+)"[^>]*>', re.I)
 
 _RE_NEXT = re.compile(r'href="([^"]+)"\s*class="page-item-next"', re.I)
+
+# 成人/伦理精准过滤词表(仅作用于片名, 不误杀正常影片, 与前44座同一口径)
+_ADULT_WORDS = (
+    "成人", "伦理片", "伦理电影", "伦理剧", "情色", "色情", "三级片", "艳情", "情欲",
+    "性爱", "性欲", "裸体", "全裸", "乱伦", "人妻", "巨乳", "艳照",
+    "裸聊", "限制级", "18禁", "十八禁", "成人向", "未删减", "淫", "奸", "嫖", "猥",
+)
 
 # 详情
 _RE_DETAIL_TITLE = re.compile(
@@ -346,6 +354,19 @@ class Spider(Spider):
         h = self._fetch(self.site_url + "/")
         return {"list": self._parse_cards(h)}
 
+    def _is_adult(self, name):
+        """成人/伦理精准过滤: 命中词表即剔除, 短词 AV 仅作独立词判定防误杀"""
+        if not name:
+            return False
+        low = name.lower()
+        for w in _ADULT_WORDS:
+            if w.lower() in low:
+                return True
+        # "AV" 仅作非字母邻接判定, 避免误杀 ARGONAVIS/AVR.io 等正常英文片名
+        if re.search(r"(?<![a-z0-9])av(?![a-z])", low):
+            return True
+        return False
+
     def _parse_cards(self, h):
         videos = []
         seen = set()
@@ -360,6 +381,10 @@ class Spider(Spider):
                 if t and ("kekys" not in t.lower()) and ("可可影视" not in t):
                     name = t
                     break
+            # 成人/伦理精准过滤(实时: 网站上成人片即剔除, 正常影片数量不受影响)
+            if self._is_adult(name):
+                self.log("  过滤成人/伦理: %s" % name)
+                continue
             rm = _RE_CARD_REMARK.search(block)
             pic = ""
             for p in _RE_CARD_PIC.findall(block):
@@ -391,31 +416,48 @@ class Spider(Spider):
         return h, len(_RE_MODULE_ITEM.findall(h)), h
 
     def _find_last_page(self, builder):
-        """并发指数+二分找最后一个有卡片的页码, 完全实时"""
-        def has_items(pg):
-            h = self._fetch(builder(pg))
-            return bool(_RE_MODULE_ITEM.search(h))
+        """并发指数定位区间 + 区间整段并发扫描, 返回 (最后页码, 各页HTML), 完全实时零缓存.
+        旧版逐个二分需 5+ 个串行来回(真机翻页卡顿主因), 现压成 2 波并发抢答"""
+        def grab(pg):
+            return pg, self._fetch(builder(pg))
 
-        probes = [2, 4, 8, 16, 32, 64]
-        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-            res = dict(zip(probes, ex.map(has_items, probes)))
-        if all(res.values()):
-            more = [128, 256, 512, 1024, 2048, 4096]
+        pages = {}
+
+        def run(batch):
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                res2 = dict(zip(more, ex.map(has_items, more)))
-            res.update(res2)
-            if all(res2.values()):
-                return 4096
-        trues = [p for p in sorted(res) if res[p]]
+                for pg, h in ex.map(grab, batch):
+                    pages[pg] = h
+
+        def has(pg):
+            return bool(_RE_MODULE_ITEM.search(pages.get(pg, "")))
+
+        run([2, 4, 8, 16, 32, 64])
+        if all(has(p) for p in (2, 4, 8, 16, 32, 64)):
+            more = [128, 256, 512, 1024, 2048, 4096]
+            run(more)
+            if all(has(p) for p in more):
+                return 4096, pages
+        trues = [p for p in sorted(pages) if has(p)]
         lo = max(trues) if trues else 1
-        hi = min([p for p in sorted(res) if not res[p]] or [lo + 1])
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if has_items(mid):
-                lo = mid
+        hi = min([p for p in sorted(pages) if not has(p)] or [lo + 1])
+        interior = list(range(lo + 1, hi))
+        if interior:
+            if len(interior) <= 16:
+                # 区间整段并发扫一遍, 代替逐个串行二分
+                run(interior)
+                found = [p for p in interior if has(p)]
+                if found:
+                    lo = max(found)
             else:
-                hi = mid
-        return lo
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    h = self._fetch(builder(mid))
+                    pages[mid] = h
+                    if _RE_MODULE_ITEM.search(h):
+                        lo = mid
+                    else:
+                        hi = mid
+        return lo, pages
 
     def categoryContent(self, tid, pg, filter, extend):
         page = int(pg) if pg else 1
@@ -436,16 +478,20 @@ class Spider(Spider):
         sort_v = extend.get("sort", "3")
 
         builder = lambda p: self._cat_url(tid, class_v, area_v, lang_v, year_v, sort_v, p)
-        h, n, _ = self._page_items(builder, page)
+        # 当前页抓取与尾页探测并行, 省一个串行来回
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            f_page = ex.submit(self._page_items, builder, page)
+            f_last = ex.submit(self._find_last_page, builder)
+            h, n, _ = f_page.result()
+            last, pages = f_last.result()
         videos = self._parse_cards(h)
-        last = self._find_last_page(builder)
 
         if page == last:
-            tail_n = n
+            tail_n = n if n else (len(_RE_MODULE_ITEM.findall(pages.get(last, ""))) or 18)
         else:
-            _, tail_n, tail_h = self._page_items(builder, last)
-            if tail_n == 0:
-                tail_n = len(self._parse_cards(tail_h)) or 18
+            # 尾页 HTML 复用探测时已抓内容, 不再额外发枪
+            tail_h = pages.get(last, "") or self._fetch(builder(last))
+            tail_n = len(_RE_MODULE_ITEM.findall(tail_h)) or len(self._parse_cards(tail_h)) or 18
         if page > last:
             videos = []
         page_size = n if n else (tail_n or 18)
@@ -478,9 +524,14 @@ class Spider(Spider):
             seen.add(href)
             tm = _RE_SEARCH_TITLE.search(block)
             pm = _RE_SEARCH_PIC.search(block)
+            name = self._clean(tm.group(1)) if tm else ""
+            # 成人/伦理精准过滤(搜索结果同步过滤)
+            if self._is_adult(name):
+                self.log("  过滤成人/伦理: %s" % name)
+                continue
             videos.append({
                 "vod_id": href,
-                "vod_name": self._clean(tm.group(1)) if tm else "",
+                "vod_name": name,
                 "vod_pic": self._fix_url(pm.group(1)) if pm else self.default_pic,
                 "vod_remarks": "",
             })
