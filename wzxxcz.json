@@ -1980,6 +1980,15 @@
             }
         },
         {
+            "key": "看么",
+            "name": "🍊看么影视",
+            "type": 3,
+            "api": "csp_KanJuMe",
+            "searchable": 1,
+            "quickSearch": 1,
+            "filterable": 0
+        },
+        {
             "key": "咕噜",
             "name": "🌾咕噜影视1",
             "type": 3,
