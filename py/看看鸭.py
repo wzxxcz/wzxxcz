@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-看客鸭 / 看看鸭 kankanya.me | TVBox Python 爬虫 
+看看鸭 kankanya.me | TVBox Python 爬虫
 站点形态: mxprocms / mx001 主题, HTML 直出 + 人机验证 JS 盾(robot.php) + kkyplayer 加密播放 API。
 
 反爬盾(已实证):
