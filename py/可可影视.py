@@ -112,12 +112,22 @@ _CLASSES_MAP = {
     ],
 }
 
+# 短剧题材行: 网站 tid=2 分类行的 214~219 六项短剧题材 + 307 短剧大全(默认全集)
+_SHORT_CLASSES = [
+    ("全部分类", "307"), ("女频恋爱", "214"), ("反转爽剧", "215"),
+    ("古装仙侠", "216"), ("年代穿越", "217"), ("脑洞悬疑", "218"),
+    ("现代都市", "219"),
+]
+
 FILTERS = {}
 for _c in CLASSES:
     _tid = _c["type_id"]
     if _tid == "5":
-        # 短剧独立一级分类 = 网站「短剧大全」2/307, 自身无子分类行, 仅年代行
-        FILTERS[_tid] = [{"key": "year", "name": "时间", "value": _YEARS}]
+        FILTERS[_tid] = [
+            {"key": "class", "name": "分类",
+             "value": [{"n": n, "v": v} for n, v in _SHORT_CLASSES]},
+            {"key": "year", "name": "时间", "value": _YEARS},
+        ]
     else:
         FILTERS[_tid] = [
             {"key": "class", "name": "分类",
@@ -305,11 +315,12 @@ class Spider(Spider):
         if cls == "全部" or yr in ("全部", "全部时间"):
             cls = "0" if cls == "全部" else cls
             yr = "0" if yr in ("全部", "全部时间") else yr
-        # 短剧一级分类(type_id=5)映射到网站电视剧 tid=2 下的「短剧大全」子分类 307
+        # 短剧一级分类(type_id=5): 默认=网站「短剧大全」2/307; 题材选项=214~219
         site_tid = str(tid)
         if site_tid == "5":
             site_tid = "2"
-            cls = "307"
+            if cls in ("0", "全部", "307"):
+                cls = "307"
         return "%s/vod/%d/%s/%s/%s/0/0/0/0" % (
             self.site_url, max(1, int(pg) if pg else 1), site_tid, cls, yr)
 
