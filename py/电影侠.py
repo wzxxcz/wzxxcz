@@ -8,7 +8,8 @@
   - 搜索 token (t) 现抓首页隐藏域实时获取
   - 详情页线路 source-item-label 与 episode-list 按 DOM 原序逐块配对
   - 播放页 playSource.src 现抓直出 m3u8 直链, parse:0, 不缓存, 不换线路/不改顺序
-  - 致命陷阱: <script> 内 JS 字符串禁止 html.unescape, 否则 &timestamp= -> ×tamp= 签名 403
+  - 致命陷阱1: <script> 内 JS 字符串禁止 html.unescape, 否则 &timestamp= -> ×tamp= 签名 403
+  - 致命陷阱2: 秒播 2130x 入口 302 -> 1130x 真流; 2130x 缓存 m3u8 的 ts 是 OK 占位导致卡顿
   - 播放器头严格对齐网站 xgplayer fetchOptions(referrer:no-referrer, Origin:''), 不带 Referer
   - 简介添加指定前缀
 """
@@ -591,6 +592,25 @@ class Spider(Spider):
         注意: 抓取播放页 HTML 仍需站点 Referer 防盗链, 两者头必须分开。"""
         return {"User-Agent": UA}
 
+    def _resolve_play_redirect(self, src, page_h):
+        """网站秒播入口 21302 会 302 跳转到 11302 真流节点;
+        21302 直接缓存返回的 m3u8 其 ts 分片是 3 字节 OK 占位, 造成能播但卡顿。
+        与浏览器一致跟随 302, 直接把真流地址交给播放器。"""
+        try:
+            rsp = self.fetch(src, headers=page_h, timeout=10, allow_redirects=False)
+            if getattr(rsp, "status_code", 200) in (301, 302, 303, 307, 308):
+                loc = (rsp.headers.get("Location")
+                       or rsp.headers.get("location") or "").strip()
+                if loc.startswith("//"):
+                    loc = "https:" + loc
+                elif loc.startswith("/"):
+                    loc = urllib.parse.urljoin(src, loc)
+                if loc.startswith("http"):
+                    return loc
+        except Exception:
+            pass
+        return src
+
     def playerContent(self, flag, id, vipFlags):
         """与网站 gogogo() 完全一致: 现抓播放页 -> 直接返回 playSource.src, parse:0"""
         id = str(id or "").strip()
@@ -618,6 +638,9 @@ class Spider(Spider):
                 # 只还原 JS 转义斜杠与必要的 &amp;
                 src = raw.replace("\\/", "/").replace("&amp;", "&").strip()
             if src:
+                # 秒播签名直链(2130x)现解 302 到真流节点(1130x), 与网站浏览器一致
+                if ":2130" in src and "sign=" in src:
+                    src = self._resolve_play_redirect(src, page_h)
                 return {
                     "parse": 0, "playUrl": "", "url": src,
                     "header": player_h,
