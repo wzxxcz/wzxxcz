@@ -7,8 +7,9 @@
   - 网站分页仅有「下一页」, 用实时并发指数+二分探测尾页, 总数 = (尾页-1)*每页真实条数 + 尾页真实条数
   - 搜索 token (t) 现抓首页隐藏域实时获取
   - 详情页线路 source-item-label 与 episode-list 按 DOM 原序逐块配对
-  - 播放页 playSource.src 现抓直出 m3u8 直链, parse:0, 请求头与网站浏览器 xgplayer 一致
-    (精确播放页 Referer + Origin; 播放页单发优先, 不缓存, 不换线路/不改顺序)
+  - 播放页 playSource.src 现抓直出 m3u8 直链, parse:0, 不缓存, 不换线路/不改顺序
+  - 致命陷阱: <script> 内 JS 字符串禁止 html.unescape, 否则 &timestamp= -> ×tamp= 签名 403
+  - 播放器头严格对齐网站 xgplayer fetchOptions(referrer:no-referrer, Origin:''), 不带 Referer
   - 简介添加指定前缀
 """
 import re
@@ -583,17 +584,12 @@ class Spider(Spider):
         }]}
 
     # ---------- 播放 ----------
-    def _play_header(self, referer):
-        """与网站浏览器 xgplayer 同源同头: 播放页精确 Referer + Origin"""
-        return {
-            "User-Agent": UA,
-            "Referer": referer or (self.site_url + "/"),
-            "Origin": self.site_url,
-            "Accept": "*/*",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Cache-Control": "no-cache",
-            "Pragma": "no-cache",
-        }
+    def _play_header(self):
+        """严格对齐网站 xgplayer 的 fetchOptions:
+            mode:'cors', headers:{Origin:''}, referrer:'no-referrer'
+        即播放器请求 m3u8/ts 一律不带 Referer / 非空 Origin (URL 里 ref=0 与之配套)。
+        注意: 抓取播放页 HTML 仍需站点 Referer 防盗链, 两者头必须分开。"""
+        return {"User-Agent": UA}
 
     def playerContent(self, flag, id, vipFlags):
         """与网站 gogogo() 完全一致: 现抓播放页 -> 直接返回 playSource.src, parse:0"""
@@ -604,9 +600,12 @@ class Spider(Spider):
         if "#" in id and not id.startswith("http"):
             id = id.split("#", 1)[0].strip()
         play_page = id if id.startswith("http") else self._fix_url(id)
-        ph = self._play_header(play_page)
+        # 抓播放页 HTML 用站点头 (防盗链); 返回播放器的头用网站 fetchOptions (无 Referer)
+        page_h = dict(self.headers)
+        page_h["Referer"] = play_page
+        player_h = self._play_header()
         # 单发直连优先, 避免 8 发并发抢答在真机触发站点限流; 失败才走多层防御
-        h = self._single(play_page, 18, ph) or self._fetch(play_page, 18, ph)
+        h = self._single(play_page, 18, page_h) or self._fetch(play_page, 18, page_h)
         src = ""
         for _ in range(3):
             if not h:
@@ -614,18 +613,21 @@ class Spider(Spider):
             m = _RE_PLAY_SOURCE.search(h) or _RE_ANY_VIDEO_SRC.search(h)
             if m:
                 raw = m.group(2) if m.lastindex and m.lastindex >= 2 else m.group(1)
-                src = _html.unescape(raw.replace("\\/", "/")).strip()
+                # 关键!: <script> 内 JS 字符串不是 HTML 文本, 绝不能 html.unescape
+                # 否则 &timestamp= 会被 &times -> × 破坏成 ×tamp=, 导致动态签名 403
+                # 只还原 JS 转义斜杠与必要的 &amp;
+                src = raw.replace("\\/", "/").replace("&amp;", "&").strip()
             if src:
                 return {
                     "parse": 0, "playUrl": "", "url": src,
-                    "header": ph,
+                    "header": player_h,
                 }
             # 该线路网站自身 src 为空或页面异常时, 现抓一次刷新 (不换线路/不改顺序)
-            h = self._single(play_page, 18, ph)
+            h = self._single(play_page, 18, page_h)
         # 网站自身无源的线路, 与网站一致回退播放页
         return {
             "parse": 1, "playUrl": "", "url": play_page,
-            "header": ph,
+            "header": player_h,
         }
 
     def localProxy(self, param):
