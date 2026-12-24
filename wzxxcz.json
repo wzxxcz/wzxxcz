@@ -833,8 +833,8 @@
             "quickSearch": 1,
             "ext": {
                 "site": [
-                    "https://www.hdmoli.me",
-                    "https://www.hdmoli.org"
+                    "https://www.hdmoli.com",
+                    "https://www.hdmoli.pro"
                 ]
             },
             "timeout": 60
@@ -2238,6 +2238,19 @@
                 "字母值": "*",
                 "排序": "时间&人气&评分",
                 "排序值": "time&hits&score"
+            }
+        },
+        {
+            "key": "星缘",
+            "name": "🌠星梦影视",
+            "type": 3,
+            "api": "csp_AppGet",
+            "searchable": 1,
+            "changeable": 1,
+            "ext": {
+                "site": "https://ys.vidz.asia/yz.txt",
+                "dataKey": "29f93259f461f29c",
+                "dataIv": "29f93259f461f29c"
             }
         },
         {
