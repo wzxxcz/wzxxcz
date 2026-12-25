@@ -158,6 +158,13 @@ _RE_META_CHIP = re.compile(
 _RE_META_ROW = re.compile(
     r'<div class="b45-meta-row[^"]*">\s*<span class="b45-meta-label">([^：:]*)[：:]</span>([\s\S]*?)</div>', re.I)
 _RE_DESC = re.compile(r'<div class="b45-desc-body[^"]*">([\s\S]*?)</div>', re.I)
+# 详情评分: 星级数值 / 角标评分两种样式
+_RE_SCORE = re.compile(
+    r'<span class="b45-stars-val">([^<]*)</span>'
+    r'|<span class="b45-score-tag">([^<]*)</span>', re.I)
+# 更新日期嵌在导演行内部, 独立匹配
+_RE_UPDATE = re.compile(
+    r'<span class="b45-meta-label[^"]*">\s*更新：\s*</span>\s*<span[^>]*>([^<]+)</span>', re.I)
 
 # 线路 tabs 与 pane: 严格 DOM 原序配对
 _RE_SOURCE_TABS = re.compile(
@@ -539,6 +546,10 @@ class Spider(Spider):
         director = ""
         actor = ""
         update = ""
+        score = ""
+        ms = _RE_SCORE.search(html)
+        if ms:
+            score = self._clean(ms.group(1) or ms.group(2) or "").strip()
         for mr in _RE_META_ROW.finditer(html):
             lab = self._clean(mr.group(1)).strip()
             val = self._clean(mr.group(2)).strip()
@@ -553,6 +564,10 @@ class Spider(Spider):
             m = re.search(r'<span class="b45-meta-label">导演：</span>([^<]*)<span', html)
             if m:
                 director = self._clean(m.group(1)).strip()
+        if not update:
+            mu2 = _RE_UPDATE.search(html)
+            if mu2:
+                update = self._clean(mu2.group(1)).strip()
 
         # 线路严格按 b45-source-tabs DOM 原序, 与 data-target 对应 pane 逐块配对
         panes = {}
@@ -594,7 +609,8 @@ class Spider(Spider):
             "vod_type": typ or cls,
             "vod_class": cls,
             "vod_lang": "",
-            "vod_score": "",
+            "vod_score": score,
+            "vod_update": update,
             "vod_remarks": note or sub,
             "vod_play_from": "$$$".join(play_from),
             "vod_play_url": "$$$".join(play_url),
@@ -628,11 +644,7 @@ class Spider(Spider):
     def playerContent(self, flag, id, vipFlags):
         play_page = self._fix_url(id)
         self.log("player: %s" % play_page)
-        now = int(time.time())
-        if play_page in self._play_cache:
-            ts, res = self._play_cache[play_page]
-            if now - ts < 600:
-                return res
+        # 零缓存: 每次点播实时现抓播放页, 与网站当前线路即时同步
         html = self._fetch(play_page, timeout=18)
         api_url = ""
         m = _RE_PLAYER_AAAA.search(html) if html else None
@@ -660,7 +672,6 @@ class Spider(Spider):
                     "url": real,
                     "header": {"User-Agent": UA, "Referer": self.site_url + "/"},
                 }
-                self._play_cache[play_page] = (now, res)
                 return res
         res = {"parse": 1, "playUrl": "", "url": play_page,
                "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
