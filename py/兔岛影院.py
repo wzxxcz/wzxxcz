@@ -4,7 +4,8 @@
 关键:
   - 混淆路由 /c-{tid}.html 分类 /v-{id}.html 详情 /p-{id}-{sid}-{nid}.html 播放
   - 字母序组合筛选 /ku/area/by/class/id/letter/page/year.html, 全部现抓网站
-  - 实时分页 1/N + 现抓尾页零头, 零缓存零快照, 网站一更新即同步
+  - 实时分页 1/N + 现抓尾页零头, 影片/详情/播放零缓存零快照;
+    仅尾页零头数 300s 短 TTL 且页数一变即失效, 网站一更新即同步
   - master m3u8 自动跟随最高带宽子清单, parse=0 秒播
   - 简介添加指定前缀
   - 成人/伦理精准过滤: 仅按片名词表剔除, 不误杀正常影片, 不影响其余影片数量实时同步
@@ -180,8 +181,10 @@ _RE_EPISODE = re.compile(
 # 网络兜底通道
 try:
     import requests as _REQ
+    _DIRECT_SESSION = None
 except Exception:
     _REQ = None
+    _DIRECT_SESSION = None
 try:
     import urllib.request as _URLIB
     import ssl as _SSL
@@ -200,18 +203,20 @@ class Spider(Spider):
         except Exception:
             self.extend = {}
         self.site_url = (self.extend.get("site") or HOST).rstrip("/")
+        # 站点同源请求无 Referer; 带 Referer+桌面UA 会触发 CF 首发 403
+        # (实测 UA+Ref 403/0.64s, 同 UA 无 Ref 首发 200), 故默认不带 Referer
         self.headers = {
             "User-Agent": UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Referer": self.site_url + "/",
         }
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._ua_flip = 0
+        self._tail_cache = {}   # (tid, ext) -> (ts, pagecount, last_cards), 短 TTL 零头缓存
         self.log("init: site=%s" % self.site_url)
 
-    # -------- 网络层: 单发直连优先, 403/挑战梯度换通道 --------
+    # -------- 网络层: 主线程纯串行(真机 fetch 非线程安全), 直连优先+快速换通道 --------
     def _raw_get(self, url, headers, timeout):
         try:
             r = self.fetch(url, headers=headers, timeout=timeout)
@@ -222,7 +227,12 @@ class Spider(Spider):
             pass
         if _REQ is not None:
             try:
-                r = _REQ.get(url, headers=headers, timeout=timeout, verify=False)
+                # 复用直连 Session 省去重复 TCP/TLS 握手(主线程串行, 无线程安全问题)
+                global _DIRECT_SESSION
+                if _DIRECT_SESSION is None:
+                    _DIRECT_SESSION = _REQ.Session()
+                    _DIRECT_SESSION.verify = False
+                r = _DIRECT_SESSION.get(url, headers=headers, timeout=timeout)
                 r.encoding = "utf-8"
                 return r.status_code, r.text or ""
             except Exception:
@@ -237,22 +247,25 @@ class Spider(Spider):
                 pass
         return 0, ""
 
-    def _fetch(self, url, timeout=20, allow_empty=False):
+    def _fetch(self, url, timeout=12, allow_empty=False):
         if not url.startswith("http"):
             url = self._fix_url(url)
         h = dict(self.headers)
-        delays = (0, 0.4, 1.0, 1.8, 2.5, 3.0)
+        # 首屏零阻塞: 前两发零等待快速换通道抢答, 仅后续偶发挑战才轻微退避
+        # (旧梯度 0.4+1.0+1.8+2.5+3.0=8.7s, 筛选页实测飙到 21.8s)
+        delays = (0, 0, 0.08, 0.20, 0.40, 0.70)
         for i in range(len(delays)):
             if delays[i]:
                 time.sleep(delays[i])
             hh = dict(h)
             if i >= 1:
+                # 立刻换 UA / 精简 Accept / 断连重来, 提高 CF 单次通过率
                 hh["User-Agent"] = UA_ALT if (i + self._ua_flip) % 2 else UA
+                hh["Accept"] = "*/*" if i % 2 else hh.get("Accept", "*/*")
                 hh["Connection"] = "close"
-            if i >= 3:
                 hh.pop("Referer", None)
             code, txt = self._raw_get(url, hh, timeout)
-            if code == 200 and len(txt) > 200 and "</html>" in txt.lower():
+            if code == 200 and "</html>" in txt.lower():
                 if "Just a moment" in txt[:2000] or "challenges.cloudflare.com" in txt[:3000]:
                     continue
                 return txt
@@ -445,26 +458,64 @@ class Spider(Spider):
         html = self._fetch(url)
         videos = self._parse_cards(html)
         cur, pagecount = self._page_info(html)
-        last_url = self._last_href(html)
-        # 实时现抓尾页拿末页零头, 与网站分页控件/末页真实条数完全一致
-        if pagecount > 0 and last_url:
-            last_html = self._fetch(self._fix_url(last_url))
-            lcur, lcount = self._page_info(last_html)
-            if lcount > 0:
-                last_cards = len(self._parse_cards(last_html))
-                total = (pagecount - 1) * 36 + (last_cards if last_cards else 36)
+        # 站点明文 1/N 直接给总页数: 常规翻页只需 1 个请求, 与网站同样秒分页
+        # 末页零头: 首屏绝不发校验请求(陷阱114铁律); 命中短 TTL 缓存直读,
+        # 当前页即尾页则现成精确, 否则仅翻页(pg>1)主线程同步补抓一次
+        key = (tid, tuple(sorted(ext.items())))
+        now = time.time()
+        tail = self._tail_cache.get(key)
+        fresh = bool(tail and now - tail[0] < 300 and 0 < tail[2] <= 36)
+        cached_pc = tail[1] if fresh else 0
+        eff_pc = pagecount
+        last_cards = None
+        if fresh and tail[1] == pagecount:
+            last_cards = tail[2]
+        if pagecount > 0 and page >= pagecount:
+            # 当前页就是尾页, 零额外请求; 空/异常页绝不写入缓存
+            if 0 < len(videos) <= 36:
+                last_cards = len(videos)
+                self._tail_cache[key] = (now, pagecount, last_cards)
+        elif pagecount == 0 and page > 1 and videos:
+            # 网站尾页常省略 1/N 标记(_page_info -> (1,0)), 不能把 len(videos) 当 total
+            if cached_pc and page < cached_pc:
+                # 分页声明增长后的中间页, 沿用缓存零头
+                eff_pc = cached_pc
+                last_cards = tail[2]
             else:
-                total = pagecount * 36
+                # 无标记的真实尾页, 按请求页号定位零头
+                eff_pc = page
+                last_cards = len(videos) if len(videos) <= 36 else 36
+                self._tail_cache[key] = (now, eff_pc, last_cards)
+        elif pagecount == 0 and page > 1 and not videos:
+            # 网站声明了尾页却自身 404(声明页数多一页), 不能把 total 退化成 0
+            eff_pc = cached_pc if cached_pc >= page else page
+            total = eff_pc * 36
+        elif last_cards is None and page > 1 and pagecount > 0:
+            last_url = self._last_href(html)
+            if last_url:
+                # 零头补抓只发一发: 尾页 404/挑战属正常, 绝不为它跑 6 轮退避拖慢翻页
+                code, last_html = self._raw_get(
+                    self._fix_url(last_url), dict(self.headers), 8)
+                if (code == 200 and last_html and "</html>" in last_html.lower()
+                        and "Just a moment" not in last_html[:2000]):
+                    lcur, lcount = self._page_info(last_html)
+                    if lcount > 0:
+                        lc = len(self._parse_cards(last_html))
+                        if 0 < lc <= 36:
+                            last_cards = lc
+                            self._tail_cache[key] = (time.time(), pagecount, last_cards)
+        if last_cards is not None and eff_pc > 0:
+            total = (eff_pc - 1) * 36 + last_cards
         else:
-            total = pagecount * 36 if pagecount > 0 else len(videos)
-        if pagecount <= 0 and not videos:
+            total = eff_pc * 36 if eff_pc > 0 else len(videos)
+        if eff_pc <= 0 and not videos:
             # 超界页(网站自身回退到随机详情页), 忠实返回空列表
-            pagecount = 1
+            eff_pc = 1
             total = 0
-        if cur > 0:
+        if cur > 0 and pagecount > 0:
             page = cur
         return {
-            "list": videos, "page": page, "pagecount": max(1, pagecount),
+            "list": videos, "page": page, "pagecount": max(1, eff_pc),
             "limit": 36, "total": total,
         }
 
