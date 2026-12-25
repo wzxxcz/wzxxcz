@@ -174,6 +174,25 @@ def _start_warm():
             pass
         finally:
             _WARM_EVENT.set()
+        # 分类页预热: 5 大分类 pg1 各缓存一份, 真机点分类 tab 瞬时限流时
+        # categoryContent 有「宁旧勿空」的回放数据, 绝不给壳子空盒子
+        for kind in CATALOG_KINDS:
+            try:
+                d = t._browse({"kind": kind, "page": 1, "limit": LIMIT})
+                vl = t._cards(d)
+                if vl:
+                    pg = (d or {}).get("pagination") or {}
+                    tot = int(pg.get("total") or len(vl))
+                    lim = int(pg.get("limit") or LIMIT)
+                    pc = (tot + lim - 1) // lim if tot > 0 else 1
+                    try:
+                        t.setCache("souju_cat_%s_p1" % kind, {
+                            "list": vl, "page": int(pg.get("page") or 1),
+                            "pagecount": max(1, pc), "limit": lim, "total": tot})
+                    except Exception:
+                        pass
+            except Exception:
+                pass
     try:
         th = threading.Thread(target=job)
         th.daemon = True
@@ -337,7 +356,36 @@ class Spider(_ShellSpider):
         return self._request("/v1/browse/catalog?" + _q(params))
 
     def _detail(self, vid):
-        return self._request("/v1/catalog/" + urllib.parse.quote(vid, safe=""))
+        # 限流时详情页绝不空: 换域补枪 + 成功写缓存 + 失败回放(宁旧勿空)
+        ck = "souju_det_%s" % vid
+        path = "/v1/catalog/" + urllib.parse.quote(vid, safe="")
+        data = None
+        try:
+            data = self._request(path)
+        except Exception:
+            data = None
+        if not data:
+            for host in HOSTS:
+                try:
+                    code, txt = self._send_api(path, "GET", None, 10, host)
+                    data = json.loads(txt) if code == 200 and txt else None
+                except Exception:
+                    data = None
+                if data:
+                    break
+        if data:
+            try:
+                self.setCache(ck, data)
+            except Exception:
+                pass
+            return data
+        try:
+            old = self.getCache(ck)
+            if isinstance(old, dict) and old.get("id"):
+                return old
+        except Exception:
+            pass
+        return data
 
     def _episodes(self, vid, offset, limit=48):
         p = _q({"offset": offset, "limit": limit})
@@ -345,7 +393,37 @@ class Spider(_ShellSpider):
             urllib.parse.quote(vid, safe=""), p))
 
     def _resolve(self, token):
-        return self._request("/v1/playback/resolve/" + urllib.parse.quote(token, safe=""))
+        # 限流/RST 时线路面板绝不能少条或全空: 换域补枪, 成功写缓存, 失败回放
+        ck = "souju_rslv_%s" % token
+        data = None
+        try:
+            data = self._request("/v1/playback/resolve/" + urllib.parse.quote(token, safe=""))
+        except Exception:
+            data = None
+        if not (data or {}).get("line_options"):
+            for host in HOSTS:
+                try:
+                    code, txt = self._send_api(
+                        "/v1/playback/resolve/%s?view=compact" % urllib.parse.quote(token, safe=""),
+                        "GET", None, 10, host)
+                    data = json.loads(txt) if code == 200 and txt else None
+                except Exception:
+                    data = None
+                if (data or {}).get("line_options"):
+                    break
+        if (data or {}).get("line_options"):
+            try:
+                self.setCache(ck, data)
+            except Exception:
+                pass
+            return data
+        try:
+            old = self.getCache(ck)
+            if isinstance(old, dict) and old.get("line_options"):
+                return old
+        except Exception:
+            pass
+        return data
 
     def _resolve_line(self, ticket):
         r = self._request("/v1/playback/resolve-line?view=compact", "POST",
@@ -534,8 +612,50 @@ class Spider(_ShellSpider):
         total = int(pag.get("total") or len(vlist))
         limit = int(pag.get("limit") or LIMIT)
         pagecount = (total + limit - 1) // limit if total > 0 else 1
-        return {"list": vlist, "page": int(pag.get("page") or page),
-                "pagecount": max(1, pagecount), "limit": limit, "total": total}
+        result = {"list": vlist, "page": int(pag.get("page") or page),
+                  "pagecount": max(1, pagecount), "limit": limit, "total": total}
+        # 宁旧勿空(陷阱11同源): 真机裸域/限流 RST 会让某页请求失败, 壳子渲染空盒子
+        # 或提前截断列表。首发失败 → 换域补枪; 仍失败 → 回放该页上次成功数据。
+        if not vlist:
+            for host in HOSTS:
+                try:
+                    code, txt = self._send_api(
+                        "/v1/browse/catalog?" + _q(params), "GET", None, 10, host)
+                    data = json.loads(txt) if code == 200 and txt else None
+                except Exception:
+                    data = None
+                vlist = self._cards(data)
+                if vlist:
+                    pag = (data or {}).get("pagination") or {}
+                    total = int(pag.get("total") or len(vlist))
+                    limit = int(pag.get("limit") or LIMIT)
+                    pagecount = (total + limit - 1) // limit if total > 0 else 1
+                    result = {"list": vlist, "page": int(pag.get("page") or page),
+                              "pagecount": max(1, pagecount), "limit": limit,
+                              "total": total}
+                    break
+        ck = "souju_cat_%s_p%s" % (tid, page)
+        if vlist:
+            try:
+                self.setCache(ck, result)
+            except Exception:
+                pass
+        else:
+            try:
+                old = self.getCache(ck)
+                if isinstance(old, dict) and old.get("list"):
+                    result = old
+            except Exception:
+                pass
+            # 本页从未成功过(真机点 tab 瞬时限流) → 回放同分类 pg1 预热缓存, 绝不空盒子
+            if not result.get("list"):
+                try:
+                    p1 = self.getCache("souju_cat_%s_p1" % tid)
+                    if isinstance(p1, dict) and p1.get("list"):
+                        result = p1
+                except Exception:
+                    pass
+        return result
 
     def searchContent(self, key, quick, pg="1"):
         # 壳子标准顺序 (key, quick, pg), 与已盖章 PY 一致
@@ -568,6 +688,19 @@ class Spider(_ShellSpider):
         while pag.get("has_more") and offset < total and offset < 2000:
             d = self._episodes(det.get("id") or det.get("variant_id"), offset, limit)
             if not d:
+                # 分页失败换域补枪, 防止集数被截断(线路播放比网站少的元凶之一)
+                eurl = "/v1/catalog/%s/episodes?%s" % (
+                    urllib.parse.quote(det.get("id") or det.get("variant_id") or "", safe=""),
+                    _q({"offset": offset, "limit": limit}))
+                for host in HOSTS:
+                    try:
+                        code, txt = self._send_api(eurl, "GET", None, 10, host)
+                        d = json.loads(txt) if code == 200 and txt else None
+                    except Exception:
+                        d = None
+                    if d:
+                        break
+            if not d:
                 break
             more = d.get("episodes") or []
             if not more:
@@ -588,6 +721,20 @@ class Spider(_ShellSpider):
             return {"list": []}
 
         eps = self._all_episodes(det)
+        eck = "souju_eps_%s" % (det.get("id") or vid)
+        if not eps:
+            # 限流时集数列表绝不能空: 回放上次成功数据(宁旧勿空)
+            try:
+                old = self.getCache(eck)
+                if isinstance(old, list) and old:
+                    eps = old
+            except Exception:
+                pass
+        else:
+            try:
+                self.setCache(eck, eps)
+            except Exception:
+                pass
         lines = []
         if eps:
             res = self._resolve(eps[0]["token"])
