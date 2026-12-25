@@ -23,6 +23,7 @@ import hmac
 import hashlib
 import secrets
 import uuid
+import threading
 import urllib.parse
 
 sys.path.append('..')
@@ -42,6 +43,29 @@ except ImportError:
                 print("[souju]", *a)
             except Exception:
                 pass
+
+        # 壳子持久缓存三件套兜底(真机 base.spider 提供, 本地缺省为内存桩)
+        _SJ_MEM_CACHE = {}
+
+        def getCache(self, key):
+            try:
+                return self._SJ_MEM_CACHE.get(key)
+            except Exception:
+                return None
+
+        def setCache(self, key, value):
+            try:
+                self._SJ_MEM_CACHE[key] = value
+                return "ok"
+            except Exception:
+                return "failed"
+
+        def delCache(self, key):
+            try:
+                self._SJ_MEM_CACHE.pop(key, None)
+                return "ok"
+            except Exception:
+                return "failed"
 
         def fetch(self, url, headers=None, timeout=15, **kw):
             ctx = _ssl.create_default_context()
@@ -113,6 +137,55 @@ FILTERS = {
     "variety": [{"key": "genre", "name": "分类", "value": [{"n": "全部分类", "v": ""}, {"n": "真人秀", "v": "genre=%E7%9C%9F%E4%BA%BA%E7%A7%80"}, {"n": "选秀", "v": "genre=%E9%80%89%E7%A7%80"}, {"n": "网综", "v": "genre=%E7%BD%91%E7%BB%BC"}, {"n": "脱口秀", "v": "genre=%E8%84%B1%E5%8F%A3%E7%A7%80"}, {"n": "搞笑", "v": "genre=%E6%90%9E%E7%AC%91"}, {"n": "竞技", "v": "genre=%E7%AB%9E%E6%8A%80"}, {"n": "情感", "v": "genre=%E6%83%85%E6%84%9F"}, {"n": "访谈", "v": "genre=%E8%AE%BF%E8%B0%88"}, {"n": "演唱会", "v": "genre=%E6%BC%94%E5%94%B1%E4%BC%9A"}, {"n": "晚会", "v": "genre=%E6%99%9A%E4%BC%9A"}]}, {"key": "area", "name": "地区", "value": [{"n": "全部地区", "v": ""}, {"n": "大陆", "v": "area=%E4%B8%AD%E5%9B%BD%E5%A4%A7%E9%99%86"}, {"n": "香港", "v": "area=%E4%B8%AD%E5%9B%BD%E9%A6%99%E6%B8%AF"}, {"n": "台湾", "v": "area=%E4%B8%AD%E5%9B%BD%E5%8F%B0%E6%B9%BE"}, {"n": "日本", "v": "area=%E6%97%A5%E6%9C%AC"}, {"n": "韩国", "v": "area=%E9%9F%A9%E5%9B%BD"}, {"n": "欧美", "v": "area=%E6%AC%A7%E7%BE%8E"}, {"n": "英国", "v": "area=%E8%8B%B1%E5%9B%BD"}, {"n": "泰国", "v": "area=%E6%B3%B0%E5%9B%BD"}]}, {"key": "language", "name": "语言", "value": [{"n": "全部语言", "v": ""}, {"n": "国语", "v": "language=%E5%9B%BD%E8%AF%AD"}, {"n": "粤语", "v": "language=%E7%B2%A4%E8%AF%AD"}, {"n": "英语", "v": "language=%E8%8B%B1%E8%AF%AD"}, {"n": "韩语", "v": "language=%E9%9F%A9%E8%AF%AD"}, {"n": "日语", "v": "language=%E6%97%A5%E8%AF%AD"}, {"n": "西班牙语", "v": "language=%E8%A5%BF%E7%8F%AD%E7%89%99%E8%AF%AD"}, {"n": "法语", "v": "language=%E6%B3%95%E8%AF%AD"}, {"n": "德语", "v": "language=%E5%BE%B7%E8%AF%AD"}, {"n": "意大利语", "v": "language=%E6%84%8F%E5%A4%A7%E5%88%A9%E8%AF%AD"}, {"n": "泰国语", "v": "language=%E6%B3%B0%E5%9B%BD%E8%AF%AD"}]}, {"key": "year", "name": "年份", "value": [{"n": "全部年份", "v": ""}, {"n": "今年", "v": "year=2026"}, {"n": "去年", "v": "year=2025"}, {"n": "更早", "v": "year_lte=2024"}, {"n": "90年代", "v": "year_gte=1990&year_lte=1999"}, {"n": "80年代", "v": "year_gte=1980&year_lte=1989"}, {"n": "1980年以前", "v": "year_lte=1979"}]}, {"key": "sort", "name": "排序", "value": [{"n": "全部排序", "v": ""}, {"n": "最新", "v": "sort=updated_desc"}, {"n": "最热", "v": "sort=heat_desc"}]}],
     "short_drama": [{"key": "genre", "name": "分类", "value": [{"n": "全部分类", "v": ""}, {"n": "真人剧", "v": "exclude_genres=AI%E6%BC%AB%E5%89%A7"}, {"n": "漫剧", "v": "genre=AI%E6%BC%AB%E5%89%A7"}, {"n": "偶像", "v": "genre=%E5%81%B6%E5%83%8F"}, {"n": "爱情", "v": "genre=%E7%88%B1%E6%83%85"}, {"n": "言情", "v": "genre=%E8%A8%80%E6%83%85"}, {"n": "古装", "v": "genre=%E5%8F%A4%E8%A3%85"}, {"n": "历史", "v": "genre=%E5%8E%86%E5%8F%B2"}, {"n": "玄幻", "v": "genre=%E7%8E%84%E5%B9%BB"}, {"n": "谍战", "v": "genre=%E8%B0%8D%E6%88%98"}, {"n": "都市", "v": "genre=%E9%83%BD%E5%B8%82"}, {"n": "历险", "v": "genre=%E5%8E%86%E9%99%A9"}, {"n": "科幻", "v": "genre=%E7%A7%91%E5%B9%BB"}, {"n": "军旅", "v": "genre=%E5%86%9B%E6%97%85"}, {"n": "喜剧", "v": "genre=%E5%96%9C%E5%89%A7"}, {"n": "武侠", "v": "genre=%E6%AD%A6%E4%BE%A0"}, {"n": "江湖", "v": "genre=%E6%B1%9F%E6%B9%96"}, {"n": "罪案", "v": "genre=%E7%BD%AA%E6%A1%88"}, {"n": "青春", "v": "genre=%E9%9D%92%E6%98%A5"}, {"n": "家庭", "v": "genre=%E5%AE%B6%E5%BA%AD"}, {"n": "战争", "v": "genre=%E6%88%98%E4%BA%89"}, {"n": "悬疑", "v": "genre=%E6%82%AC%E7%96%91"}, {"n": "穿越", "v": "genre=%E7%A9%BF%E8%B6%8A"}, {"n": "宫廷", "v": "genre=%E5%AE%AB%E5%BB%B7"}, {"n": "神话", "v": "genre=%E7%A5%9E%E8%AF%9D"}, {"n": "商战", "v": "genre=%E5%95%86%E6%88%98"}, {"n": "警匪", "v": "genre=%E8%AD%A6%E5%8C%AA"}, {"n": "动作", "v": "genre=%E5%8A%A8%E4%BD%9C"}, {"n": "惊悚", "v": "genre=%E6%83%8A%E6%82%9A"}, {"n": "剧情", "v": "genre=%E5%89%A7%E6%83%85"}, {"n": "同性", "v": "genre=%E5%90%8C%E6%80%A7"}, {"n": "奇幻", "v": "genre=%E5%A5%87%E5%B9%BB"}, {"n": "女性", "v": "genre=%E5%A5%B3%E6%80%A7"}, {"n": "系统", "v": "genre=%E7%B3%BB%E7%BB%9F"}, {"n": "逆袭", "v": "genre=%E9%80%86%E8%A2%AD"}, {"n": "无敌", "v": "genre=%E6%97%A0%E6%95%8C"}, {"n": "乡村", "v": "genre=%E4%B9%A1%E6%9D%91"}, {"n": "古风", "v": "genre=%E5%8F%A4%E9%A3%8E"}, {"n": "赘婿", "v": "genre=%E8%B5%98%E5%A9%BF"}, {"n": "萌宝", "v": "genre=%E8%90%8C%E5%AE%9D"}, {"n": "种田", "v": "genre=%E7%A7%8D%E7%94%B0"}, {"n": "犯罪", "v": "genre=%E7%8A%AF%E7%BD%AA"}, {"n": "年代", "v": "genre=%E5%B9%B4%E4%BB%A3"}, {"n": "志怪", "v": "genre=%E5%BF%97%E6%80%AA"}, {"n": "战神", "v": "genre=%E6%88%98%E7%A5%9E"}, {"n": "婚姻", "v": "genre=%E5%A9%9A%E5%A7%BB"}, {"n": "现言", "v": "genre=%E7%8E%B0%E8%A8%80"}, {"n": "宫斗", "v": "genre=%E5%AE%AB%E6%96%97"}, {"n": "友情", "v": "genre=%E5%8F%8B%E6%83%85"}, {"n": "职场", "v": "genre=%E8%81%8C%E5%9C%BA"}, {"n": "民国", "v": "genre=%E6%B0%91%E5%9B%BD"}, {"n": "法律", "v": "genre=%E6%B3%95%E5%BE%8B"}, {"n": "抗战", "v": "genre=%E6%8A%97%E6%88%98"}, {"n": "时空", "v": "genre=%E6%97%B6%E7%A9%BA"}, {"n": "反转", "v": "genre=%E5%8F%8D%E8%BD%AC"}, {"n": "仙侠", "v": "genre=%E4%BB%99%E4%BE%A0"}, {"n": "末世", "v": "genre=%E6%9C%AB%E4%B8%96"}, {"n": "体育", "v": "genre=%E4%BD%93%E8%82%B2"}, {"n": "刑侦", "v": "genre=%E5%88%91%E4%BE%A6"}, {"n": "成长", "v": "genre=%E6%88%90%E9%95%BF"}, {"n": "游戏", "v": "genre=%E6%B8%B8%E6%88%8F"}, {"n": "脑洞", "v": "genre=%E8%84%91%E6%B4%9E"}, {"n": "冒险", "v": "genre=%E5%86%92%E9%99%A9"}, {"n": "恐怖", "v": "genre=%E6%81%90%E6%80%96"}, {"n": "古代", "v": "genre=%E5%8F%A4%E4%BB%A3"}, {"n": "医疗", "v": "genre=%E5%8C%BB%E7%96%97"}, {"n": "推理", "v": "genre=%E6%8E%A8%E7%90%86"}, {"n": "灾难", "v": "genre=%E7%81%BE%E9%9A%BE"}, {"n": "搞笑", "v": "genre=%E6%90%9E%E7%AC%91"}, {"n": "玄学", "v": "genre=%E7%8E%84%E5%AD%A6"}, {"n": "轻喜剧", "v": "genre=%E8%BD%BB%E5%96%9C%E5%89%A7"}, {"n": "家族", "v": "genre=%E5%AE%B6%E6%97%8F"}, {"n": "超凡", "v": "genre=%E8%B6%85%E5%87%A1"}, {"n": "日常", "v": "genre=%E6%97%A5%E5%B8%B8"}, {"n": "伦理", "v": "genre=%E4%BC%A6%E7%90%86"}, {"n": "重生", "v": "genre=%E9%87%8D%E7%94%9F"}, {"n": "经营", "v": "genre=%E7%BB%8F%E8%90%A5"}, {"n": "温情", "v": "genre=%E6%B8%A9%E6%83%85"}]}, {"key": "area", "name": "地区", "value": [{"n": "全部地区", "v": ""}, {"n": "大陆", "v": "area=%E4%B8%AD%E5%9B%BD%E5%A4%A7%E9%99%86"}, {"n": "香港", "v": "area=%E4%B8%AD%E5%9B%BD%E9%A6%99%E6%B8%AF"}, {"n": "台湾", "v": "area=%E4%B8%AD%E5%9B%BD%E5%8F%B0%E6%B9%BE"}, {"n": "日本", "v": "area=%E6%97%A5%E6%9C%AC"}, {"n": "韩国", "v": "area=%E9%9F%A9%E5%9B%BD"}, {"n": "欧美", "v": "area=%E6%AC%A7%E7%BE%8E"}, {"n": "英国", "v": "area=%E8%8B%B1%E5%9B%BD"}, {"n": "泰国", "v": "area=%E6%B3%B0%E5%9B%BD"}]}, {"key": "language", "name": "语言", "value": [{"n": "全部语言", "v": ""}, {"n": "国语", "v": "language=%E5%9B%BD%E8%AF%AD"}, {"n": "粤语", "v": "language=%E7%B2%A4%E8%AF%AD"}, {"n": "英语", "v": "language=%E8%8B%B1%E8%AF%AD"}, {"n": "韩语", "v": "language=%E9%9F%A9%E8%AF%AD"}, {"n": "日语", "v": "language=%E6%97%A5%E8%AF%AD"}, {"n": "西班牙语", "v": "language=%E8%A5%BF%E7%8F%AD%E7%89%99%E8%AF%AD"}, {"n": "法语", "v": "language=%E6%B3%95%E8%AF%AD"}, {"n": "德语", "v": "language=%E5%BE%B7%E8%AF%AD"}, {"n": "意大利语", "v": "language=%E6%84%8F%E5%A4%A7%E5%88%A9%E8%AF%AD"}, {"n": "泰国语", "v": "language=%E6%B3%B0%E5%9B%BD%E8%AF%AD"}]}, {"key": "year", "name": "年份", "value": [{"n": "全部年份", "v": ""}, {"n": "今年", "v": "year=2026"}, {"n": "去年", "v": "year=2025"}, {"n": "更早", "v": "year_lte=2024"}, {"n": "90年代", "v": "year_gte=1990&year_lte=1999"}, {"n": "80年代", "v": "year_gte=1980&year_lte=1989"}, {"n": "1980年以前", "v": "year_lte=1979"}]}, {"key": "sort", "name": "排序", "value": [{"n": "全部排序", "v": ""}, {"n": "最新", "v": "sort=updated_desc"}, {"n": "最热", "v": "sort=heat_desc"}]}],
 }
+
+
+# ===== 首屏防「清缓存全空」三重保险(陷阱11/libvio 盖章模式) =====
+# 机制: 壳子"清空缓存"会连 setCache 持久缓存一起清掉, 此时首调网络常未就绪,
+# homeVideoContent 一返回空, 壳子连静态分类栏一起拖空。解法:
+#   exec 零等待起 daemon 预热线程(自建 urllib 通道, 不碰真机 fetch) →
+#   homeVideoContent 降级链: 持久缓存 → 预热数据(限时等) → 现场抓 → 硬编码兜底
+_HOME_CACHE_KEY = "souju_home_v1"
+_HOME_CACHE_TTL = 600
+_WARM = {"videos": []}
+_WARM_EVENT = threading.Event()
+
+# 硬编码兜底: 真实影片卡片(现抓自网站各分类第一页), 网络全灭+缓存全清时保证非空;
+# 网络恢复后点进详情照常现抓解析
+_FALLBACK_HOME = [{"vod_id": "av_-28I-YbpfQiPvm0ioxwLFgHfdw-hfulnTHH4J7Fa54FhwLqpdYaIvbv6qHdOqo5ruqvkAfZIqiXVl4M", "vod_name": "当爹当妈", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/96/9618235239078af18a0c752af8e959c9327a0f840844837d2f0d9b4ce0c33805.webp", "vod_remarks": "高清"}, {"vod_id": "av_7tlmQ7X-mMGyQOeoBnLG14DW1VliPzWjU9HndnjrG1lbQMDVznDTDPDGChLq4iMnbpI-NfG8XNKDJrI", "vod_name": "开端", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/74/744e2acbf920778990034a57bbd15c67fc4fd73799f90187b014dfcc32a9479a.webp", "vod_remarks": "高清"}, {"vod_id": "av_lFxYfJqtkj12gxvfivOIGqhkJwAUJ1DUfPEBRWXOYZCHb736hGPdkWQjXWnMTEH8_DbWS6l5ThppE2c", "vod_name": "冰释雪融", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/6e/6ee4594f87ee6a52323784ed8aa09dbcaf6aca5b13c840f33e4f2df90a735427.webp", "vod_remarks": "高清"}, {"vod_id": "av_mxwh96tlDoUYAcnEknC5bygWOCvkKIMbnDEjjZwmgOqqdAxZpgeZ4cnhzrKqfcQR1mPpECZ9fI9e9ww", "vod_name": "警视厅麻药取缔课 第2季", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/c7/c7c40c811220d1490ec98ef6ef07bdd403e55166ae34341972e64b1013213ccd.webp", "vod_remarks": "更新至6集"}, {"vod_id": "av_KpEBj4lbWAMgDKGf6-yro1-nqqUOhx42_WL_7Zb7skKxRkR3GJ0vo8SGfR2qHNqmjSV8pQd2eJNYre8", "vod_name": "大王别慌张 第2季", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/04/0499512c22a227d8b5ad3ed185e76e15a170c5fc2e2c2046e67607a6c74e56c5.webp", "vod_remarks": "更新至11集"}, {"vod_id": "av_r77TyGqycjsBlqEcxla87LX1edvRv8ODpxMPAqvRD2Ol7dkGOv0GEPZC5GJ08OH0HrjuA2t9ocGmK1E", "vod_name": "家族计划 第2季", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/77/77cb30ab8829fc593c8412a3a20628ee170083d5894b07da130092b6f5df764f.webp", "vod_remarks": "更新至4集"}, {"vod_id": "av_FybZOP2vmYvWkSB7aJt2fQmTjRC-pSmjaY4g9oxnfiTVmxcbK8l-bmA3uelYoruYwN6DKmG-UBlJpkM", "vod_name": "斗罗大陆2绝世唐门 第5季", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/c3/c371b613c764ca93cc2dda1ac908b8368dad09bc4831aee0cec61660c2d6483a.webp", "vod_remarks": "更新至185集"}, {"vod_id": "av_6MTvYQ1h4cHvUP0goNrUBYesH8-kESKUIdNRqkWuLoZCCT27RcLPZ-W3LZWCYqF-NAKhWJltrZ3YaD8", "vod_name": "火旺", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/85/851e03500ab6c304e974127e7ecb77f3efcc653e3cadf64c6a9dc1b33c175801.webp", "vod_remarks": "更新至6集"}, {"vod_id": "av_WFpPjjTSj70L_4RIv53vlJuy_AMF7Sn-ufM1rh-YO8wfCLobsvdhAYYZ3ps_TxjBWEsfcskJYyN6xnU", "vod_name": "斗罗大陆II绝世唐门", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/78/78e231b14ce9bfe802acde5e08e00999484300151b89f232bde64488ff3c08e7.webp", "vod_remarks": "更新至185集"}, {"vod_id": "av_XlPj95qbPUDGXO7nOP39ER1EfSU9mKxdLfPpAku8oyua1eW8_TmPqnkJ_G0NVxUsa8fJmmi2q4fceUY", "vod_name": "钢铁女人团 第3季", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/a2/a2a27f37aa1a77b8c80a103d4a5aa434ba8cecb2d218cacfb4611058bedb9d36.webp", "vod_remarks": "第05集"}, {"vod_id": "av_9naiS6UV6rYRLmU9Q83RrXPyeB5Vss68JmK4gzD1KvLs1RDX-jRG_HMb-ZOg_7y6HEqyx97TyrAkQKI", "vod_name": "游戏卡还能这样", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/14/14bd64621b3659a5031de4928b0d6865fb25163444797d241b66d7b86a186018.webp", "vod_remarks": "1"}, {"vod_id": "av__nViylJoCl_0sR152KZ04coVNwdQtt5tXjbLB80bwgq7g2uU4VVreT7BrmwJqPChdr75ez-m44EPIIo", "vod_name": "炙爱之战", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/47/47c0ebbf8a0542113bc92afa22b0a451b07cdf5ee687eada15cb74e65738500d.webp", "vod_remarks": "2024-02-14"}, {"vod_id": "av_n9dmbMUJMyire_tGyrWi8nK4wwYDr2BEQHbWnSXJEBzv5lqGYsNFuZDZiu1tjmvaKVkYS_Qtbeq1LjY", "vod_name": "穿书后,我把虐文变甜文", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/2f/2f8ccaf112181053c5c07fd37e1a1aa4bacced0ab54fa26e8dbaf30f249542d1.webp", "vod_remarks": "更新至61集"}, {"vod_id": "av_5E1MNlED0v_2fovprnsHBRFzLooAkQMl03Eb2cc3Bm7BmpCriVKLTuVCFUTXID9aChBOTnSUi08DTyc", "vod_name": "忘川客栈", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/75/75e8f051f00eb617ff740668ee901bde1ef9addd59ad1fcb6079feded2daa564.webp", "vod_remarks": "更新至56集"}, {"vod_id": "av_hGF8q25LS3aE1o-Gnu3lfa4wcGxLh7ZtG-JWcCU3qj_2c1JcT-QJz-azmiyGnEjcwHFNCohBGyU0qN8", "vod_name": "我装黄包车夫,一朝拳出撼武林", "vod_pic": "https://gimg0.baidu.com/gimg/app=2001&n=0&g=0n&fmt=webp&src=img.baipiaozhe.com/assets/images/55/55dbfd5bcfe7f41da0df941421ad908aa096819a2e76fbe06e6b9cc5ad901b53.webp", "vod_remarks": "更新至62集"}]
+
+
+def _start_warm():
+    # exec 零等待后台预热: 只起 daemon 线程立即返回, 绝不 wait(防 exec 超时被判死);
+    # 线程内用自建 Spider 实例的 urllib 通道, 不碰真机 fetch(子线程 fetch 非线程安全)
+    def job():
+        try:
+            t = Spider()
+            t._attr()
+            feed = t._request("/v1/feed/home", timeout=8) or {}
+            vids = []
+            for sec in feed.get("sections") or []:
+                for c in sec.get("cards") or []:
+                    v = t._card(c)
+                    if v and v["vod_id"]:
+                        vids.append(v)
+                if len(vids) >= 24:
+                    break
+            if vids:
+                _WARM["videos"] = vids[:24]
+                try:
+                    t.setCache(_HOME_CACHE_KEY, {"t": int(time.time()), "videos": vids[:24]})
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        finally:
+            _WARM_EVENT.set()
+    try:
+        th = threading.Thread(target=job)
+        th.daemon = True
+        th.start()
+    except Exception:
+        _WARM_EVENT.set()
 
 
 class Spider(_ShellSpider):
@@ -369,27 +442,71 @@ class Spider(_ShellSpider):
         return out
 
     def homeContent(self, filter=False):
-        # 纯本地毫秒级秒回: 分类栏是壳子渲染的命根子, 绝不因网络超时判空
-        self._attr()
+        # 纯本地毫秒级秒回: 分类栏是壳子渲染的命根子, 绝不因网络/异常判空
+        try:
+            self._attr()
+        except Exception:
+            pass
+        try:
+            classes = self.classes or CLASSES
+            filters = self.filters or FILTERS
+        except Exception:
+            classes, filters = CLASSES, FILTERS
         if filter:
-            return {"class": self.classes, "filters": self.filters}
-        return {"class": self.classes}
+            return {"class": classes, "filters": filters}
+        return {"class": classes}
 
     def homeVideoContent(self):
-        self._attr()
+        # 降级链(陷阱11): 持久缓存 → 预热数据(限时等) → 现场抓 → 硬编码兜底
+        # 任何一级成功即返回, 永不空 —— 空结果会把壳子静态分类栏一起拖空
         try:
-            feed = self._request("/v1/feed/home", timeout=8)
+            self._attr()
         except Exception:
-            feed = None
-        vlist = []
-        for sec in (feed or {}).get("sections") or []:
-            for c in sec.get("cards") or []:
-                v = self._card(c)
-                if v and v["vod_id"]:
-                    vlist.append(v)
-            if len(vlist) >= 20:
-                break
-        return {"list": vlist[:20]}
+            pass
+        # 0) 持久缓存(宁旧勿空)
+        try:
+            data = self.getCache(_HOME_CACHE_KEY)
+            if isinstance(data, dict):
+                vids = data.get("videos") or []
+                if vids and int(time.time()) - int(data.get("t") or 0) < _HOME_CACHE_TTL:
+                    return {"list": vids[:20]}
+        except Exception:
+            pass
+        # 0.5) exec 抢跑预热数据
+        mv = list(_WARM["videos"])
+        if not mv:
+            # 限时 3s 等预热线程, 数据一到立即放行
+            _WARM_EVENT.wait(3.0)
+            mv = list(_WARM["videos"])
+        if mv:
+            try:
+                self.setCache(_HOME_CACHE_KEY, {"t": int(time.time()), "videos": mv[:20]})
+            except Exception:
+                pass
+            return {"list": mv[:20]}
+        # 1) 现场抓(异常不逃逸)
+        try:
+            feed = self._request("/v1/feed/home", timeout=8) or {}
+            vids = []
+            for sec in feed.get("sections") or []:
+                for c in sec.get("cards") or []:
+                    v = self._card(c)
+                    if v and v["vod_id"]:
+                        vids.append(v)
+                if len(vids) >= 20:
+                    break
+            if vids:
+                mv = vids[:20]
+                _WARM["videos"] = mv  # 回写: 下次清缓存 exec 预热即在场
+                try:
+                    self.setCache(_HOME_CACHE_KEY, {"t": int(time.time()), "videos": mv})
+                except Exception:
+                    pass
+                return {"list": mv}
+        except Exception:
+            pass
+        # 2) 硬编码真实影片兜底: 网络全灭+缓存全清+预热未就绪时保证非空
+        return {"list": list(_FALLBACK_HOME)}
 
     def categoryContent(self, tid, pg, filter, extend):
         self._attr()
@@ -617,3 +734,7 @@ class Spider(_ShellSpider):
 
     def close(self):
         self.destroy()
+
+
+# exec 末尾零等待后台预热: 立即返回, 网络就绪后首页数据自动在场
+_start_warm()
