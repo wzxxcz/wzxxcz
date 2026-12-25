@@ -1280,12 +1280,9 @@ class Spider(_BaseSpider):
                 continue
             label = _clean_text(lm.group(1)).rstrip("：:")
             rawval = vm.group(1)
-            anchors = [_clean_text(x) for x in re.findall(r'<a\b[^>]*>([\s\S]*?)</a>', rawval, re.I)]
-            anchors = [x for x in anchors if x]
-            if anchors:
-                val = ", ".join(anchors)
-            else:
-                val = _clean_text(rawval)
+            # V2.3: 必须取整个 <dd> 的完整文本（纯文本 + <a> 混排），不能只取 <a> 文本，
+            # 否则会漏掉未加链接的导演/演员（如 1978 版《西游记》导演只省 池广一夫、演员只省 3 人）。
+            val = _clean_text(rawval)
             if label in ("导演", "演员", "主演"):
                 val = _join_names(val)
             if label and val:
@@ -1473,11 +1470,12 @@ class Spider(_BaseSpider):
                 mm = re.search(r'<meta\b[^>]*name\s*=\s*["\']dateUpdate["\'][^>]*content\s*=\s*["\']([^"\']+)["\']', html, re.I)
                 if mm:
                     update_at = "更新时间：" + mm.group(1)
+            # 按站点详情 DOM 可见顺序：更新时间 -> 别名（如 更新时间：2026-12-25 · 西游记（1978））
             sub_parts = []
-            if alt:
-                sub_parts.append(alt)
             if update_at:
                 sub_parts.append(update_at)
+            if alt:
+                sub_parts.append(alt)
             subtitle = " · ".join(sub_parts)
 
             # 评分
