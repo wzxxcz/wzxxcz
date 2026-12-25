@@ -49,7 +49,10 @@ except ImportError:
 
         def fetch(self, url, headers=None, **kw):
             timeout = kw.pop('timeout', 15)
-            r = self._sess.get(url, headers=headers, timeout=timeout, **kw)
+            method = kw.pop('method', 'GET')
+            data = kw.pop('data', None)
+            r = self._sess.request(method, url, headers=headers, data=data,
+                                   timeout=timeout, **kw)
             r.encoding = 'utf-8'
             return r
 
@@ -153,36 +156,44 @@ class Spider(_BaseSpider):
 
     def _request(self, path, method="GET", body=None, timeout=15):
         # path 必须已百分号编码, 签名串与真实请求 URL 完全一致
-        h = self._signed_headers(method, path)
-        if body is not None:
-            h["Content-Type"] = "application/json"
+        # 只用壳子统一网络口 self.fetch(), 绝不直接摸 _sess(真机 Spider 无此属性)
+        def _send():
+            h = self._signed_headers(method, path)
+            kw = {"headers": h, "timeout": timeout}
+            if body is not None:
+                h["Content-Type"] = "application/json"
+                kw["method"] = "POST"
+                kw["data"] = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            r = self.fetch(HOST + path, **kw)
+            code = int(getattr(r, "status_code", 200) or 200)
+            txt = getattr(r, "text", "") or ""
+            if code == 200 and txt:
+                try:
+                    return json.loads(txt)
+                except Exception:
+                    return None
+            return ("HTTP", code)
+
         for attempt in (0, 1):
             try:
-                r = self._sess.request(method, HOST + path, headers=h,
-                                       json=body, timeout=timeout)
-                if r.status_code == 200:
-                    return r.json()
-                if r.status_code == 401 and not self._guest_ready and \
+                out = _send()
+                if not isinstance(out, tuple):
+                    return out
+                code = out[1]
+                if code == 401 and not self._guest_ready and \
                         "/v1/users/anonymous" not in path:
                     # 遇登录门槛则建官方游客会话并即刻重签补发
                     self._ensure_session()
-                    h = self._signed_headers(method, path)
-                    if body is not None:
-                        h["Content-Type"] = "application/json"
-                    r = self._sess.request(method, HOST + path, headers=h,
-                                           json=body, timeout=timeout)
-                    if r.status_code == 200:
-                        return r.json()
-                if r.status_code in (401, 403, 404, 400):
+                    out = _send()
+                    if not isinstance(out, tuple):
+                        return out
+                if code in (401, 403, 404, 400):
                     return None
             except Exception as e:
                 if attempt:
                     self.log("api %s %s: %s" % (method, path[:90], e))
             if attempt == 0:
                 # 瞬时抖动/限流轻退避, 一发补枪, 不影响实时性
-                h = self._signed_headers(method, path)
-                if body is not None:
-                    h["Content-Type"] = "application/json"
                 time.sleep(0.15)
         return None
 
@@ -257,9 +268,21 @@ class Spider(_BaseSpider):
                             for c in ch if c.get("key") in kinds]
 
     def init(self, extend=""):
-        boot = self._bootstrap()
-        self._classify(boot)
-        self.filters = self._build_filters(boot)
+        try:
+            ext = json.loads(extend) if isinstance(extend, str) and extend else {}
+        except Exception:
+            ext = {}
+        if isinstance(extend, dict):
+            ext = extend
+        self.extend = ext if isinstance(ext, dict) else {}
+        try:
+            boot = self._bootstrap()
+        except Exception as e:
+            self.log("init bootstrap: %s" % e)
+            boot = None
+        if boot:
+            self._classify(boot)
+            self.filters = self._build_filters(boot)
         return {"key": "souju", "name": "搜剧AI", "type": 3, "api": "py",
                 "searchable": 1, "quickSearch": 1, "filterable": 1,
                 "ext": "py/souju.py"}
@@ -289,12 +312,21 @@ class Spider(_BaseSpider):
                 out.append(v)
         return out
 
-    def homeContent(self, filter):
-        boot = self._bootstrap()
-        if boot:
-            self.filters = self._build_filters(boot)
-            self._classify(boot)
-        feed = self._request("/v1/feed/home")
+    def homeContent(self, filter=False):
+        # 与已盖章 PY 完全一致的壳子约定: filter 为真返回 class+filters, 否则返回 class
+        if filter:
+            boot = self._bootstrap()
+            if boot:
+                self.filters = self._build_filters(boot)
+                self._classify(boot)
+            return {"class": self.classes, "filters": self.filters}
+        return {"class": self.classes}
+
+    def homeVideoContent(self):
+        try:
+            feed = self._request("/v1/feed/home")
+        except Exception:
+            feed = None
         vlist = []
         for sec in (feed or {}).get("sections") or []:
             for c in sec.get("cards") or []:
@@ -303,12 +335,19 @@ class Spider(_BaseSpider):
                     vlist.append(v)
             if len(vlist) >= 20:
                 break
-        return {"class": self.classes, "filters": self.filters, "list": vlist[:20]}
+        return {"list": vlist[:20]}
 
     def categoryContent(self, tid, pg, filter, extend):
         page = max(1, int(pg or 1))
         params = {"kind": tid, "page": page, "limit": LIMIT}
-        for k, v in (extend or {}).items():
+        if isinstance(extend, str):
+            try:
+                extend = json.loads(extend) if extend else {}
+            except Exception:
+                extend = {}
+        if not isinstance(extend, dict):
+            extend = {}
+        for k, v in extend.items():
             v = str(v or "").strip()
             if not v:
                 continue
@@ -319,7 +358,11 @@ class Spider(_BaseSpider):
                         params[pk] = pv
             else:
                 params[k] = v
-        data = self._browse(params)
+        try:
+            data = self._browse(params)
+        except Exception as e:
+            self.log("category %s p%s: %s" % (tid, page, e))
+            data = None
         vlist = self._cards(data)
         pag = (data or {}).get("pagination") or {}
         total = int(pag.get("total") or len(vlist))
@@ -328,9 +371,15 @@ class Spider(_BaseSpider):
         return {"list": vlist, "page": int(pag.get("page") or page),
                 "pagecount": max(1, pagecount), "limit": limit, "total": total}
 
-    def searchContent(self, key, pg, quick=False):
+    def searchContent(self, key, quick, pg="1"):
+        # 壳子标准顺序 (key, quick, pg), 与已盖章 PY 一致
         page = max(1, int(pg or 1))
-        data = self._browse({"q": str(key or "").strip(), "page": page, "limit": LIMIT})
+        try:
+            data = self._browse({"q": str(key or "").strip(),
+                                 "page": page, "limit": LIMIT})
+        except Exception as e:
+            self.log("search: %s" % e)
+            data = None
         vlist = self._cards(data)
         pag = (data or {}).get("pagination") or {}
         total = int(pag.get("total") or len(vlist))
@@ -338,6 +387,9 @@ class Spider(_BaseSpider):
         return {"list": vlist, "page": int(pag.get("page") or page),
                 "pagecount": max(1, (total + limit - 1) // limit),
                 "limit": limit, "total": total}
+
+    def searchContentPage(self, key, quick, pg="1"):
+        return self.searchContent(key, quick, pg)
 
     # ---------- 详情 ----------
     def _all_episodes(self, det):
@@ -421,8 +473,8 @@ class Spider(_BaseSpider):
     def _resolve_master(self, url):
         try:
             h = {"User-Agent": UA}
-            r = self._sess.get(url, headers=h, timeout=12)
-            txt = r.text or ""
+            r = self.fetch(url, headers=h, timeout=12)
+            txt = getattr(r, "text", "") or ""
             if "#EXT-X-STREAM-INF" not in txt:
                 return url
             best = -1
@@ -496,6 +548,7 @@ class Spider(_BaseSpider):
 
     def destroy(self):
         try:
-            self._sess.close()
+            if hasattr(self, "_session") and self._session is not None:
+                self._session.close()
         except Exception:
             pass
