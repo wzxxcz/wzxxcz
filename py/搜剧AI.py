@@ -55,7 +55,8 @@ except ImportError:
     _ShellSpider = _ShellSpider
 
 
-HOST = "https://souju.ai"
+HOST = "https://www.souju.ai"
+HOSTS = ("https://www.souju.ai", "https://souju.ai")  # 裸域偶发 RST 限流, 双域自动切换
 SITE_HOST = "souju.ai"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
@@ -127,8 +128,8 @@ class Spider(_ShellSpider):
         self.headers = {
             "User-Agent": UA,
             "Accept": "application/json, text/plain, */*",
-            "Origin": HOST,
-            "Referer": HOST + "/",
+            "Origin": "https://" + SITE_HOST,
+            "Referer": "https://" + SITE_HOST + "/",
             "X-AI-Movie-Site-Host": SITE_HOST,
             "x-ai-movie-client-name": CLIENT_NAME,
             "x-ai-movie-client-version": CLIENT_VERSION,
@@ -137,7 +138,7 @@ class Spider(_ShellSpider):
         }
         self.classes = [dict(x) for x in CLASSES]
         self.filters = FILTERS
-        self._guest_ready = False
+        self._guest_ready = set()
         self._sj_opener = None
         self._sj_cj = None
         self._sj_ready = True
@@ -213,33 +214,47 @@ class Spider(_ShellSpider):
 
     def _ensure_session(self):
         # 站点官方公开通道: 免验证码建立游客会话(每日词元配额), 非伪造登录态
-        if self._guest_ready:
+        cur = getattr(self, "_cur_host", HOSTS[0])
+        if cur in self._guest_ready:
             return
-        self._guest_ready = True
+        self._guest_ready.add(cur)
         try:
             self._request("/v1/users/anonymous", "POST",
                           {"anonymous_id": "web_" + str(uuid.uuid4())}, 10)
         except Exception:
             pass
 
-    def _send_api(self, path, method, body, timeout):
+    def _send_api(self, path, method, body, timeout, host=None):
         h = self._signed_headers(method, path)
         data = None
         if body is not None:
             h["Content-Type"] = "application/json"
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-        return self._http(HOST + path, h, data, timeout)
+        hosts = (host,) if host else HOSTS
+        for base in hosts:
+            self._cur_host = base
+            code, txt = self._http(base + path, h, data, timeout)
+            if code == 200 and txt:
+                return code, txt
+            # 仅网络层/限流失效时切域, 4xx(400/401/403/404) 属业务响应不切
+            if code in (0, 429, 500, 502, 503, 504):
+                continue
+            return code, txt
+        return code, txt
 
     def _request(self, path, method="GET", body=None, timeout=12):
         # path 必须已百分号编码, 签名串与真实请求 URL 完全一致
         self._attr()
         code, txt = self._send_api(path, method, body, timeout)
-        if code == 401 and not self._guest_ready and "/v1/users/anonymous" not in path:
+        if code == 401 and getattr(self, "_cur_host", HOSTS[0]) not in self._guest_ready \
+                and "/v1/users/anonymous" not in path:
+            # 遇登录门槛则建官方游客会话并即刻重签补发
             self._ensure_session()
-            code, txt = self._send_api(path, method, body, timeout)
+            code, txt = self._send_api(path, method, body, timeout,
+                                       getattr(self, "_cur_host", HOSTS[0]))
         if code == 0 and method == "GET":
-            # 仅网络抖动做一发轻补枪; 4xx 绝不重试, 保证首屏不超时
-            time.sleep(0.12)
+            # 仅网络层抖动(双域都 RST)做一发轻补枪; 4xx 绝不重试, 保证首屏不超时
+            time.sleep(0.15)
             code, txt = self._send_api(path, method, body, timeout)
         if code == 200 and txt:
             try:
@@ -466,9 +481,8 @@ class Spider(_ShellSpider):
         if eps:
             res = self._resolve(eps[0]["token"])
             if res:
-                lines = [l for l in (res.get("line_options") or [])
-                         if (l.get("url") or "").startswith("http")
-                         or (l.get("url") or "").startswith("resolve://")]
+                # 逐字复现前端 or(): 只保留有 url 的线路, 全量按网站原序输出
+                lines = [l for l in (res.get("line_options") or []) if l.get("url")]
         play_from = []
         play_url = []
         for l in lines:
@@ -490,7 +504,11 @@ class Spider(_ShellSpider):
         note = det.get("remarks") or det.get("episode_progress_text") or ""
         sub = note or (" ".join(str(x) for x in (
             det.get("year"), det.get("area"), typ) if x)).strip()
-        update = str(det.get("recent_update") or det.get("updated_at") or "")
+        ru = det.get("recent_update")
+        if isinstance(ru, dict):
+            update = str(ru.get("display_text") or ru.get("last_updated_at") or "")
+        else:
+            update = str(ru or det.get("updated_at") or "")
         return {"list": [{
             "vod_id": det.get("id") or vid,
             "vod_name": det.get("title") or "",
