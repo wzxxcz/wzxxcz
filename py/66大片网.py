@@ -664,16 +664,12 @@ class Spider(_ShellSpider):
             return False
 
     def _probe_playable(self, url, hdr):
-        """流式探测(与壳子同出口 IP): 真能取到 m3u8/mp4 正文才算可播"""
+        """按网站浏览器 no-referrer 语义裸探测(同出口 IP): 壳子不带自定义头也能播才认定可播"""
         try:
-            h = dict(self.headers)
-            h.pop("Referer", None)
-            h.pop("Cookie", None)
-            if hdr:
-                h.update(hdr)
+            h = {"User-Agent": UA, "Accept": "*/*"}
             ctx = ssl._create_unverified_context()
             req = urllib.request.Request(url, headers=h)
-            with urllib.request.urlopen(req, timeout=6, context=ctx) as rsp:
+            with urllib.request.urlopen(req, timeout=7, context=ctx) as rsp:
                 ct = str(rsp.headers.get("Content-Type") or "").lower()
                 chunk = rsp.read(512)
                 if 200 <= rsp.status < 400:
@@ -773,7 +769,8 @@ class Spider(_ShellSpider):
             real = str(d.get("url") or "")
             if not real.startswith("http"):
                 return "", {}
-            return real, {"User-Agent": UA, "Referer": origin + "/"}
+            # 与浏览器 referrerPolicy:'no-referrer' 一致, 不带 Referer 避免签名链 403
+            return real, {"User-Agent": UA}
         except Exception as ex:
             self.log("site follow fail: %s" % str(ex)[:60])
             return "", {}
@@ -815,10 +812,15 @@ class Spider(_ShellSpider):
             base = str(ui.get("url") or "").replace("http://", "https://")
             if base:
                 cands.append(base + fn + "?vkey=" + fvkey)
-        for c in cands:
-            if self._head_ok(c, hdr):
+        # 域名节点优先: IP 直连节点在真机跨网/运营商路由下易失效(时好时坏元凶)
+        def _is_ip(host):
+            return bool(re.match(r"^[\d.]+$", host or ""))
+        dom = [c for c in cands if not _is_ip(urllib.parse.urlparse(c).netloc)]
+        ipd = [c for c in cands if _is_ip(urllib.parse.urlparse(c).netloc)]
+        for c in dom + ipd:
+            if self._probe_playable(c, hdr):
                 return c, hdr
-        return (cands[0], hdr) if cands else ("", {})
+        return (dom[0], hdr) if dom else ((cands[0], hdr) if cands else ("", {}))
 
     def _resolve_bili(self, u):
         """哔哩哔哩: 番剧 season + pgc playurl 取 mp4 直链"""
@@ -896,7 +898,10 @@ class Spider(_ShellSpider):
         if not cands:
             cands = streams
         best = max(cands, key=lambda s: int(s.get("def") or 0))
-        atcl = doms[0] + str(best.get("url") or "")
+        # 域名节点优先, IP 直连节点真机跨网易失效
+        dd = [str(x) for x in doms if str(x).startswith("http")]
+        dd.sort(key=lambda x: bool(re.match(r"^[\d.]+$", urllib.parse.urlparse(x).netloc or "")))
+        atcl = (dd[0] if dd else str(doms[0])) + str(best.get("url") or "")
         t3 = self._http_get(atcl, hdr, 10)
         info = self._json_loose(t3).get("info") or ""
         return (info or atcl), hdr
@@ -1063,13 +1068,9 @@ class Spider(_ShellSpider):
         return "", {}
 
     def playerContent(self, flag, id, vipFlags):
+        """现抓现解 + 逐候选实探测择优: 零短效直链缓存, 消除清缓存/间歇失效"""
         self._ensure()
         play_page = id if str(id).startswith("http") else self._fix_url(id)
-        now = int(time.time())
-        if play_page in self._play_cache:
-            ts, res = self._play_cache[play_page]
-            if now - ts < 600 and res.get("parse") == 0:
-                return res
         html = self._fetch(play_page)
         aa = self._extract_player_aa(html)
         u = self._decode_m3u8(aa)
@@ -1077,39 +1078,56 @@ class Spider(_ShellSpider):
         if u:
             if u.startswith("http") and (".m3u8" in u.lower() or ".mp4" in u.lower()):
                 real = self._resolve_master(u) if ".m3u8" in u.lower() else u
-                res = {"parse": 0, "playUrl": "", "url": real,
-                       "header": {"User-Agent": UA}}
-                self._play_cache[play_page] = (now, res)
-                return res
+                return {"parse": 0, "playUrl": "", "url": real,
+                        "header": {"User-Agent": UA, "Referer": self.host + "/"}}
             if u.startswith("//"):
                 u = "https:" + u
             elif u.startswith("/"):
                 u = self._fix_url(u)
             if u.startswith("http"):
                 frm = aa.get("from", "")
-                # 1) 主引擎: 实时跟随网站自己的解析站(网站变则自动同步变)
+                # 不复用 _play_cache: 腾讯 vkey / 平台 m3u8 / 解析站签名链均为短时效
+                cands = []
                 fsite, fhdr = self._resolve_site_follow(u, frm, html)
-                if fsite and self._probe_playable(fsite, fhdr):
-                    res = {"parse": 0, "playUrl": "", "url": fsite, "header": fhdr}
-                    self._play_cache[play_page] = (now, res)
-                    return res
-                # 2) 备援: 五大平台官网官方接口直出(易变常量现抓)
+                if fsite:
+                    cands.append((fsite, fhdr))
                 real, ehdr = self._resolve_external(u, frm)
                 if real:
-                    res = {"parse": 0, "playUrl": "", "url": real, "header": ehdr}
-                    self._play_cache[play_page] = (now, res)
-                    return res
-                # 3) 网站解析站已给出地址但本机探测未过: 仍交出由壳子再试
-                if fsite:
-                    res = {"parse": 0, "playUrl": "", "url": fsite, "header": fhdr}
-                    self._play_cache[play_page] = (now, res)
-                    return res
-                res = {"parse": 1, "playUrl": "", "url": u,
-                       "header": {"User-Agent": UA, "Referer": self.host + "/"}}
-                return res
-        res = {"parse": 1, "playUrl": "", "url": play_page,
-               "header": {"User-Agent": UA, "Referer": self.host + "/"}}
-        return res
+                    cands.append((real, ehdr))
+                good = None
+                for cu, ch in cands:
+                    if self._probe_playable(cu, ch):
+                        good = (cu, ch)
+                        break
+                if not good:
+                    # 清缓存冷启动/网络抖动: 换域补枪一次, 重新现抓 token 与备援
+                    self._host_idx = (self._host_idx + 1) % len(self.hosts)
+                    h2 = self._fetch(play_page, retry=False)
+                    aa2 = self._extract_player_aa(h2) or aa
+                    u2 = self._decode_m3u8(aa2) or u
+                    extra = []
+                    f2, fh2 = self._resolve_site_follow(u2, frm, h2)
+                    if f2:
+                        extra.append((f2, fh2))
+                    r2, eh2 = self._resolve_external(u2, frm)
+                    if r2:
+                        extra.append((r2, eh2))
+                    for cu, ch in extra:
+                        if self._probe_playable(cu, ch):
+                            good = (cu, ch)
+                            break
+                    if not good and extra:
+                        good = extra[1] if len(extra) > 1 else extra[0]
+                if good:
+                    return {"parse": 0, "playUrl": "", "url": good[0], "header": good[1]}
+                if cands:
+                    # 探测全假阴性时优先交官网直出(无出口IP绑定, 比解析站签名链稳)
+                    pick = cands[1] if len(cands) > 1 else cands[0]
+                    return {"parse": 0, "playUrl": "", "url": pick[0], "header": pick[1]}
+                return {"parse": 1, "playUrl": "", "url": u,
+                        "header": {"User-Agent": UA, "Referer": self.host + "/"}}
+        return {"parse": 1, "playUrl": "", "url": play_page,
+                "header": {"User-Agent": UA, "Referer": self.host + "/"}}
 
     def localProxy(self, param):
         self._ensure()
@@ -1153,6 +1171,8 @@ class Spider(_ShellSpider):
 
 def _start_warm():
     def job():
+        # 错峰: 避开清缓存后首次点播与预热并发抢网络, 0.5s 即恢复兜底能力
+        time.sleep(1.5)
         try:
             t = Spider()
             html = t._fetch("/")
