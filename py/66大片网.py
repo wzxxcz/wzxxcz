@@ -687,10 +687,19 @@ class Spider(_ShellSpider):
                     return i
         return -1
 
-    def _probe_playable(self, url, hdr):
-        """按浏览器 no-referrer 语义裸探测『清单+首分片』: 壳子真能出画面才算可播"""
+    def _probe_rank(self, url, hdr=None, bare=True):
+        """探测『清单+首分片』并给纯净度分级
+
+        0 = 不可播; 1 = 需 localProxy 改写(解析站 PNG 伪装 TS / BYTERANGE / 明文分片);
+        2 = 原生干净 m3u8(首分片直接 0x47); 3 = 原生干净 MP4(ftyp)
+        解析站签名链用 bare=True(浏览器 no-referrer 语义, 不带 Referer 防 403);
+        官网直出用 bare=False(须带平台 Referer/Cookie, 否则芒果/B站/爱奇艺误判不可播)。
+        真机黑屏有声的元凶就是把 1 级流当成 parse:0 直接喂壳子, 必须 3/2 级优先。
+        """
         try:
             h = {"User-Agent": UA, "Accept": "*/*"}
+            if not bare and hdr:
+                h.update(hdr)
             ctx = ssl._create_unverified_context()
 
             def _get(u, rng=None):
@@ -705,13 +714,13 @@ class Spider(_ShellSpider):
 
             st, ct, body = _get(url)
             if not (200 <= st < 400):
-                return False
+                return 0
             is_m3u8 = (".m3u8" in url.lower() or b"#EXTM3U" in body[:512]
                        or "mpegurl" in ct)
             if is_m3u8:
                 txt = body.decode("utf-8", "ignore")
                 if "#EXTM3U" not in txt:
-                    return False
+                    return 0
                 # 多码率主清单: 跟一层子清单
                 if "#EXT-X-STREAM-INF" in txt:
                     lines = [x.strip() for x in txt.split("\n") if x.strip()]
@@ -737,12 +746,16 @@ class Spider(_ShellSpider):
                 if not segs:
                     segs = [(x, "") for x in lines if x and not x.startswith("#")]
                 if not segs:
-                    return False
+                    return 0
                 su, sbr = segs[0]
                 su = urllib.parse.urljoin(url, su)
+                # 清单含明文分片/BYTERANGE/代理标记 → 壳子直拉可能黑屏, 最多 1 级
+                needs_proxy = ("http://" in txt or "__dpw_r=" in txt
+                               or "#EXT-X-BYTERANGE:" in txt or "TG:@baidutv_Bot" in txt)
                 # 无 BYTERANGE 时 PNG 头可达数百字节, 需多读以确保越过 PNG IEND 命中 TS
                 rng = 4095
                 if sbr and "@" in sbr:
+                    needs_proxy = True
                     try:
                         _ln, off = sbr.split("@", 1)
                         rng = "bytes=%d-%d" % (int(off), int(off) + 255)
@@ -754,19 +767,31 @@ class Spider(_ShellSpider):
                 for cu in dict.fromkeys(cands):
                     try:
                         s2, c2, b2 = _get(cu, rng)
-                        if (200 <= s2 < 400 and "text/html" not in c2 and len(b2) >= 16
-                                and (b2[:1] == b"G" or b"ftyp" in b2[:32]
-                                     or self._find_ts_offset(b2) >= 0
-                                     or "video" in c2 or "octet-stream" in c2)):
-                            return True
+                        if not (200 <= s2 < 400 and "text/html" not in c2 and len(b2) >= 16):
+                            continue
+                        if b2[:4] == b"\x89PNG" or self._find_ts_offset(b2) > 0:
+                            return 1  # PNG 伪装 TS, 必须走 localProxy
+                        if (b2[:1] == b"G" or b"ftyp" in b2[:32]
+                                or "video" in c2 or "octet-stream" in c2):
+                            return 1 if needs_proxy else 2
                     except Exception:
                         continue
-                return False
-            return (200 <= st < 400 and "text/html" not in ct
-                    and (b"ftyp" in body[:64] or "video" in ct
-                         or "octet-stream" in ct or len(body) >= 16))
+                return 0
+            if not (200 <= st < 400 and "text/html" not in ct):
+                return 0
+            if b"ftyp" in body[:64]:
+                return 3
+            if body[:4] == b"\x89PNG" or self._find_ts_offset(body) > 0:
+                return 1
+            if "video" in ct or "octet-stream" in ct or len(body) >= 16:
+                return 2
+            return 0
         except Exception:
-            return False
+            return 0
+
+    def _probe_playable(self, url, hdr):
+        """兼容旧调用: 可播即 True(纯净度择优由 _probe_rank 负责)"""
+        return self._probe_rank(url, hdr) > 0
 
     def _cookie_get(self, url, ref="", timeout=12):
         """GET-only + 自建 CookieJar(TVBox 真机契约)"""
@@ -1175,18 +1200,29 @@ class Spider(_ShellSpider):
             if u.startswith("http"):
                 frm = aa.get("from", "")
                 # 不复用 _play_cache: 腾讯 vkey / 平台 m3u8 / 解析站签名链均为短时效
+                # 官网直出原生流优先(命中 2/3 级早停, 根除黑屏有声且提速);
+                # 官网失效时自动回落到网站解析站实时跟随(三层引擎保底)
                 cands = []
+                real, ehdr = self._resolve_external(u, frm)
+                if real and self._probe_rank(real, ehdr, bare=False) >= 2:
+                    return {"parse": 0, "playUrl": "", "url": real, "header": ehdr}
+                if real:
+                    cands.append((real, ehdr, 1))
                 fsite, fhdr = self._resolve_site_follow(u, frm, html)
                 if fsite:
-                    cands.append((fsite, fhdr))
-                real, ehdr = self._resolve_external(u, frm)
-                if real:
-                    cands.append((real, ehdr))
-                good = None
-                for cu, ch in cands:
-                    if self._probe_playable(cu, ch):
-                        good = (cu, ch)
-                        break
+                    cands.append((fsite, fhdr, 0))
+
+                def _pick_best(items):
+                    scored = []
+                    for cu, ch, ex in items:
+                        rk = self._probe_rank(cu, ch, bare=(ex == 0))
+                        scored.append((rk, ex, (cu, ch)))
+                        if rk >= 2:
+                            return (cu, ch)
+                    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                    return scored[0][2] if scored and scored[0][0] > 0 else None
+
+                good = _pick_best(cands)
                 if not good:
                     # 清缓存冷启动/网络抖动: 换域补枪一次, 重新现抓 token 与备援
                     self._host_idx = (self._host_idx + 1) % len(self.hosts)
@@ -1194,24 +1230,22 @@ class Spider(_ShellSpider):
                     aa2 = self._extract_player_aa(h2) or aa
                     u2 = self._decode_m3u8(aa2) or u
                     extra = []
+                    r2, eh2 = self._resolve_external(u2, frm)
+                    if r2 and self._probe_rank(r2, eh2, bare=False) >= 2:
+                        return {"parse": 0, "playUrl": "", "url": r2, "header": eh2}
+                    if r2:
+                        extra.append((r2, eh2, 1))
                     f2, fh2 = self._resolve_site_follow(u2, frm, h2)
                     if f2:
-                        extra.append((f2, fh2))
-                    r2, eh2 = self._resolve_external(u2, frm)
-                    if r2:
-                        extra.append((r2, eh2))
-                    for cu, ch in extra:
-                        if self._probe_playable(cu, ch):
-                            good = (cu, ch)
-                            break
+                        extra.append((f2, fh2, 0))
+                    good = _pick_best(extra)
                     if not good and extra:
-                        good = extra[1] if len(extra) > 1 else extra[0]
+                        good = extra[0][:2]
                 if good:
                     return {"parse": 0, "playUrl": "", "url": good[0], "header": good[1]}
                 if cands:
                     # 探测全假阴性时优先交官网直出(无出口IP绑定, 比解析站签名链稳)
-                    pick = cands[1] if len(cands) > 1 else cands[0]
-                    return {"parse": 0, "playUrl": "", "url": pick[0], "header": pick[1]}
+                    return {"parse": 0, "playUrl": "", "url": cands[0][0], "header": cands[0][1]}
                 return {"parse": 1, "playUrl": "", "url": u,
                         "header": {"User-Agent": UA, "Referer": self.host + "/"}}
         return {"parse": 1, "playUrl": "", "url": play_page,
@@ -1283,7 +1317,12 @@ class Spider(_ShellSpider):
                 toff = self._find_ts_offset(content)
                 if toff > 0:
                     return [200, "video/mp2t", content[toff:], ""]
-            if not ctype.startswith("image/"):
+            # 官网 TS/MP4 分片常回 application/octet-stream, 误标 image/jpeg 会被壳子当图片丢弃
+            if content[:1] == b"G":
+                ctype = "video/mp2t"
+            elif b"ftyp" in content[:32]:
+                ctype = "video/mp4"
+            elif not ctype.startswith("image/"):
                 ctype = "image/jpeg"
             return [200, ctype, content, ""]
         except Exception:
