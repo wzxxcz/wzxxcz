@@ -446,16 +446,6 @@
             "timeout": 60
         },
         {
-            "key": "New6v",
-            "name": "🍊New6V磁力",
-            "type": 3,
-            "api": "csp_New6v",
-            "searchable": 1,
-            "quickSearch": 1,
-            "filterable": 1,
-            "ext": "https://www.xb6v.com"
-        },
-        {
             "key": "美",
             "name": "🍊美磁力",
             "type": 3,
