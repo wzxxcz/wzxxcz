@@ -664,21 +664,66 @@ class Spider(_ShellSpider):
             return False
 
     def _probe_playable(self, url, hdr):
-        """按网站浏览器 no-referrer 语义裸探测(同出口 IP): 壳子不带自定义头也能播才认定可播"""
+        """按浏览器 no-referrer 语义裸探测『清单+首分片』: 壳子真能出画面才算可播"""
         try:
             h = {"User-Agent": UA, "Accept": "*/*"}
             ctx = ssl._create_unverified_context()
-            req = urllib.request.Request(url, headers=h)
-            with urllib.request.urlopen(req, timeout=7, context=ctx) as rsp:
-                ct = str(rsp.headers.get("Content-Type") or "").lower()
-                chunk = rsp.read(512)
-                if 200 <= rsp.status < 400:
-                    if (b"#EXTM3U" in chunk or b"#EXT-X" in chunk or b"ftyp" in chunk
-                            or "mpegurl" in ct or "mp4" in ct or "octet-stream" in ct):
-                        return True
+
+            def _get(u, rng=None):
+                hh = dict(h)
+                if rng:
+                    hh["Range"] = "bytes=0-%d" % rng
+                req = urllib.request.Request(u, headers=hh)
+                with urllib.request.urlopen(req, timeout=7, context=ctx) as rsp:
+                    return (rsp.status,
+                            str(rsp.headers.get("Content-Type") or "").lower(),
+                            rsp.read(65536))
+
+            st, ct, body = _get(url)
+            if not (200 <= st < 400):
+                return False
+            is_m3u8 = (".m3u8" in url.lower() or b"#EXTM3U" in body[:512]
+                       or "mpegurl" in ct)
+            if is_m3u8:
+                txt = body.decode("utf-8", "ignore")
+                if "#EXTM3U" not in txt:
+                    return False
+                # 多码率主清单: 跟一层子清单
+                if "#EXT-X-STREAM-INF" in txt:
+                    lines = [x.strip() for x in txt.split("\n") if x.strip()]
+                    subs = [lines[i + 1] for i, ln in enumerate(lines)
+                            if ln.startswith("#EXT-X-STREAM-INF")
+                            and i + 1 < len(lines) and not lines[i + 1].startswith("#")]
+                    if subs:
+                        st, ct, body = _get(urllib.parse.urljoin(url, subs[0]))
+                        txt = body.decode("utf-8", "ignore")
+                lines = [x.strip() for x in txt.split("\n") if x.strip()]
+                segs = [lines[i + 1] for i, ln in enumerate(lines)
+                        if ln.startswith("#EXTINF") and i + 1 < len(lines)
+                        and not lines[i + 1].startswith("#")]
+                if not segs:
+                    segs = [x for x in lines if x and not x.startswith("#")]
+                if not segs:
+                    return False
+                su = urllib.parse.urljoin(url, segs[0])
+                # 明文分片优先验 https 版(安卓/壳子常禁明文 HTTP → 黑屏有声音元凶)
+                cands = ([su.replace("http://", "https://")] if su.startswith("http://") else [])
+                cands.append(su)
+                for cu in dict.fromkeys(cands):
+                    try:
+                        s2, c2, b2 = _get(cu, 255)
+                        if (200 <= s2 < 400 and "text/html" not in c2 and len(b2) >= 16
+                                and (b2[:1] == b"G" or b"ftyp" in b2[:32]
+                                     or "video" in c2 or "octet-stream" in c2)):
+                            return True
+                    except Exception:
+                        continue
+                return False
+            return (200 <= st < 400 and "text/html" not in ct
+                    and (b"ftyp" in body[:64] or "video" in ct
+                         or "octet-stream" in ct or len(body) >= 16))
         except Exception:
-            pass
-        return False
+            return False
 
     def _cookie_get(self, url, ref="", timeout=12):
         """GET-only + 自建 CookieJar(TVBox 真机契约)"""
@@ -1150,6 +1195,22 @@ class Spider(_ShellSpider):
             with urllib.request.urlopen(req, timeout=15, context=ctx) as rsp:
                 content = rsp.read()
                 ctype = rsp.headers.get("Content-Type", "image/jpeg")
+            if ".m3u8" in url.lower() or "mpegurl" in ctype.lower() or content[:7] == b"#EXTM3U":
+                # 改写清单: 明文分片 https 化(安卓禁 HTTP 黑屏有声音) + strip 防盗链参数
+                lines = content.decode("utf-8", "ignore").split("\n")
+                out = []
+                for ln in lines:
+                    s = ln.strip()
+                    if s and not s.startswith("#"):
+                        if s.startswith("http://"):
+                            s = "https://" + s[len("http://"):]
+                        for bad in ("?TG:@baidutv_Bot", "?TG:%40baidutv_Bot", "TG:@baidutv_Bot"):
+                            s = s.replace(bad, "")
+                        out.append(s)
+                    else:
+                        out.append(ln)
+                return [200, "application/vnd.apple.mpegurl",
+                        "\n".join(out).encode("utf-8"), ""]
             if not ctype.startswith("image/"):
                 ctype = "image/jpeg"
             return [200, ctype, content, ""]
