@@ -849,6 +849,41 @@ class Spider(_ShellSpider):
                     return i
         return -1
 
+    @staticmethod
+    def _dpw_abs_m3u8(content, base):
+        """相对分片 URI 绝对化 —— 1:1 复刻网站解析站播放前的 absolutizeM3u8。
+
+        网站源码铁证: qlplayer 的 m3u8_tool.js 在播任何清单前先 fetch 清单正文,
+        把所有相对分片/URI="..." 属性按清单真实地址改写成绝对 URL 再交播放器
+        (注释原文: 相对分片转绝对地址, 便于 blob: 播放 / 避免签名链二次请求 404)。
+        腾讯 720P HLS 的 279 个分片全是相对 URI; 壳子经 localProxy 拿到清单后,
+        相对 URI 的解析基准可能悬空(代理端点/被壳子改写过的 base), 表现为
+        首次点播只有声音无图像。改写成绝对 URL 后与网站播的清单逐字节同构。
+        """
+        if not content or not base:
+            return content
+        out = []
+        for ln in content.split("\n"):
+            s = ln.strip()
+            if not s:
+                out.append(ln)
+                continue
+            if s.startswith("#"):
+                m = re.search(r'URI="([^"]+)"', ln)
+                if m and not re.match(r"^(https?:|data:)", m.group(1), re.I):
+                    ln = ln[:m.start(1)] + urllib.parse.urljoin(base, m.group(1)) \
+                        + ln[m.end(1):]
+                out.append(ln)
+                continue
+            if not re.match(r"^https?://", s, re.I):
+                s = urllib.parse.urljoin(base, s)
+            if s.startswith("http://"):
+                s = "https://" + s[len("http://"):]
+            for bad in ("?TG:@baidutv_Bot", "?TG:%40baidutv_Bot", "TG:@baidutv_Bot"):
+                s = s.replace(bad, "")
+            out.append(s)
+        return "\n".join(out)
+
     def _probe_rank(self, url, hdr=None, bare=True):
         """探测『清单+首分片』并给纯净度分级
 
@@ -1566,7 +1601,8 @@ class Spider(_ShellSpider):
                 content = rsp.read()
                 ctype = rsp.headers.get("Content-Type", "image/jpeg")
             if ".m3u8" in url.lower() or "mpegurl" in ctype.lower() or content[:7] == b"#EXTM3U":
-                # 清单改写: 明文分片 https 化 + BYTERANGE 转标准 TS 分片 URL
+                # 清单改写: ①相对分片 URI 绝对化(复刻网站 absolutizeM3u8, 黑屏有声终结手)
+                # ②明文分片 https 化 + BYTERANGE 转标准 TS 分片 URL
                 # (网站解析站分片是 image/png 伪装 TS, 真流在 @offset, 壳子直接拉必黑屏有声)
                 lines = content.decode("utf-8", "ignore").split("\n")
                 out, pending = [], ""
@@ -1577,6 +1613,8 @@ class Spider(_ShellSpider):
                         pending = ("%s-%s" % (m.group(2), m.group(1))) if m else ""
                         continue
                     if s and not s.startswith("#"):
+                        if not re.match(r"^https?://", s, re.I):
+                            s = urllib.parse.urljoin(url, s)
                         if s.startswith("http://"):
                             s = "https://" + s[len("http://"):]
                         for bad in ("?TG:@baidutv_Bot", "?TG:%40baidutv_Bot", "TG:@baidutv_Bot"):
@@ -1585,6 +1623,13 @@ class Spider(_ShellSpider):
                             s += ("&" if "?" in s else "?") + "__dpw_r=" + pending
                             pending = ""
                         out.append(s)
+                    elif "URI=" in ln:
+                        # #EXT-X-KEY / #EXT-X-MAP 等标签里的相对 URI 一并绝对化
+                        m = re.search(r'URI="([^"]+)"', ln)
+                        if m and not re.match(r"^(https?:|data:)", m.group(1), re.I):
+                            ln = ln[:m.start(1)] + urllib.parse.urljoin(url, m.group(1)) \
+                                + ln[m.end(1):]
+                        out.append(ln)
                     else:
                         out.append(ln)
                 return [200, "application/vnd.apple.mpegurl",
