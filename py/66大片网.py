@@ -34,6 +34,168 @@ import urllib.parse
 import urllib.request
 import http.cookiejar
 
+# ---------- 腾讯官网 H5 cKey 签名(纯标准库 AES-128-CBC, TVBox 无第三方加密库) ----------
+def _qq_gf_mul(a, b):
+    p = 0
+    for _ in range(8):
+        if b & 1:
+            p ^= a
+        hi = a & 0x80
+        a = (a << 1) & 0xFF
+        if hi:
+            a ^= 0x1B
+        b >>= 1
+    return p
+
+
+def _qq_gf_pow(a, e):
+    r = 1
+    while e:
+        if e & 1:
+            r = _qq_gf_mul(r, a)
+        a = _qq_gf_mul(a, a)
+        e >>= 1
+    return r
+
+
+def _qq_make_sbox():
+    box = []
+    for i in range(256):
+        inv = 0 if i == 0 else _qq_gf_pow(i, 254)
+        s = inv
+        for sh in (1, 2, 3, 4):
+            s ^= ((inv << sh) | (inv >> (8 - sh))) & 0xFF
+        box.append(s ^ 0x63)
+    return box
+
+
+_QQ_SBOX = _qq_make_sbox()
+
+
+def _qq_expand_key(key):
+    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    rcon = 1
+    for _ in range(10):
+        t = list(w[-1])
+        t = [_QQ_SBOX[t[1]] ^ rcon, _QQ_SBOX[t[2]], _QQ_SBOX[t[3]], _QQ_SBOX[t[0]]]
+        w.append([w[-4][i] ^ t[i] for i in range(4)])
+        for _j in range(1, 4):
+            p = w[-1]
+            w.append([w[-4][i] ^ p[i] for i in range(4)])
+        rcon = _qq_gf_mul(rcon, 2)
+    return [sum(w[r * 4:r * 4 + 4], []) for r in range(11)]
+
+
+def _qq_enc_block(block, rks):
+    s = [block[i] ^ rks[0][i] for i in range(16)]
+    for rnd in range(1, 11):
+        s = [_QQ_SBOX[x] for x in s]
+        s = [s[0], s[5], s[10], s[15],
+             s[4], s[9], s[14], s[3],
+             s[8], s[13], s[2], s[7],
+             s[12], s[1], s[6], s[11]]
+        if rnd < 10:
+            for c in range(4):
+                a = s[4 * c:4 * c + 4]
+                x = a[0] ^ a[1] ^ a[2] ^ a[3]
+                s[4 * c + 0] ^= x ^ _qq_gf_mul(a[0] ^ a[1], 2)
+                s[4 * c + 1] ^= x ^ _qq_gf_mul(a[1] ^ a[2], 2)
+                s[4 * c + 2] ^= x ^ _qq_gf_mul(a[2] ^ a[3], 2)
+                s[4 * c + 3] ^= x ^ _qq_gf_mul(a[3] ^ a[0], 2)
+        s = [s[i] ^ rks[rnd][i] for i in range(16)]
+    return bytes(s)
+
+
+def _qq_aes_cbc(raw, key, iv):
+    rks = _qq_expand_key(key)
+    pad = 16 - len(raw) % 16
+    raw = raw + bytes([pad]) * pad
+    out = bytearray()
+    prev = iv
+    for i in range(0, len(raw), 16):
+        blk = bytes(raw[i + j] ^ prev[j] for j in range(16))
+        prev = _qq_enc_block(blk, rks)
+        out.extend(prev)
+    return bytes(out)
+
+
+_QQ_B64 = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/='
+
+
+def _qq_kyqcpm(x):
+    """腾讯播放器 JS 的 base64 解码变体"""
+    t = r = A = 0
+    n = ''
+    while True:
+        i = x[A] if A < len(x) else ''
+        A += 1
+        if not i:
+            break
+        i = _QQ_B64.find(i)
+        if ~i:
+            t = 64 * t + i if r % 4 else i
+            c = r % 4
+            r += 1
+            if c:
+                n += chr(255 & (t >> ((-2 * r) & 6)))
+    return urllib.parse.unquote(''.join('%%%02x' % ord(ch) for ch in n))
+
+
+def _qq_js_int(v):
+    m = re.match(r'\s*([+-]?\d+)', str(v))
+    return int(m.group(1)) if m else 0
+
+
+def _qq_dyn_cfg(js):
+    """现抓腾讯官网 superplayer JS, 解混淆表实时提取 AES key/iv/proxyhttp/appVer"""
+    a = js.find('function Xv()')
+    if a < 0:
+        return {}
+    am = re.search(r'var e=\[(.*?)\];return\(Xv=', js[a:a + 40000], re.S)
+    if not am:
+        return {}
+    try:
+        seq = json.loads('[' + am.group(1) + ']')
+    except Exception:
+        return {}
+    if len(seq) < 152:
+        return {}
+
+    def h(idx):
+        v = seq[idx - 497]
+        return _qq_kyqcpm(v) if isinstance(v, str) else ''
+
+    for _ in range(len(seq) + 5):
+        try:
+            v = (_qq_js_int(h(508)) / 1 - _qq_js_int(h(510)) / 2 * (-_qq_js_int(h(632)) / 3)
+                 + _qq_js_int(h(517)) / 4 - _qq_js_int(h(593)) / 5 * (-_qq_js_int(h(641)) / 6)
+                 + _qq_js_int(h(502)) / 7 - _qq_js_int(h(583)) / 8 - _qq_js_int(h(511)) / 9)
+            if abs(v - 581243) < 1e-6:
+                break
+        except Exception:
+            pass
+        seq.append(seq.pop(0))
+
+    def eval_t(s):
+        out = []
+        for mm in re.finditer(r't\((\d+)\)|"([^"]*)"', s):
+            out.append(h(int(mm.group(1))) if mm.group(1) else mm.group(2))
+        return ''.join(out)
+
+    ivm = re.search(r'p\.iv=uv\[t\(522\)\]\((.+?)\),p\.mode', js)
+    km = re.search(r'eB\.encrypt\([^,]+,uv\[t\(522\)\]\((.+?)\),p\)', js)
+    if not (ivm and km):
+        return {}
+    key, iv = eval_t(km.group(1)), eval_t(ivm.group(1))
+    if len(key) < 32 or len(iv) < 32:
+        return {}
+    pm = re.search(r'https://vd\d+\.l\.qq\.com/proxyhttp', js)
+    av = re.search(r'appVer[:=]"(\d+\.\d+\.\d+)"', js)
+    return {"key": key, "iv": iv,
+            "api": pm.group(0) if pm else "https://vd6.l.qq.com/proxyhttp",
+            "appVer": av.group(1) if av else "1.68.0"}
+
+
 sys.path.append('..')
 
 try:
@@ -905,13 +1067,108 @@ class Spider(_ShellSpider):
         except Exception:
             return {}
 
+    def _qq_crypto_cfg(self, u):
+        """现抓腾讯官网 superplayer JS 解混淆表取 cKey 加密常量(官网升版即自动跟随)"""
+        now = int(time.time())
+        c = getattr(self, "_qq_crypto_cache", None)
+        if c and now - c.get("ts", 0) < 3600 and c.get("key"):
+            return c
+        cfg = {"key": "2A5AA60178AA6C8DA662E443773A6C4E",
+               "iv": "CFAC216FAA2D396013575D4055C63350",
+               "api": "https://vd6.l.qq.com/proxyhttp",
+               "appVer": "1.68.0", "ts": now}
+        try:
+            hdr = {"User-Agent": UA, "Referer": "https://v.qq.com/"}
+            ph = self._http_get(u if "v.qq.com" in u else "https://v.qq.com/", hdr, 8)
+            mj = re.search(r'(?:https?:)?//vm\.gtimg\.cn/thumbplayer/superplayer/[\d.]+/superplayer-txv-light\.js', ph)
+            jsu = ("https:" + mj.group(0) if mj.group(0).startswith("//") else mj.group(0)) if mj else \
+                  "https://vm.gtimg.cn/thumbplayer/superplayer/1.80.0/superplayer-txv-light.js"
+            d = _qq_dyn_cfg(self._http_get(jsu, hdr, 12))
+            if d:
+                cfg.update(d)
+        except Exception:
+            pass
+        self._qq_crypto_cache = cfg
+        return cfg
+
+    @staticmethod
+    def _qq_ckey(vid, tm, cfg):
+        """按腾讯官网 CKEY_8 算法现签: --01 + AES-128-CBC(hex.upper)"""
+        abc = string.ascii_letters + string.digits
+        nonce = "".join(random.choice(abc) for _ in range(11))
+        obj = {
+            "vid": vid, "sdkVer": "1.0.1", "nonce": nonce,
+            "rand": hashlib.md5((nonce + "1234").encode("utf-8")).hexdigest()[:8],
+            "appVer": cfg.get("appVer") or "1.68.0",
+            "guid": "".join(random.choice("0123456789abcdef") for _ in range(32)),
+            "platform": "10201", "ts": str(tm),
+            "h38": "".join(random.choice("0123456789abcdef") for _ in range(40)),
+            "sj": "", "bj": "", "os": "{}",
+        }
+        raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+        ct = _qq_aes_cbc(raw, bytes.fromhex(cfg["key"]), bytes.fromhex(cfg["iv"]))
+        return "--01" + ct.hex().upper()
+
+    def _resolve_qq_hls(self, u, vid):
+        """腾讯官网 H5 proxyhttp 直取 720P 原生 HLS(与网站同画质/同接口/同清单元数据)"""
+        cfg = self._qq_crypto_cfg(u)
+        api = cfg.get("api") or "https://vd6.l.qq.com/proxyhttp"
+        ref = urllib.parse.quote("https://v.qq.com/txp/iframe/player.html", safe="")
+        hdr = {"User-Agent": UA, "Referer": "https://v.qq.com/txp/iframe/player.html",
+               "Content-Type": "application/x-www-form-urlencoded"}
+        ctx = ssl._create_unverified_context()
+        for defn in ("shd", ""):
+            tm = int(time.time())
+            ck = self._qq_ckey(vid, tm, cfg)
+            vp = ("charge=0&otype=ojson&defnpayver=3&spau=1&spaudio=0&spwm=1&sphls=2"
+                  "&host=v.qq.com&refer=" + ref + "&ehost=" + ref +
+                  "&sphttps=1&encryptVer=8.5&cKey=" + ck +
+                  "&clip=4&platform=10201&sdtfrom=v1010&appVer=" + (cfg.get("appVer") or "1.68.0") +
+                  "&vid=" + vid + "&defn=" + defn +
+                  "&fhdswitch=0&dtype=3&spsrt=2&tm=" + str(tm) +
+                  "&lang_code=0&spvvpay=1&spadseg=3&spm3u8tag=67&spmasterm3u8=3"
+                  "&playctrl=32&drm=0&multidrm=0")
+            try:
+                body = json.dumps({"buid": "vinfoad", "vinfoparam": vp}).encode("utf-8")
+                req = urllib.request.Request(api, data=body, headers=hdr, method="POST")
+                with urllib.request.urlopen(req, timeout=10, context=ctx) as rsp:
+                    d = self._json_loose(rsp.read().decode("utf-8", "ignore"))
+                vi = self._json_loose(d.get("vinfo") or "")
+                if int(vi.get("em") or 0) != 0:
+                    continue
+                v = ((vi.get("vl") or {}).get("vi") or [{}])[0]
+                fn = str(v.get("fn") or "")
+                uis = ((v.get("ul") or {}).get("ui") or [])
+                # dltype=8 直接给完整 m3u8; dltype=3 需按官网规则拼 ui.url+fn+".m3u8?ver=4"
+                cands = []
+                for x in uis:
+                    bu = str(x.get("url") or "").replace("http://", "https://")
+                    if not bu.startswith("https://"):
+                        continue
+                    if ".m3u8" in bu[-80:]:
+                        cands.append(bu)
+                    elif fn:
+                        cands.append(bu + fn + ".m3u8?ver=4")
+                # 域名节点优先 + 裸探测原生 TS 分片(rank>=2), 零代理依赖
+                dom = [x for x in cands if not re.match(r"^https://[\d.]+/", x)]
+                for cu in dict.fromkeys(dom + cands):
+                    if self._probe_rank(cu, {"User-Agent": UA}, bare=True) >= 2:
+                        return cu
+            except Exception:
+                continue
+        return ""
+
     def _resolve_qq(self, u):
-        """腾讯视频: 官方 getinfo(platform=101001) 取 720P 直链 mp4"""
-        hdr = {"User-Agent": UA, "Referer": "https://v.qq.com/"}
+        """腾讯视频: 官网 720P 原生 HLS 优先(与网站一致) + getinfo 720P MP4 备援"""
         m = re.search(r"/([a-zA-Z0-9]{11})(?:\.html|[?&/]|$)", u)
         if not m:
             return "", {}
         vid = m.group(1)
+        hls = self._resolve_qq_hls(u, vid)
+        if hls:
+            return hls, {"User-Agent": UA}
+        # 备援: getinfo 720P MP4, 域名节点优先免探测(避免首播探测抖动)
+        hdr = {"User-Agent": UA, "Referer": "https://v.qq.com/"}
         api = ("https://vv.video.qq.com/getinfo?vids=%s&platform=101001"
                "&charge=0&otype=json&defn=shd" % vid)
         d = self._json_loose(self._http_get(api, hdr, 10))
@@ -925,15 +1182,8 @@ class Spider(_ShellSpider):
             base = str(ui.get("url") or "").replace("http://", "https://")
             if base:
                 cands.append(base + fn + "?vkey=" + fvkey)
-        # 域名节点优先: IP 直连节点在真机跨网/运营商路由下易失效(时好时坏元凶)
-        def _is_ip(host):
-            return bool(re.match(r"^[\d.]+$", host or ""))
-        dom = [c for c in cands if not _is_ip(urllib.parse.urlparse(c).netloc)]
-        ipd = [c for c in cands if _is_ip(urllib.parse.urlparse(c).netloc)]
-        for c in dom + ipd:
-            if self._probe_playable(c, hdr):
-                return c, hdr
-        return (dom[0], hdr) if dom else ((cands[0], hdr) if cands else ("", {}))
+        dom = [c for c in cands if not re.match(r"^https://[\d.]+/", c)]
+        return ((dom[0], hdr) if dom else ((cands[0], hdr) if cands else ("", {})))
 
     def _resolve_bili(self, u):
         """哔哩哔哩: 番剧 season + pgc playurl 取 mp4 直链"""
