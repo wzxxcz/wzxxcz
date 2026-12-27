@@ -1079,11 +1079,11 @@ class Spider(_ShellSpider):
                "appVer": "1.68.0", "ts": now}
         try:
             hdr = {"User-Agent": UA, "Referer": "https://v.qq.com/"}
-            ph = self._http_get(u if "v.qq.com" in u else "https://v.qq.com/", hdr, 8)
+            ph = self._http_get(u if "v.qq.com" in u else "https://v.qq.com/", hdr, 6)
             mj = re.search(r'(?:https?:)?//vm\.gtimg\.cn/thumbplayer/superplayer/[\d.]+/superplayer-txv-light\.js', ph)
             jsu = ("https:" + mj.group(0) if mj.group(0).startswith("//") else mj.group(0)) if mj else \
                   "https://vm.gtimg.cn/thumbplayer/superplayer/1.80.0/superplayer-txv-light.js"
-            d = _qq_dyn_cfg(self._http_get(jsu, hdr, 12))
+            d = _qq_dyn_cfg(self._http_get(jsu, hdr, 8))
             if d:
                 cfg.update(d)
         except Exception:
@@ -1149,14 +1149,38 @@ class Spider(_ShellSpider):
                         cands.append(bu)
                     elif fn:
                         cands.append(bu + fn + ".m3u8?ver=4")
-                # 域名节点优先 + 裸探测原生 TS 分片(rank>=2), 零代理依赖
+                # 域名节点优先 + 裸探测原生 TS 分片(rank>=2)挑最优, 零代理依赖
                 dom = [x for x in cands if not re.match(r"^https://[\d.]+/", x)]
-                for cu in dict.fromkeys(dom + cands):
-                    if self._probe_rank(cu, {"User-Agent": UA}, bare=True) >= 2:
+                order = list(dict.fromkeys(dom + cands))
+                best, backup = "", ""
+                for cu in order:
+                    rk = self._probe_rank(cu, {"User-Agent": UA}, bare=True)
+                    if rk >= 2:
                         return cu
+                    if rk > 0 and not best:
+                        best = cu
+                    if not backup:
+                        backup = cu
+                # 探测抖动绝不回退 MP4(真机「首次黑屏有声/重进即好」元凶):
+                # 清单按官网规则拼出, 仅对 m3u8 本体做 4 秒快验通过即直出
+                for cu in order:
+                    if self._probe_m3u8_only(cu):
+                        return cu
+                return best or backup
             except Exception:
                 continue
         return ""
+
+    def _probe_m3u8_only(self, url):
+        """轻量快验: 仅确认清单本体可达且为 m3u8(不拉分片, 抗首次点播探测抖动)"""
+        try:
+            ctx = ssl._create_unverified_context()
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=4, context=ctx) as rsp:
+                body = rsp.read(4096)
+            return 200 <= rsp.status < 400 and b"#EXTM3U" in body
+        except Exception:
+            return False
 
     def _resolve_qq(self, u):
         """腾讯视频: 官网 720P 原生 HLS 优先(与网站一致) + getinfo 720P MP4 备援"""
