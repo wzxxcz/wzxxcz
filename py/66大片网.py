@@ -1200,51 +1200,37 @@ class Spider(_ShellSpider):
             if u.startswith("http"):
                 frm = aa.get("from", "")
                 # 不复用 _play_cache: 腾讯 vkey / 平台 m3u8 / 解析站签名链均为短时效
-                # 官网直出原生流优先(命中 2/3 级早停, 根除黑屏有声且提速);
-                # 官网失效时自动回落到网站解析站实时跟随(三层引擎保底)
-                cands = []
+                # 官网原生流绝对优先, 探测抖动绝不降级到解析站 PNG 伪装流(黑屏有声根因)
                 real, ehdr = self._resolve_external(u, frm)
-                if real and self._probe_rank(real, ehdr, bare=False) >= 2:
+                # 腾讯/B站官方 MP4 是带完整 h264+aac 的原生文件, 现抓即真流, 免探测直出
+                if real and frm in ("qq", "bilibili"):
                     return {"parse": 0, "playUrl": "", "url": real, "header": ehdr}
-                if real:
-                    cands.append((real, ehdr, 1))
-                fsite, fhdr = self._resolve_site_follow(u, frm, html)
-                if fsite:
-                    cands.append((fsite, fhdr, 0))
-
-                def _pick_best(items):
-                    scored = []
-                    for cu, ch, ex in items:
-                        rk = self._probe_rank(cu, ch, bare=(ex == 0))
-                        scored.append((rk, ex, (cu, ch)))
-                        if rk >= 2:
-                            return (cu, ch)
-                    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                    return scored[0][2] if scored and scored[0][0] > 0 else None
-
-                good = _pick_best(cands)
-                if not good:
-                    # 清缓存冷启动/网络抖动: 换域补枪一次, 重新现抓 token 与备援
-                    self._host_idx = (self._host_idx + 1) % len(self.hosts)
-                    h2 = self._fetch(play_page, retry=False)
-                    aa2 = self._extract_player_aa(h2) or aa
-                    u2 = self._decode_m3u8(aa2) or u
-                    extra = []
-                    r2, eh2 = self._resolve_external(u2, frm)
-                    if r2 and self._probe_rank(r2, eh2, bare=False) >= 2:
-                        return {"parse": 0, "playUrl": "", "url": r2, "header": eh2}
-                    if r2:
-                        extra.append((r2, eh2, 1))
-                    f2, fh2 = self._resolve_site_follow(u2, frm, h2)
-                    if f2:
-                        extra.append((f2, fh2, 0))
-                    good = _pick_best(extra)
-                    if not good and extra:
-                        good = extra[0][:2]
-                if good:
-                    return {"parse": 0, "playUrl": "", "url": good[0], "header": good[1]}
+                if real and self._probe_rank(real, ehdr, bare=False) >= 1:
+                    return {"parse": 0, "playUrl": "", "url": real, "header": ehdr}
+                # 官网探测假阴性: 先换域补枪重试官网, 不立刻掉进解析站 PNG 伪装流
+                self._host_idx = (self._host_idx + 1) % len(self.hosts)
+                h2 = self._fetch(play_page, retry=False)
+                aa2 = self._extract_player_aa(h2) or aa
+                u2 = self._decode_m3u8(aa2) or u
+                r2, eh2 = self._resolve_external(u2, frm)
+                if r2 and (frm in ("qq", "bilibili")
+                           or self._probe_rank(r2, eh2, bare=False) >= 1):
+                    return {"parse": 0, "playUrl": "", "url": r2, "header": eh2}
+                # 官网彻底失效才回落到网站解析站实时跟随 + localProxy 还原
+                cands = []
+                if r2:
+                    cands.append((r2, eh2))
+                f2, fh2 = self._resolve_site_follow(u2, frm, h2)
+                if f2:
+                    cands.append((f2, fh2))
+                if not cands:
+                    fsite, fhdr = self._resolve_site_follow(u, frm, html)
+                    if fsite:
+                        cands.append((fsite, fhdr))
                 if cands:
-                    # 探测全假阴性时优先交官网直出(无出口IP绑定, 比解析站签名链稳)
+                    for cu, ch in cands:
+                        if self._probe_rank(cu, ch, bare=(cu != r2)) > 0:
+                            return {"parse": 0, "playUrl": "", "url": cu, "header": ch}
                     return {"parse": 0, "playUrl": "", "url": cands[0][0], "header": cands[0][1]}
                 return {"parse": 1, "playUrl": "", "url": u,
                         "header": {"User-Agent": UA, "Referer": self.host + "/"}}
