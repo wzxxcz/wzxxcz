@@ -1454,6 +1454,27 @@ class Spider(_ShellSpider):
             self.log("external resolve fail: from=%s err=%s" % (from_name, str(e)[:80]))
         return "", {}
 
+    @staticmethod
+    def _fmt_of(url):
+        """显式媒体 MIME: 指定后壳子播放器跳过格式自动检测(首次点播格式探测竞态=黑屏有声)"""
+        lu = str(url).lower()
+        if ".m3u8" in lu:
+            return "application/x-mpegURL"
+        if ".mp4" in lu:
+            return "video/mp4"
+        return ""
+
+    def _res(self, parse, url, hdr=None, referer=""):
+        d = {"parse": parse, "playUrl": "", "url": url}
+        if parse == 0:
+            d["header"] = hdr or {"User-Agent": UA}
+            fmt = self._fmt_of(url)
+            if fmt:
+                d["format"] = fmt
+        else:
+            d["header"] = hdr or {"User-Agent": UA, "Referer": referer or self.host + "/"}
+        return d
+
     def playerContent(self, flag, id, vipFlags):
         """现抓现解 + 逐候选实探测择优: 零短效直链缓存, 消除清缓存/间歇失效"""
         self._ensure()
@@ -1465,8 +1486,7 @@ class Spider(_ShellSpider):
         if u:
             if u.startswith("http") and (".m3u8" in u.lower() or ".mp4" in u.lower()):
                 real = self._resolve_master(u) if ".m3u8" in u.lower() else u
-                return {"parse": 0, "playUrl": "", "url": real,
-                        "header": {"User-Agent": UA, "Referer": self.host + "/"}}
+                return self._res(0, real, {"User-Agent": UA, "Referer": self.host + "/"})
             if u.startswith("//"):
                 u = "https:" + u
             elif u.startswith("/"):
@@ -1478,9 +1498,9 @@ class Spider(_ShellSpider):
                 real, ehdr = self._resolve_external(u, frm)
                 # 腾讯/B站官方 MP4 是带完整 h264+aac 的原生文件, 现抓即真流, 免探测直出
                 if real and frm in ("qq", "bilibili"):
-                    return {"parse": 0, "playUrl": "", "url": real, "header": ehdr}
+                    return self._res(0, real, ehdr)
                 if real and self._probe_rank(real, ehdr, bare=False) >= 1:
-                    return {"parse": 0, "playUrl": "", "url": real, "header": ehdr}
+                    return self._res(0, real, ehdr)
                 # 官网探测假阴性: 先换域补枪重试官网, 不立刻掉进解析站 PNG 伪装流
                 self._host_idx = (self._host_idx + 1) % len(self.hosts)
                 h2 = self._fetch(play_page, retry=False)
@@ -1489,7 +1509,7 @@ class Spider(_ShellSpider):
                 r2, eh2 = self._resolve_external(u2, frm)
                 if r2 and (frm in ("qq", "bilibili")
                            or self._probe_rank(r2, eh2, bare=False) >= 1):
-                    return {"parse": 0, "playUrl": "", "url": r2, "header": eh2}
+                    return self._res(0, r2, eh2)
                 # 官网彻底失效才回落到网站解析站实时跟随 + localProxy 还原
                 cands = []
                 if r2:
@@ -1504,12 +1524,10 @@ class Spider(_ShellSpider):
                 if cands:
                     for cu, ch in cands:
                         if self._probe_rank(cu, ch, bare=(cu != r2)) > 0:
-                            return {"parse": 0, "playUrl": "", "url": cu, "header": ch}
-                    return {"parse": 0, "playUrl": "", "url": cands[0][0], "header": cands[0][1]}
-                return {"parse": 1, "playUrl": "", "url": u,
-                        "header": {"User-Agent": UA, "Referer": self.host + "/"}}
-        return {"parse": 1, "playUrl": "", "url": play_page,
-                "header": {"User-Agent": UA, "Referer": self.host + "/"}}
+                            return self._res(0, cu, ch)
+                    return self._res(0, cands[0][0], cands[0][1])
+                return self._res(1, u)
+        return self._res(1, play_page)
 
     def localProxy(self, param):
         self._ensure()
@@ -1607,6 +1625,11 @@ def _start_warm():
         time.sleep(1.5)
         try:
             t = Spider()
+            # 预热腾讯 cKey 加密配置: 首次点播免现抓官网 JS, 直接 proxyhttp 取 720P HLS
+            try:
+                t._qq_crypto_cfg("https://v.qq.com/")
+            except Exception:
+                pass
             html = t._fetch("/")
             vids = t._extract_videos(html) if html else []
             if vids:
