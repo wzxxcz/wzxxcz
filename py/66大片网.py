@@ -663,6 +663,30 @@ class Spider(_ShellSpider):
         except Exception:
             return False
 
+    @staticmethod
+    def _find_ts_offset(data):
+        """定位图片伪装 TS 中真正 MPEG-TS 流的起始偏移(0=已是TS/MP4, -1=未找到)
+
+        解析站把所有平台的分片统一伪装成 PNG: [PNG 头/IEND] + [188B 对齐的纯 TS]。
+        无 #EXT-X-BYTERANGE 时清单不给出偏移, 必须按 PNG IEND 或连续 TS 同步字节定位。
+        """
+        if not data or data[:1] == b"G" or b"ftyp" in data[:32]:
+            return 0
+        if data[:4] == b"\x89PNG":
+            p = data.find(b"IEND")
+            if p >= 0 and p + 12 <= len(data):
+                off = p + 8
+                if (data[off:off + 1] == b"G"
+                        and data[off + 188:off + 189] == b"G"
+                        and data[off + 376:off + 377] == b"G"):
+                    return off
+            limit = min(len(data) - 188 * 3, 16384)
+            for i in range(0, max(0, limit)):
+                if (data[i] == 0x47 and data[i + 188] == 0x47
+                        and data[i + 376] == 0x47 and data[i + 564] == 0x47):
+                    return i
+        return -1
+
     def _probe_playable(self, url, hdr):
         """按浏览器 no-referrer 语义裸探测『清单+首分片』: 壳子真能出画面才算可播"""
         try:
@@ -672,7 +696,7 @@ class Spider(_ShellSpider):
             def _get(u, rng=None):
                 hh = dict(h)
                 if rng:
-                    hh["Range"] = "bytes=0-%d" % rng
+                    hh["Range"] = rng if isinstance(rng, str) else "bytes=0-%d" % rng
                 req = urllib.request.Request(u, headers=hh)
                 with urllib.request.urlopen(req, timeout=7, context=ctx) as rsp:
                     return (rsp.status,
@@ -698,22 +722,41 @@ class Spider(_ShellSpider):
                         st, ct, body = _get(urllib.parse.urljoin(url, subs[0]))
                         txt = body.decode("utf-8", "ignore")
                 lines = [x.strip() for x in txt.split("\n") if x.strip()]
-                segs = [lines[i + 1] for i, ln in enumerate(lines)
-                        if ln.startswith("#EXTINF") and i + 1 < len(lines)
-                        and not lines[i + 1].startswith("#")]
+                # 解析分片与其 #EXT-X-BYTERANGE:长度@偏移
+                # 解析站常用「PNG/图片伪装 TS + BYTERANGE」: 真 TS 在 @offset 处
+                segs = []
+                for i, ln in enumerate(lines):
+                    if ln.startswith("#EXTINF"):
+                        j, br = i + 1, ""
+                        while j < len(lines) and lines[j].startswith("#"):
+                            if lines[j].startswith("#EXT-X-BYTERANGE:"):
+                                br = lines[j].split(":", 1)[1].strip()
+                            j += 1
+                        if j < len(lines):
+                            segs.append((lines[j], br))
                 if not segs:
-                    segs = [x for x in lines if x and not x.startswith("#")]
+                    segs = [(x, "") for x in lines if x and not x.startswith("#")]
                 if not segs:
                     return False
-                su = urllib.parse.urljoin(url, segs[0])
+                su, sbr = segs[0]
+                su = urllib.parse.urljoin(url, su)
+                # 无 BYTERANGE 时 PNG 头可达数百字节, 需多读以确保越过 PNG IEND 命中 TS
+                rng = 4095
+                if sbr and "@" in sbr:
+                    try:
+                        _ln, off = sbr.split("@", 1)
+                        rng = "bytes=%d-%d" % (int(off), int(off) + 255)
+                    except Exception:
+                        rng = 255
                 # 明文分片优先验 https 版(安卓/壳子常禁明文 HTTP → 黑屏有声音元凶)
                 cands = ([su.replace("http://", "https://")] if su.startswith("http://") else [])
                 cands.append(su)
                 for cu in dict.fromkeys(cands):
                     try:
-                        s2, c2, b2 = _get(cu, 255)
+                        s2, c2, b2 = _get(cu, rng)
                         if (200 <= s2 < 400 and "text/html" not in c2 and len(b2) >= 16
                                 and (b2[:1] == b"G" or b"ftyp" in b2[:32]
+                                     or self._find_ts_offset(b2) >= 0
                                      or "video" in c2 or "octet-stream" in c2)):
                             return True
                     except Exception:
@@ -1191,26 +1234,55 @@ class Spider(_ShellSpider):
             url = urllib.parse.unquote(url) if "%" in url else url
             url = self._fix_url(url)
             ctx = ssl._create_unverified_context()
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            hdr = {"User-Agent": UA}
+            # 解析站「PNG/图片伪装 TS + #EXT-X-BYTERANGE」分片:
+            # 剥离代理标记, 按真实 @offset 取纯 TS 数据, 以 video/mp2t 交壳子
+            mr = re.search(r"(?:[?&])__dpw_r=(\d+)-(\d+)(?:&|$)", url)
+            if mr:
+                off, length = int(mr.group(1)), int(mr.group(2))
+                url = re.sub(r"[?&]__dpw_r=\d+-\d+&?", "", url)
+                hdr["Range"] = "bytes=%d-%d" % (off, off + length - 1)
+                req = urllib.request.Request(url, headers=hdr)
+                with urllib.request.urlopen(req, timeout=15, context=ctx) as rsp:
+                    content = rsp.read()
+                toff = self._find_ts_offset(content)
+                if toff > 0:
+                    content = content[toff:]
+                return [200, "video/mp2t", content, ""]
+            req = urllib.request.Request(url, headers=hdr)
             with urllib.request.urlopen(req, timeout=15, context=ctx) as rsp:
                 content = rsp.read()
                 ctype = rsp.headers.get("Content-Type", "image/jpeg")
             if ".m3u8" in url.lower() or "mpegurl" in ctype.lower() or content[:7] == b"#EXTM3U":
-                # 改写清单: 明文分片 https 化(安卓禁 HTTP 黑屏有声音) + strip 防盗链参数
+                # 清单改写: 明文分片 https 化 + BYTERANGE 转标准 TS 分片 URL
+                # (网站解析站分片是 image/png 伪装 TS, 真流在 @offset, 壳子直接拉必黑屏有声)
                 lines = content.decode("utf-8", "ignore").split("\n")
-                out = []
+                out, pending = [], ""
                 for ln in lines:
                     s = ln.strip()
+                    if s.startswith("#EXT-X-BYTERANGE:"):
+                        m = re.search(r"(\d+)\s*@\s*(\d+)", s)
+                        pending = ("%s-%s" % (m.group(2), m.group(1))) if m else ""
+                        continue
                     if s and not s.startswith("#"):
                         if s.startswith("http://"):
                             s = "https://" + s[len("http://"):]
                         for bad in ("?TG:@baidutv_Bot", "?TG:%40baidutv_Bot", "TG:@baidutv_Bot"):
                             s = s.replace(bad, "")
+                        if pending:
+                            s += ("&" if "?" in s else "?") + "__dpw_r=" + pending
+                            pending = ""
                         out.append(s)
                     else:
                         out.append(ln)
                 return [200, "application/vnd.apple.mpegurl",
                         "\n".join(out).encode("utf-8"), ""]
+            # 无 BYTERANGE 的「PNG 伪装 TS」分片: 整张图片 = [PNG 头] + [纯 TS]
+            # (mdn.alipayobjects.com / pgc-cdn.youku.com 等, 壳子直接拉必黑屏有声)
+            if content[:4] == b"\x89PNG":
+                toff = self._find_ts_offset(content)
+                if toff > 0:
+                    return [200, "video/mp2t", content[toff:], ""]
             if not ctype.startswith("image/"):
                 ctype = "image/jpeg"
             return [200, ctype, content, ""]
