@@ -117,7 +117,7 @@ _FILTER_MAP = {
     },
     "lianxuju": {
         "class": [("家庭", "家庭"), ("情感", "情感"), ("都市", "都市"), ("青春", "青春"),
-                  ("成长", "成长"), ("伦理", "伦理"), ("犯罪", "犯罪"), ("励志", "励志"),
+                  ("成长", "成长"), ("犯罪", "犯罪"), ("励志", "励志"),
                   ("历史", "历史"), ("文艺", "文艺"), ("悬疑", "悬疑"), ("现实", "现实"),
                   ("职场", "职场"), ("法庭", "法庭"), ("教育", "教育"), ("女性", "女性"),
                   ("社会", "社会"), ("灾难", "灾难"), ("传记", "传记"), ("农村", "农村"),
@@ -170,18 +170,21 @@ def _build_filters():
     for c in CLASSES:
         tid = c["type_id"]
         fm = _FILTER_MAP.get(tid, {})
+        # 每组首位补"全部" (与网站一致; 排序组网站无"全部"故不加)
         fl = [
             {"key": "type", "name": "类型", "value": _mk(_SUB_TYPES.get(tid, []))},
             {"key": "class", "name": "剧情",
-             "value": [{"n": n, "v": v} for n, v in fm.get("class", [])]},
+             "value": [{"n": "全部", "v": ""}] +
+                      [{"n": n, "v": v} for n, v in fm.get("class", [])]},
             {"key": "area", "name": "地区",
-             "value": [{"n": n, "v": v} for n, v in fm.get("area", [])]},
+             "value": [{"n": "全部", "v": ""}] +
+                      [{"n": n, "v": v} for n, v in fm.get("area", [])]},
             {"key": "year", "name": "年份", "value": _YEARS},
             {"key": "lang", "name": "语言",
-             "value": [{"n": n, "v": v} for n, v in fm.get("lang", [])]},
+             "value": [{"n": "全部", "v": ""}] +
+                      [{"n": n, "v": v} for n, v in fm.get("lang", [])]},
             {"key": "by", "name": "排序", "value": _SORTS},
         ]
-        # 清掉空值组, 与网站"全部"行为一致
         filters[tid] = fl
     return filters
 
@@ -225,6 +228,12 @@ _RE_EP = re.compile(r'<li[^>]*><a href="(/tamonaviplay/[^"]+)">([^<]*)</a></li>'
 # 二级 m3u8 提取 (金鹰云 /play/xx  量子云 /share/xx)
 _RE_ANY_M3U8 = re.compile(r'[\'"]([^\'"]*\.m3u8[^\'"]*)[\'"]')
 
+# ===== 敏感内容剔除 =====
+# 网站唯一的伦理/成人类入口: 连续剧"按剧情"的"伦理"值 (影片共个位数)
+# 实时拉取该筛选页的影片 id 作为黑名单, 缓存 6h, 列表/搜索输出时剔除
+_ETHIC_URL = "/video/lianxuju/class/%E4%BC%A6%E7%90%86/"
+_ETHIC_FALLBACK = {"105625", "105631", "228422", "228973", "67607", "6927"}
+
 
 class Spider(Spider):
 
@@ -248,7 +257,27 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._detail_cache = {}
+        self._ethic_ids = set()
+        self._ethic_ts = 0
         self.log("init: site=%s" % self.site_url)
+
+    def _ethic_block(self):
+        """伦理/成人影片黑名单 (实时跟随网站, 缓存 6h)"""
+        now = int(time.time())
+        if self._ethic_ids and now - self._ethic_ts < 21600:
+            return self._ethic_ids
+        html = self._fetch(self.site_url + _ETHIC_URL, timeout=15)
+        ids = set(re.findall(r'/tamonavidy/(\d+)/', html)) if html else set()
+        if ids:
+            self._ethic_ids = ids
+            self._ethic_ts = now
+            self.log("伦理黑名单: %d 部" % len(ids))
+        else:
+            # 拉取失败用已知名单兜底, 避免漏剔
+            if not self._ethic_ids:
+                self._ethic_ids = set(_ETHIC_FALLBACK)
+            self._ethic_ts = now - 21600 + 1800  # 30min 后重试
+        return self._ethic_ids
 
     def _fetch(self, url, timeout=25, headers=None, referer=None):
         try:
@@ -300,9 +329,10 @@ class Spider(Spider):
         seen = set()
         if not html:
             return videos
+        block = self._ethic_block()
         matches = _RE_CARD_TEXT.findall(html)
         for href, vid, title, pic, note in matches:
-            if vid in seen:
+            if vid in seen or vid in block:
                 continue
             seen.add(vid)
             videos.append({
@@ -314,7 +344,7 @@ class Spider(Spider):
         if videos:
             return videos
         for href, vid, title, pic in _RE_CARD.findall(html):
-            if vid in seen:
+            if vid in seen or vid in block:
                 continue
             seen.add(vid)
             videos.append({
@@ -405,6 +435,11 @@ class Spider(Spider):
         vod_id = str(ids[0])
         url = vod_id if vod_id.startswith("http") else self._fix_url(vod_id)
         self.log("detail: %s" % url)
+
+        # 敏感内容拦截
+        mblk = re.search(r'/tamonavidy/(\d+)/', url)
+        if mblk and mblk.group(1) in self._ethic_block():
+            return {"list": []}
 
         cached = self._detail_cache.get(url)
         if cached and int(time.time()) - cached[0] < 600:
