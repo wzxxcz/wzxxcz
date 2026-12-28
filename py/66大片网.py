@@ -1174,6 +1174,13 @@ class Spider(_ShellSpider):
                 v = ((vi.get("vl") or {}).get("vi") or [{}])[0]
                 fn = str(v.get("fn") or "")
                 uis = ((v.get("ul") or {}).get("ui") or [])
+                # 完整片长元数据(匿名试看也返回全片时长): totalduration 毫秒
+                try:
+                    td = float(v.get("totalduration") or 0)
+                    if td > 0:
+                        self._ext_meta = {"full": (td / 1000.0) if td > 10000 else td}
+                except Exception:
+                    pass
                 # dltype=8 直接给完整 m3u8; dltype=3 需按官网规则拼 ui.url+fn+".m3u8?ver=4"
                 cands = []
                 for x in uis:
@@ -1328,8 +1335,8 @@ class Spider(_ShellSpider):
         info = self._json_loose(t3).get("info") or ""
         return (info or atcl), hdr
 
-    _QIYI_VD_RANK = {"96": 1, "1": 2, "2": 3, "21": 4, "4": 5,
-                     "17": 5, "5": 6, "18": 7}
+    _QIYI_VD_RANK = {"96": 1, "1": 2, "21": 3, "17": 4, "18": 5,
+                     "2": 6, "75": 6, "4": 8, "5": 9}
 
     def _qiyi_tmts(self, tvid, vid, hdr):
         tm = int(time.time() * 1000)
@@ -1341,7 +1348,15 @@ class Spider(_ShellSpider):
         d = self._json_loose(self._http_get(api, hdr, 10))
         if d.get("code") != "A00000":
             return ""
-        vl = (d.get("data") or {}).get("vidl") or []
+        td_ = (d.get("data") or {})
+        # 完整片长元数据(匿名试看也返回全片时长): data.duration 秒
+        try:
+            dsec = float(td_.get("duration") or 0)
+            if dsec > 0:
+                self._ext_meta = {"full": dsec}
+        except Exception:
+            pass
+        vl = td_.get("vidl") or []
         cands = [x for x in vl if x.get("m3utx")]
         if not cands:
             return ""
@@ -1479,6 +1494,13 @@ class Spider(_ShellSpider):
         api = (api or "https://ups.youku.com/ups/get.json") + "?" + urllib.parse.urlencode(params)
         d = self._json_loose(self._http_get(api, hdr, 10))
         data = d.get("data") or {}
+        # 完整片长元数据(匿名试看也返回全片时长): video.seconds
+        try:
+            secs = float(((data.get("video") or {}).get("seconds") or 0))
+            if secs > 0:
+                self._ext_meta = {"full": secs}
+        except Exception:
+            pass
         if data.get("error"):
             return "", {}
         streams = [s for s in (data.get("stream") or [])
@@ -1490,6 +1512,8 @@ class Spider(_ShellSpider):
 
     def _resolve_external(self, u, from_name):
         """返回 (直链, 播放请求头); 失败返回 ('', {}) 交给 parse:1 兜底"""
+        # 每次解析重置完整片长元数据(试看检测依据): qq=totalduration / youku=video.seconds / qiyi=duration
+        self._ext_meta = {}
         fn = str(from_name or "").lower()
         host = urllib.parse.urlparse(u).netloc.lower()
         try:
@@ -1516,6 +1540,80 @@ class Spider(_ShellSpider):
         if ".mp4" in lu:
             return "video/mp4"
         return ""
+
+    def _m3u8_secs(self, url, hdr):
+        """m3u8 实际时长(秒): 完整拉清单(含主/子两级)算 EXTINF 总和"""
+        ctx = ssl._create_unverified_context()
+        h = dict(hdr or {}) or {"User-Agent": UA}
+        req = urllib.request.Request(url, headers=h)
+        with urllib.request.urlopen(req, timeout=12, context=ctx) as rsp:
+            txt = rsp.read(524288).decode("utf-8", "ignore")
+        if "#EXT-X-STREAM-INF" in txt:
+            lines_ = [x.strip() for x in txt.split("\n") if x.strip()]
+            subs = [lines_[i + 1] for i, ln in enumerate(lines_)
+                    if ln.startswith("#EXT-X-STREAM-INF")][:4]
+            total = 0.0
+            for s in subs:
+                su = s if s.startswith("http") else urllib.parse.urljoin(url, s)
+                try:
+                    req2 = urllib.request.Request(su, headers=h)
+                    with urllib.request.urlopen(req2, timeout=12, context=ctx) as rsp2:
+                        t2 = rsp2.read(1048576).decode("utf-8", "ignore")
+                    total += sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", t2))
+                except Exception:
+                    pass
+            return total
+        return sum(float(x) for x in re.findall(r"#EXTINF:([\d.]+)", txt))
+
+    def _mp4_secs(self, url, hdr):
+        """MP4 实际时长(秒): 拉 moov 的 mvhd box 解析 duration/timescale"""
+        try:
+            ctx = ssl._create_unverified_context()
+            req = urllib.request.Request(url, headers=dict(hdr or {}) or {"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=12, context=ctx) as rsp:
+                head = rsp.read(131072)
+            i = head.find(b"mvhd")
+            if i >= 0 and len(head) > i + 36:
+                ver = head[i + 4]
+                if ver == 1:
+                    ts = int.from_bytes(head[i + 24:i + 28], "big")
+                    du = int.from_bytes(head[i + 28:i + 36], "big")
+                else:
+                    ts = int.from_bytes(head[i + 16:i + 20], "big")
+                    du = int.from_bytes(head[i + 20:i + 24], "big")
+                if ts:
+                    return du / float(ts)
+        except Exception:
+            pass
+        return 0
+
+    def _stream_secs(self, url, hdr):
+        """直链实际时长(秒): 试看检测用; 失败返回 0(不阻塞播放)"""
+        if not url:
+            return 0
+        lu = str(url).lower()
+        try:
+            if ".m3u8" in lu:
+                return self._m3u8_secs(url, hdr)
+            if ".mp4" in lu:
+                return self._mp4_secs(url, hdr)
+        except Exception:
+            pass
+        return 0
+
+    def _official_full_ok(self, real, ehdr, frm):
+        """官网流可用且非匿名试看: 平台元数据全片时长比对 + 无元数据时 600s 阈值。
+        试看即 False → playerContent 交网站解析站播完整版(与网站一致)。"""
+        full = float((getattr(self, "_ext_meta", None) or {}).get("full") or 0)
+        got = self._stream_secs(real, ehdr)
+        if got:
+            if full and got < full * 0.85:
+                return False
+            if not full and got < 600:
+                return False
+        if frm in ("qq", "bilibili", "youku"):
+            return True
+        return self._probe_rank(real, ehdr, bare=False) >= 1
 
     def _hdr_for(self, url):
         """localProxy 取流请求头: 按 URL/主机/主域三级召回 playerContent 返回时的头。
@@ -1580,41 +1678,43 @@ class Spider(_ShellSpider):
             if u.startswith("http"):
                 frm = aa.get("from", "")
                 # 不复用 _play_cache: 腾讯 vkey / 平台 m3u8 / 解析站签名链均为短时效
-                # ① 100% 照抄网站: 解析站实时跟随绝对优先(实弹取证铁证: 网站解析站流
-                #    qq=1920x1080 / youku=1280x694 / qiyi=1920x1032 全 h264, 而官网匿名流
-                #    qq=1280x720 / youku=864x468 / qiyi=1920x1032 HEVC —— 分辨率与编码
-                #    兼容性均只有解析站流与网站一致, HEVC 正是真机爱奇艺线路挂掉的元凶)
-                fs, fhs = self._resolve_site_follow(u, frm, html)
-                if fs and self._probe_rank(fs, fhs, bare=True) > 0:
-                    return self._res(0, fs, fhs)
-                # ② 官网原生流备援(解析站抖动/换站瞬间 + B站等网站解析不了的线路)
+                # ① 官网原生流优先(真机盖章架构), 但必须过「试看检测」:
+                #    平台匿名接口对 VIP 片只给 3~6 分钟试看(实弹审计: qq=327s/youku=370s,
+                #    元数据却是全片 6354s), 网站靠解析站看完整片 —— 试看即不合格
                 real, ehdr = self._resolve_external(u, frm)
-                if real and self._probe_rank(real, ehdr, bare=False) >= 1:
+                if real and self._official_full_ok(real, ehdr, frm):
                     return self._res(0, real, ehdr)
-                # 官网探测假阴性: 先换域补枪重试官网, 不立刻放弃
+                # 官网探测假阴性或匿名试看: 先换域补枪重试官网
                 self._host_idx = (self._host_idx + 1) % len(self.hosts)
                 h2 = self._fetch(play_page, retry=False)
                 aa2 = self._extract_player_aa(h2) or aa
                 u2 = self._decode_m3u8(aa2) or u
                 r2, eh2 = self._resolve_external(u2, frm)
-                if r2 and self._probe_rank(r2, eh2, bare=False) >= 1:
+                if r2 and self._official_full_ok(r2, eh2, frm):
                     return self._res(0, r2, eh2)
-                # ③ 双路兜底: 官网重试结果 + 解析站(新播放页)再试
-                cands = []
-                if r2:
-                    cands.append((r2, eh2))
-                f2, fh2 = self._resolve_site_follow(u2, frm, h2)
-                if f2:
-                    cands.append((f2, fh2))
-                if not cands:
-                    fsite, fhdr = self._resolve_site_follow(u, frm, html)
-                    if fsite:
-                        cands.append((fsite, fhdr))
-                if cands:
-                    for cu, ch in cands:
-                        if self._probe_rank(cu, ch, bare=(cu != r2)) > 0:
-                            return self._res(0, cu, ch)
-                    return self._res(0, cands[0][0], cands[0][1])
+                # ② 试看/官网失效 → 网站解析站完整版接管(与网站一致):
+                #    用第一次签发测量时长(该签名被测流消耗, 无妨); 确为完整版后
+                #    **换全新签发返回且零探测** —— 解析站签名 URL 仅够拉 1~2 次
+                #    (实弹实验: 同 URL 第 3 次起 404), 探测/测量都会烧掉壳子的首拉机会
+                base = self._stream_secs(real, ehdr) if real else 0
+                for fu, fh in ((u2, h2), (u, html)):
+                    fs1, fhs1 = self._resolve_site_follow(fu, frm, fh)
+                    if not fs1:
+                        continue
+                    fgot = self._stream_secs(fs1, fhs1)
+                    if fgot > max(base + 10.0, 1.0):
+                        fs2, fhs2 = self._resolve_site_follow(fu, frm, fh)
+                        if fs2:
+                            return self._res(0, fs2, fhs2)
+                        return self._res(0, fs1, fhs1)
+                    break  # 解析站流不比官网长(同源试看, 与网站一致) → 维持官网流
+                # ③ 官网兜底(同源试看也算有内容, 网站同线路同样如此)
+                for ru, rh in ((real, ehdr), (r2, eh2)):
+                    if ru:
+                        if frm in ("qq", "bilibili", "youku"):
+                            return self._res(0, ru, rh)
+                        if self._probe_rank(ru, rh, bare=False) >= 1:
+                            return self._res(0, ru, rh)
                 return self._res(1, u)
         return self._res(1, play_page)
 
@@ -1664,9 +1764,25 @@ class Spider(_ShellSpider):
                     content = content[toff:]
                 return [200, "video/mp2t", content, ""]
             req = urllib.request.Request(url, headers=hdr)
-            with urllib.request.urlopen(req, timeout=15, context=ctx) as rsp:
-                content = rsp.read()
-                ctype = rsp.headers.get("Content-Type", "image/jpeg")
+            # 清单本地缓存: 解析站签名流 URL 仅够拉 1~2 次(实弹实验: 同 URL 第 3 次
+            # 起 404), 壳子重试/换集回退/重进时同 URL 二次回源必 404 → 命中缓存
+            # 直接回放, 绝不烧签名
+            plc = getattr(self, "_pl_cache", None)
+            if plc is None:
+                plc = {}
+                self._pl_cache = plc
+            if url in plc:
+                content = plc[url]
+                ctype = "application/vnd.apple.mpegurl"
+            else:
+                with urllib.request.urlopen(req, timeout=15, context=ctx) as rsp:
+                    content = rsp.read()
+                    ctype = rsp.headers.get("Content-Type", "image/jpeg")
+                if content[:7] == b"#EXTM3U":
+                    plc[url] = content
+                    if len(plc) > 8:
+                        for k in list(plc)[:4]:
+                            plc.pop(k, None)
             if ".m3u8" in url.lower() or "mpegurl" in ctype.lower() or content[:7] == b"#EXTM3U":
                 # 清单改写: ①相对分片 URI 绝对化(复刻网站 absolutizeM3u8, 黑屏有声终结手)
                 # ②明文分片 https 化 + BYTERANGE 转标准 TS 分片 URL
