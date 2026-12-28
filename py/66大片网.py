@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-66大片网 www.66dpw.vip | TVBox Python 爬虫 
+66大片网 www.66dpw.vip | TVBox Python 爬虫
 关键:
   - MacCMS mxpro/mxtheme 12 段路由(页码@seg8, 年份@seg11, 类型=切子tid)
   - 筛选面板逐分类原样复刻 + 实时尾页零头总数(与网站实时同步零写死)
