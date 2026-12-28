@@ -744,20 +744,14 @@ class Spider(_BaseSpider):
                 raw_total = len(raw_cards) if page == 1 else 0
             site_pages = self._parse_pagecount(html)
 
-            if is_parent_movie:
-                adult_n = self._adult_filtered_count(ext)
-                total = max(0, int(raw_total) - int(adult_n))
-                pagecount = max(1, (total + SHOW_LIMIT - 1) // SHOW_LIMIT) if total > 0 else 1
-                raw_pages = site_pages if site_pages and site_pages > 0 else max(1, (int(raw_total) + SHOW_LIMIT - 1) // SHOW_LIMIT)
-                # 电影父类必须按原始页顺序洗掉福利片后再连续分页，避免重复/漏片
-                cards = self._parent_movie_clean_page(ext, page, raw_pages, first_html=(html if page == 1 else None))
-                clean_n = len(cards)
+            # 总数与总页数一律透出站点页面实时值（含 Adult 屏蔽片在站点原始计数内的情况），
+            # total/pagecount 与网站完全一致；成人卡片只在列表结果里精确剔除，正常影片零误杀。
+            total = int(raw_total)
+            if site_pages and site_pages > 0:
+                pagecount = int(site_pages)
             else:
-                total = int(raw_total)
-                pagecount = site_pages if site_pages and site_pages > 0 else 1
-                if total > 0 and pagecount < 1:
-                    pagecount = 1
-                clean_n = len(cards)
+                pagecount = max(1, (total + SHOW_LIMIT - 1) // SHOW_LIMIT) if total > 0 else 1
+            clean_n = len(cards)
 
             self.log("category tid=%s sub=%s page=%s raw=%d clean=%d total=%s pagecount=%s url=%s" % (
                 tid, sub or "-", page, len(raw_cards), clean_n, total, pagecount, url[:140]))
