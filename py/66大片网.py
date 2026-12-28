@@ -1385,6 +1385,17 @@ class Spider(_ShellSpider):
         if not m:
             return "", {}
         vid0 = m.group(1)
+        # tvid/vid 按 H5 页别名缓存 6h: tvid 与 vid 对同一影片稳定, 省去每次点播
+        # 1~1.5s 的页面抓取(真机 playerContent 超时敏感)
+        qc = getattr(self, "_qiyi_tv_cache", None)
+        if qc is None:
+            qc = {}
+            self._qiyi_tv_cache = qc
+        cv = qc.get(vid0)
+        if cv and time.time() - cv[2] < 21600:
+            real = self._qiyi_tmts(cv[0], cv[1], hdr)
+            if real:
+                return real, hdr
         # 1) H5 视频信息 JSONP: 一次拿齐 tvid 与 32 位真 vid
         try:
             qyid = hashlib.md5(str(time.time()).encode("utf-8")).hexdigest()
@@ -1401,6 +1412,7 @@ class Spider(_ShellSpider):
                     tvid = str(vs[0].get("id") or "")
                     vid = str(vs[0].get("vid") or "")
                     if tvid and vid:
+                        qc[vid0] = (tvid, vid, time.time())
                         real = self._qiyi_tmts(tvid, vid, hdr)
                         if real:
                             return real, hdr
@@ -1420,6 +1432,7 @@ class Spider(_ShellSpider):
             if mt:
                 tvid = mt.group(1)
                 vid = mv.group(1) if mv else vid0
+                qc[vid0] = (tvid, vid, time.time())
                 real = self._qiyi_tmts(tvid, vid, hdr)
                 if real:
                     return real, hdr
@@ -1615,6 +1628,31 @@ class Spider(_ShellSpider):
             return True
         return self._probe_rank(real, ehdr, bare=False) >= 1
 
+    def _full_ok(self, got, full, frm, real=None, ehdr=None):
+        """官网流是否完整(非匿名试看): 平台元数据全片时长比对 + 无元数据 600s 阈值"""
+        if got:
+            if full and got < full * 0.85:
+                return False
+            if not full and got < 600:
+                return False
+        if frm in ("qq", "bilibili", "youku"):
+            return bool(real)
+        return bool(real) and self._probe_rank(real, ehdr, bare=False) >= 1
+
+    def _secs_memo(self, url, hdr):
+        """_stream_secs 结果按 URL 记忆: 试看判定与接管 base 复用同一测量, 免二次拉清单"""
+        mm = getattr(self, "_secs_memo_d", None)
+        if mm is None:
+            mm = {}
+            self._secs_memo_d = mm
+        if url in mm:
+            return mm[url]
+        v = self._stream_secs(url, hdr)
+        if len(mm) > 24:
+            mm.clear()
+        mm[url] = v
+        return v
+
     def _hdr_for(self, url):
         """localProxy 取流请求头: 按 URL/主机/主域三级召回 playerContent 返回时的头。
 
@@ -1682,33 +1720,55 @@ class Spider(_ShellSpider):
                 #    平台匿名接口对 VIP 片只给 3~6 分钟试看(实弹审计: qq=327s/youku=370s,
                 #    元数据却是全片 6354s), 网站靠解析站看完整片 —— 试看即不合格
                 real, ehdr = self._resolve_external(u, frm)
-                if real and self._official_full_ok(real, ehdr, frm):
+                got = self._secs_memo(real, ehdr) if real else 0
+                full = float((getattr(self, "_ext_meta", None) or {}).get("full") or 0)
+                if real and self._full_ok(got, full, frm, real, ehdr):
                     return self._res(0, real, ehdr)
-                # 官网探测假阴性或匿名试看: 先换域补枪重试官网
-                self._host_idx = (self._host_idx + 1) % len(self.hosts)
-                h2 = self._fetch(play_page, retry=False)
-                aa2 = self._extract_player_aa(h2) or aa
-                u2 = self._decode_m3u8(aa2) or u
-                r2, eh2 = self._resolve_external(u2, frm)
-                if r2 and self._official_full_ok(r2, eh2, frm):
-                    return self._res(0, r2, eh2)
-                # ② 试看/官网失效 → 网站解析站完整版接管(与网站一致):
-                #    用第一次签发测量时长(该签名被测流消耗, 无妨); 确为完整版后
-                #    **换全新签发返回且零探测** —— 解析站签名 URL 仅够拉 1~2 次
-                #    (实弹实验: 同 URL 第 3 次起 404), 探测/测量都会烧掉壳子的首拉机会
-                base = self._stream_secs(real, ehdr) if real else 0
-                for fu, fh in ((u2, h2), (u, html)):
-                    fs1, fhs1 = self._resolve_site_follow(fu, frm, fh)
-                    if not fs1:
-                        continue
-                    fgot = self._stream_secs(fs1, fhs1)
-                    if fgot > max(base + 10.0, 1.0):
-                        fs2, fhs2 = self._resolve_site_follow(fu, frm, fh)
+                # ② 试看 → 网站解析站完整版接管(与网站一致):
+                #    爱奇艺解析站与官网同源(都是 tmts 试看段, 实测同为 362s)接管零增益,
+                #    白烧 5~7s 测量 → 爱奇艺免接管直接官网直出(与网站爱奇艺线路同时长);
+                #    qq/youku 解析站实测有完整版 → 接管, 判定结果按 (影片,线路) 缓存
+                #    30 分钟, 命中 gain 走「全新签发零探测」快速通道
+                if frm != "qiyi":
+                    tkc = getattr(self, "_tk_cache", None)
+                    if tkc is None:
+                        tkc = {}
+                        self._tk_cache = tkc
+                    if len(tkc) > 60:
+                        tkc.clear()
+                    tk = "%s|%s" % (frm, play_page)
+                    st8 = tkc.get(tk)
+                    if st8 == "gain":
+                        # 快速通道: 单次全新签发, 零探测零测量(签名仅够拉 1~2 次)
+                        fs2, fhs2 = self._resolve_site_follow(u, frm, html)
                         if fs2:
                             return self._res(0, fs2, fhs2)
-                        return self._res(0, fs1, fhs1)
-                    break  # 解析站流不比官网长(同源试看, 与网站一致) → 维持官网流
-                # ③ 官网兜底(同源试看也算有内容, 网站同线路同样如此)
+                    elif st8 != "nogain":
+                        fs1, fhs1 = self._resolve_site_follow(u, frm, html)
+                        if fs1:
+                            fgot = self._stream_secs(fs1, fhs1)
+                            if fgot > max(got + 10.0, 1.0):
+                                tkc[tk] = "gain"
+                                # 守卫通过 → 换全新签发返回; 预取入清单缓存,
+                                # 壳子首次拉/重试/重进全部命中缓存零回源
+                                fs2, fhs2 = self._resolve_site_follow(u, frm, html)
+                                if fs2:
+                                    return self._res(0, fs2, fhs2)
+                                return self._res(0, fs1, fhs1)
+                            tkc[tk] = "nogain"  # 解析站不比官网长(同源试看) → 官网直出
+                        else:
+                            tkc[tk] = "nogain"
+                # ③ 官网失效才换域补枪重试官网(试看不重试: 官网匿名永远试看)
+                r2, eh2 = "", {}
+                if not real:
+                    self._host_idx = (self._host_idx + 1) % len(self.hosts)
+                    h2 = self._fetch(play_page, retry=False)
+                    aa2 = self._extract_player_aa(h2) or aa
+                    u2 = self._decode_m3u8(aa2) or u
+                    r2, eh2 = self._resolve_external(u2, frm)
+                    if r2 and self._full_ok(self._secs_memo(r2, eh2), full, frm, r2, eh2):
+                        return self._res(0, r2, eh2)
+                # ④ 官网兜底(同源试看也算有内容, 网站同线路同样如此)
                 for ru, rh in ((real, ehdr), (r2, eh2)):
                     if ru:
                         if frm in ("qq", "bilibili", "youku"):
@@ -1794,6 +1854,10 @@ class Spider(_ShellSpider):
                     if s.startswith("#EXT-X-BYTERANGE:"):
                         m = re.search(r"(\d+)\s*@\s*(\d+)", s)
                         pending = ("%s-%s" % (m.group(2), m.group(1))) if m else ""
+                        # 保留 BYTERANGE 行(1:1 照抄网站 hls.js 机制): 支持 Range 的
+                        # 播放器可直拉 CDN 自己跳 PNG 头, 零代理依赖; __dpw_r 标记
+                        # 仍并行追加, 壳子若把分片送回 localProxy 也能剥头 —— 两条路都活
+                        out.append(s)
                         continue
                     if s and not s.startswith("#"):
                         if not re.match(r"^https?://", s, re.I):
