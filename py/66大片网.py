@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-66大片网 www.66dpw.vip | TVBox Python 爬虫
+66大片网 www.66dpw.vip | TVBox Python 爬虫 
 关键:
   - MacCMS mxpro/mxtheme 12 段路由(页码@seg8, 年份@seg11, 类型=切子tid)
   - 筛选面板逐分类原样复刻 + 实时尾页零头总数(与网站实时同步零写死)
@@ -1346,7 +1346,22 @@ class Spider(_ShellSpider):
         if not cands:
             return ""
         best = max(cands, key=lambda x: self._QIYI_VD_RANK.get(str(x.get("vd")), 0))
-        return str(best["m3utx"]).replace("http://", "https://")
+        real = str(best["m3utx"]).replace("http://", "https://")
+        # VIP 片匿名只给几秒试看 ≠ 网站完整版: tmts 的 URL 恒带 previewTime 参数
+        # (免费片也带), 不能作判据; 拉清单算时长, 试看仅 6 秒级(<30s)而完整片
+        # 前 64KB 清单即覆盖 100 秒以上 → <30s 判试看, 返回空让 playerContent
+        # 走网站解析站路径播完整版(与网站一致)
+        try:
+            ctx = ssl._create_unverified_context()
+            req = urllib.request.Request(real, headers=hdr)
+            with urllib.request.urlopen(req, timeout=8, context=ctx) as rsp:
+                ptxt = rsp.read(65536).decode("utf-8", "ignore")
+            ds = [float(x) for x in re.findall(r"#EXTINF:([\d.]+)", ptxt)]
+            if ds and sum(ds) < 30:
+                return ""
+        except Exception:
+            pass
+        return real
 
     def _resolve_qiyi(self, u):
         """爱奇艺: H5 视频信息接口取 tvid+v -> tmts 签名取 m3u8"""
@@ -1376,10 +1391,13 @@ class Spider(_ShellSpider):
                             return real, hdr
         except Exception:
             pass
-        # 2) 兼容 PC 服务端渲染页直接含 data-player-tvid 的场景
-        for page in ("https://www.iqiyi.com/v_%s.html" % vid0,
-                     "https://m.iqiyi.com/v_%s.html" % vid0):
-            h = self._http_get(page, hdr, 10)
+        # 2) 页面抓 tvid: PC UA 会被爱奇艺风控墙拦(回验证页无 tvid), 手机 UA 直通
+        mhdr = {"User-Agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
+                               "AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148"),
+                "Referer": "https://m.iqiyi.com/"}
+        for page in ("https://m.iqiyi.com/v_%s.html" % vid0,
+                     "https://www.iqiyi.com/v_%s.html" % vid0):
+            h = self._http_get(page, mhdr, 10)
             mt = (re.search(r'data-player-tvid=["\'](\d+)', h)
                   or re.search(r'tvid=(\d+)&aid', h)
                   or re.search(r'["\']?t[vV]?[iI][dD]["\']?\s*[:=]\s*["\']?(\d{8,16})', h))
@@ -1499,10 +1517,43 @@ class Spider(_ShellSpider):
             return "video/mp4"
         return ""
 
+    def _hdr_for(self, url):
+        """localProxy 取流请求头: 按 URL/主机/主域三级召回 playerContent 返回时的头。
+
+        壳子回调 localProxy 只传 URL 不传头: B站 mp4 裸 UA 403、必须带
+        Referer; 没有这套记忆, 经 localProxy 的分片请求头会全部丢失。
+        """
+        memo = getattr(self, "_hdr_memo", None)
+        if not memo:
+            return {"User-Agent": UA}
+        host = (urllib.parse.urlparse(url).netloc or "").lower()
+        dom = ".".join(host.split(".")[-2:]) if host else ""
+        for k in (url, host, dom):
+            if k and k in memo:
+                return dict(memo[k])
+        return {"User-Agent": UA}
+
     def _res(self, parse, url, hdr=None, referer=""):
         d = {"parse": parse, "playUrl": "", "url": url}
         if parse == 0:
-            d["header"] = hdr or {"User-Agent": UA}
+            h = hdr or {"User-Agent": UA}
+            d["header"] = h
+            # 记忆直链请求头, 供 localProxy 回调时按 URL/主机/主域召回
+            try:
+                memo = getattr(self, "_hdr_memo", None)
+                if memo is None:
+                    memo = {}
+                    self._hdr_memo = memo
+                host = (urllib.parse.urlparse(url).netloc or "").lower()
+                dom = ".".join(host.split(".")[-2:]) if host else ""
+                for k in (url, host, dom):
+                    if k:
+                        memo[k] = h
+                if len(memo) > 80:
+                    for k in list(memo)[:40]:
+                        memo.pop(k, None)
+            except Exception:
+                pass
             fmt = self._fmt_of(url)
             if fmt:
                 d["format"] = fmt
@@ -1529,23 +1580,26 @@ class Spider(_ShellSpider):
             if u.startswith("http"):
                 frm = aa.get("from", "")
                 # 不复用 _play_cache: 腾讯 vkey / 平台 m3u8 / 解析站签名链均为短时效
-                # 官网原生流绝对优先, 探测抖动绝不降级到解析站 PNG 伪装流(黑屏有声根因)
+                # ① 100% 照抄网站: 解析站实时跟随绝对优先(实弹取证铁证: 网站解析站流
+                #    qq=1920x1080 / youku=1280x694 / qiyi=1920x1032 全 h264, 而官网匿名流
+                #    qq=1280x720 / youku=864x468 / qiyi=1920x1032 HEVC —— 分辨率与编码
+                #    兼容性均只有解析站流与网站一致, HEVC 正是真机爱奇艺线路挂掉的元凶)
+                fs, fhs = self._resolve_site_follow(u, frm, html)
+                if fs and self._probe_rank(fs, fhs, bare=True) > 0:
+                    return self._res(0, fs, fhs)
+                # ② 官网原生流备援(解析站抖动/换站瞬间 + B站等网站解析不了的线路)
                 real, ehdr = self._resolve_external(u, frm)
-                # 腾讯/B站官方 MP4 是带完整 h264+aac 的原生文件, 现抓即真流, 免探测直出
-                if real and frm in ("qq", "bilibili"):
-                    return self._res(0, real, ehdr)
                 if real and self._probe_rank(real, ehdr, bare=False) >= 1:
                     return self._res(0, real, ehdr)
-                # 官网探测假阴性: 先换域补枪重试官网, 不立刻掉进解析站 PNG 伪装流
+                # 官网探测假阴性: 先换域补枪重试官网, 不立刻放弃
                 self._host_idx = (self._host_idx + 1) % len(self.hosts)
                 h2 = self._fetch(play_page, retry=False)
                 aa2 = self._extract_player_aa(h2) or aa
                 u2 = self._decode_m3u8(aa2) or u
                 r2, eh2 = self._resolve_external(u2, frm)
-                if r2 and (frm in ("qq", "bilibili")
-                           or self._probe_rank(r2, eh2, bare=False) >= 1):
+                if r2 and self._probe_rank(r2, eh2, bare=False) >= 1:
                     return self._res(0, r2, eh2)
-                # 官网彻底失效才回落到网站解析站实时跟随 + localProxy 还原
+                # ③ 双路兜底: 官网重试结果 + 解析站(新播放页)再试
                 cands = []
                 if r2:
                     cands.append((r2, eh2))
@@ -1571,17 +1625,30 @@ class Spider(_ShellSpider):
             if isinstance(param, dict):
                 url = param.get("url", "")
             else:
-                for pair in str(param).split("&"):
-                    if "=" in pair:
-                        k, v = pair.split("=", 1)
-                        if k == "url":
-                            url = v
+                raw = str(param)
+                # 壳子把完整流 URL 原样拼在 url= 之后: 优酷/爱奇艺/芒果等官方流 URL
+                # 含几十个 & 参数, 按 & 切对会把 URL 截断成无参死链 → 拉清单必空
+                # → 真机无法播放(腾讯/极速 URL 无 & 才幸免)。url= 之后全是 URL 本体。
+                if "url=" in raw:
+                    url = raw.split("url=", 1)[1]
+                elif raw.startswith("http"):
+                    url = raw
+                else:
+                    for pair in raw.split("&"):
+                        if "=" in pair:
+                            k, v = pair.split("=", 1)
+                            if k == "url":
+                                url = v
             if not url:
                 return [200, "image/jpeg", b"", ""]
-            url = urllib.parse.unquote(url) if "%" in url else url
+            # 解码只做一次且仅针对编码形态: 壳子传编码串(无 ://)解一次还原;
+            # 传原样 URL 时其内部 %XX(优酷 vid=%3D%3D)是 URL 本体, 误解码必签名 403
+            if "%" in url and "://" not in url:
+                url = urllib.parse.unquote(url)
             url = self._fix_url(url)
             ctx = ssl._create_unverified_context()
-            hdr = {"User-Agent": UA}
+            # 召回 playerContent 时的直链请求头(B站 mp4 裸 UA 403 等), 兜底裸 UA
+            hdr = self._hdr_for(url)
             # 解析站「PNG/图片伪装 TS + #EXT-X-BYTERANGE」分片:
             # 剥离代理标记, 按真实 @offset 取纯 TS 数据, 以 video/mp2t 交壳子
             mr = re.search(r"(?:[?&])__dpw_r=(\d+)-(\d+)(?:&|$)", url)
