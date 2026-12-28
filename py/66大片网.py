@@ -1735,6 +1735,48 @@ class Spider(_ShellSpider):
                 return dict(memo[k])
         return {"User-Agent": UA}
 
+    def _proxy_base(self, host=""):
+        """壳子本地代理基地址: 优先用真机基类 getProxyUrl(True)(自动拿到实际端口,
+        绝不写死 9978; 9978 被占时壳子会换 9979 等端口)。"""
+        def _ok(b):
+            try:
+                u = urllib.parse.urlparse(str(b or ""))
+                return u.scheme in ("http", "https") and bool(u.hostname) and (u.port or 0) > 0
+            except Exception:
+                return False
+        try:
+            fn = getattr(self, "getProxyUrl", None)
+            if callable(fn):
+                base = str(fn(True) or "").strip()
+                if _ok(base):
+                    return base
+        except Exception:
+            pass
+        try:
+            from com.github.catvod import Proxy as _JProxy
+            port = int(_JProxy.getPort())
+            if port > 0:
+                return "http://127.0.0.1:%d/proxy?do=py" % port
+        except Exception:
+            pass
+        hp = str(host or "").strip()
+        if not hp or "/" in hp or " " in hp:
+            hp = "127.0.0.1:9978"
+        return "http://%s/proxy?do=py" % hp
+
+    def _proxy_url(self, url, host=""):
+        base = self._proxy_base(host)
+        sep = "&" if "?" in base else "?"
+        return base + sep + "url=" + urllib.parse.quote(str(url), safe="")
+
+    def _site_res(self, fs, fh=None):
+        """解析站 m3u8 统一经壳子 Python 本地代理改写为纯 TS:
+        网站分片是 PNG 伪装 TS + EXT-X-BYTERANGE, 浏览器 hls.js 靠 Range 直拉,
+        壳子 EXO/IJK 不保证支持; 代理剥头 + 去掉 BYTERANGE 后所有内核一致可播。"""
+        if fs and ".m3u8" in str(fs).lower():
+            return self._res(0, self._proxy_url(fs), fh or {"User-Agent": UA})
+        return self._res(0, fs, fh)
+
     def _res(self, parse, url, hdr=None, referer=""):
         d = {"parse": parse, "playUrl": "", "url": url}
         if parse == 0:
@@ -1746,11 +1788,19 @@ class Spider(_ShellSpider):
                 if memo is None:
                     memo = {}
                     self._hdr_memo = memo
-                host = (urllib.parse.urlparse(url).netloc or "").lower()
-                dom = ".".join(host.split(".")[-2:]) if host else ""
-                for k in (url, host, dom):
-                    if k:
-                        memo[k] = h
+                orig_u = url
+                if "/proxy?" in url and "url=" in url:
+                    try:
+                        qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+                        orig_u = qs.get("url", [""])[0] or url
+                    except Exception:
+                        orig_u = url
+                for uu in (url, orig_u):
+                    host = (urllib.parse.urlparse(uu).netloc or "").lower()
+                    dom = ".".join(host.split(".")[-2:]) if host else ""
+                    for k in (uu, host, dom):
+                        if k:
+                            memo[k] = h
                 if len(memo) > 80:
                     for k in list(memo)[:40]:
                         memo.pop(k, None)
@@ -1781,13 +1831,13 @@ class Spider(_ShellSpider):
                 u = self._fix_url(u)
             if u.startswith("http"):
                 frm = aa.get("from", "")
-                # 爱奇艺/优酷: 网站真实播放就是走 playerconfig 的 site parse 解析站,
-                # 优先 1:1 返回网站同一条原始 m3u8 直链(壳子 EXO/IJK 支持 BYTERANGE+Range,
-                # 与旧版腾讯正常播放同路径; 绝不能自造本地代理中转, 实测会把腾讯也改死)。
+                # 爱奇艺/优酷: 网站真实播放就是走 playerconfig 的 site parse 解析站。
+                # 先实时跟随拿网站同一条 m3u8, 再经壳子本地代理(getProxyUrl 真端口)剥 PNG 头
+                # + 去 BYTERANGE 变成干净 TS, 壳子 EXO/IJK 都能播; 解析站失败才落官网兜底。
                 if frm in ("qiyi", "youku"):
                     fs0, fhs0 = self._resolve_site_follow(u, frm, html)
                     if fs0:
-                        return self._res(0, fs0, fhs0)
+                        return self._site_res(fs0, fhs0)
                 # 不复用 _play_cache: 腾讯 vkey / 平台 m3u8 / 解析站签名链均为短时效
                 # ① 官网原生流优先(真机盖章架构), 但必须过「试看检测」:
                 #    平台匿名接口对 VIP 片只给 3~6 分钟试看(实弹审计: qq=327s/youku=370s,
@@ -1796,6 +1846,8 @@ class Spider(_ShellSpider):
                 got = self._secs_memo(real, ehdr) if real else 0
                 full = float((getattr(self, "_ext_meta", None) or {}).get("full") or 0)
                 if real and self._full_ok(got, full, frm, real, ehdr):
+                    if frm in ("qiyi", "youku"):
+                        return self._site_res(real, ehdr)
                     return self._res(0, real, ehdr)
                 # ② 试看 → 网站解析站完整版接管(与网站一致):
                 #    爱奇艺解析站与官网同源(都是 tmts 试看段, 实测同为 362s)接管零增益,
@@ -1815,7 +1867,7 @@ class Spider(_ShellSpider):
                         # 快速通道: 单次全新签发, 零探测零测量(签名仅够拉 1~2 次)
                         fs2, fhs2 = self._resolve_site_follow(u, frm, html)
                         if fs2:
-                            return self._res(0, fs2, fhs2)
+                            return self._site_res(fs2, fhs2)
                     elif st8 != "nogain":
                         fs1, fhs1 = self._resolve_site_follow(u, frm, html)
                         if fs1:
@@ -1826,8 +1878,8 @@ class Spider(_ShellSpider):
                                 # 壳子首次拉/重试/重进全部命中缓存零回源
                                 fs2, fhs2 = self._resolve_site_follow(u, frm, html)
                                 if fs2:
-                                    return self._res(0, fs2, fhs2)
-                                return self._res(0, fs1, fhs1)
+                                    return self._site_res(fs2, fhs2)
+                                return self._site_res(fs1, fhs1)
                             tkc[tk] = "nogain"  # 解析站不比官网长(同源试看) → 官网直出
                         else:
                             tkc[tk] = "nogain"
@@ -1846,49 +1898,58 @@ class Spider(_ShellSpider):
                 #    (实测 parse:1 必转圈), 官网探测在真机网络下假阴性只会误杀好流
                 for ru, rh in ((real, ehdr), (r2, eh2)):
                     if ru:
+                        if frm in ("qiyi", "youku"):
+                            return self._site_res(ru, rh)
                         return self._res(0, ru, rh)
                 # ⑤ 终极兜底: 网站解析站全新签发直出(零探测, 与网站同流;
                 #    BYTERANGE 保留后直拉 Range 与 localProxy 代理双路径都活)
                 fs3, fh3 = self._resolve_site_follow(u, frm, html)
                 if fs3:
-                    return self._res(0, fs3, fh3)
+                    return self._site_res(fs3, fh3)
                 # 官网+解析站全灭才交 parse:1(极端情况)
                 return self._res(1, u)
         return self._res(1, play_page)
 
     def localProxy(self, param):
         self._ensure()
+        url = ""
         try:
-            url = ""
+            # 壳子 chaquo 传 gson.toJson(params): {"url":"...","do":"py","host":"127.0.0.1:port"}
+            # 兼容 dict / JSON 串 / url=... / 裸 URL / key=value&。
+            d = {}
             if isinstance(param, dict):
-                url = param.get("url", "")
+                d = dict(param)
             else:
                 raw = str(param)
-                # 壳子把完整流 URL 原样拼在 url= 之后: 优酷/爱奇艺/芒果等官方流 URL
-                # 含几十个 & 参数, 按 & 切对会把 URL 截断成无参死链 → 拉清单必空
-                # → 真机无法播放(腾讯/极速 URL 无 & 才幸免)。url= 之后全是 URL 本体。
-                if "url=" in raw:
-                    url = raw.split("url=", 1)[1]
-                elif raw.startswith("http"):
-                    url = raw
-                else:
-                    for pair in raw.split("&"):
-                        if "=" in pair:
-                            k, v = pair.split("=", 1)
-                            if k == "url":
-                                url = v
+                if raw.strip().startswith("{"):
+                    try:
+                        jo = json.loads(raw)
+                        if isinstance(jo, dict):
+                            d = jo
+                    except Exception:
+                        d = {}
+                if not d:
+                    if raw.startswith("http"):
+                        d["url"] = raw
+                    elif "url=" in raw:
+                        d["url"] = raw.split("url=", 1)[1]
+                    else:
+                        for pair in raw.split("&"):
+                            if "=" in pair:
+                                k, v = pair.split("=", 1)
+                                if k == "url":
+                                    d["url"] = v
+            url = str(d.get("url", "") or "")
+            proxy_host = str(d.get("host", "") or d.get("Host", "") or "").strip()
             if not url:
                 return [200, "image/jpeg", b"", ""]
-            # 解码只做一次且仅针对编码形态: 壳子传编码串(无 ://)解一次还原;
-            # 传原样 URL 时其内部 %XX(优酷 vid=%3D%3D)是 URL 本体, 误解码必签名 403
+            # 编码串只解一次; 已含 :// 时内部 %XX 是 URL 本体, 不能误解码
             if "%" in url and "://" not in url:
                 url = urllib.parse.unquote(url)
             url = self._fix_url(url)
             ctx = ssl._create_unverified_context()
-            # 召回 playerContent 时的直链请求头(B站 mp4 裸 UA 403 等), 兜底裸 UA
             hdr = self._hdr_for(url)
-            # 解析站「PNG/图片伪装 TS + #EXT-X-BYTERANGE」分片:
-            # 剥离代理标记, 按真实 @offset 取纯 TS 数据, 以 video/mp2t 交壳子
+            # 分片: __dpw_r=offset-length → Range 精准取纯 TS, 并剥 PNG 伪装头
             mr = re.search(r"(?:[?&])__dpw_r=(\d+)-(\d+)(?:&|$)", url)
             if mr:
                 off, length = int(mr.group(1)), int(mr.group(2))
@@ -1902,9 +1963,6 @@ class Spider(_ShellSpider):
                     content = content[toff:]
                 return [200, "video/mp2t", content, ""]
             req = urllib.request.Request(url, headers=hdr)
-            # 清单本地缓存: 解析站签名流 URL 仅够拉 1~2 次(实弹实验: 同 URL 第 3 次
-            # 起 404), 壳子重试/换集回退/重进时同 URL 二次回源必 404 → 命中缓存
-            # 直接回放, 绝不烧签名
             plc = getattr(self, "_pl_cache", None)
             if plc is None:
                 plc = {}
@@ -1922,50 +1980,42 @@ class Spider(_ShellSpider):
                         for k in list(plc)[:4]:
                             plc.pop(k, None)
             if ".m3u8" in url.lower() or "mpegurl" in ctype.lower() or content[:7] == b"#EXTM3U":
-                # 清单改写: ①相对分片 URI 绝对化(复刻网站 absolutizeM3u8, 黑屏有声终结手)
-                # ②明文分片 https 化 + BYTERANGE 转标准 TS 分片 URL
-                # (网站解析站分片是 image/png 伪装 TS, 真流在 @offset, 壳子直接拉必黑屏有声)
-                lines = content.decode("utf-8", "ignore").split("\n")
+                # 清单全量重写: 每个分片都回本地代理, 去掉 BYTERANGE 行(否则播放器
+                # 对已经剥头的 TS 二次裁切会花屏/卡死), 相对 URI 绝对化。
+                txt = content.decode("utf-8", "ignore")
+                lines = txt.replace("\r\n", "\n").replace("\r", "\n").split("\n")
                 out, pending = [], ""
                 for ln in lines:
-                    s = ln.strip()
-                    if s.startswith("#EXT-X-BYTERANGE:"):
-                        m = re.search(r"(\d+)\s*@\s*(\d+)", s)
+                    st = ln.strip()
+                    if st.startswith("#EXT-X-BYTERANGE:"):
+                        m = re.search(r"(\d+)\s*@\s*(\d+)", st)
                         pending = ("%s-%s" % (m.group(2), m.group(1))) if m else ""
-                        # 保留 BYTERANGE 行(1:1 照抄网站 hls.js 机制): 支持 Range 的
-                        # 播放器可直拉 CDN 自己跳 PNG 头, 零代理依赖; __dpw_r 标记
-                        # 仍并行追加, 壳子若把分片送回 localProxy 也能剥头 —— 两条路都活
-                        out.append(s)
                         continue
-                    if s and not s.startswith("#"):
-                        if not re.match(r"^https?://", s, re.I):
-                            s = urllib.parse.urljoin(url, s)
-                        if s.startswith("http://"):
-                            s = "https://" + s[len("http://"):]
+                    if st and not st.startswith("#"):
+                        if not re.match(r"^https?://", st, re.I):
+                            st = urllib.parse.urljoin(url, st)
+                        if st.startswith("http://"):
+                            st = "https://" + st[len("http://"):]
                         for bad in ("?TG:@baidutv_Bot", "?TG:%40baidutv_Bot", "TG:@baidutv_Bot"):
-                            s = s.replace(bad, "")
+                            st = st.replace(bad, "")
                         if pending:
-                            s += ("&" if "?" in s else "?") + "__dpw_r=" + pending
+                            st += ("&" if "?" in st else "?") + "__dpw_r=" + pending
                             pending = ""
-                        out.append(s)
+                        out.append(self._proxy_url(st, proxy_host))
                     elif "URI=" in ln:
-                        # #EXT-X-KEY / #EXT-X-MAP 等标签里的相对 URI 一并绝对化
                         m = re.search(r'URI="([^"]+)"', ln)
                         if m and not re.match(r"^(https?:|data:)", m.group(1), re.I):
-                            ln = ln[:m.start(1)] + urllib.parse.urljoin(url, m.group(1)) \
-                                + ln[m.end(1):]
+                            ln = ln[:m.start(1)] + urllib.parse.urljoin(url, m.group(1)) + ln[m.end(1):]
                         out.append(ln)
                     else:
                         out.append(ln)
                 return [200, "application/vnd.apple.mpegurl",
                         "\n".join(out).encode("utf-8"), ""]
-            # 无 BYTERANGE 的「PNG 伪装 TS」分片: 整张图片 = [PNG 头] + [纯 TS]
-            # (mdn.alipayobjects.com / pgc-cdn.youku.com 等, 壳子直接拉必黑屏有声)
+            # 无 BYTERANGE 的 PNG 伪装 TS
             if content[:4] == b"\x89PNG":
                 toff = self._find_ts_offset(content)
                 if toff > 0:
                     return [200, "video/mp2t", content[toff:], ""]
-            # 官网 TS/MP4 分片常回 application/octet-stream, 误标 image/jpeg 会被壳子当图片丢弃
             if content[:1] == b"G":
                 ctype = "video/mp2t"
             elif b"ftyp" in content[:32]:
@@ -1973,8 +2023,12 @@ class Spider(_ShellSpider):
             elif not ctype.startswith("image/"):
                 ctype = "image/jpeg"
             return [200, ctype, content, ""]
-        except Exception:
-            return [200, "image/jpeg", b"", ""]
+        except Exception as ex:
+            try:
+                self.log("localProxy fail url=%s err=%s" % (str(url)[:120], str(ex)[:100]))
+            except Exception:
+                pass
+            return [500, "text/plain", str(ex).encode("utf-8", "ignore"), ""]
 
     def isVideoFormat(self, url):
         return ".m3u8" in url or ".mp4" in url or url.startswith("http")
