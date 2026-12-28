@@ -259,6 +259,7 @@ class Spider(Spider):
         self._detail_cache = {}
         self._ethic_ids = set()
         self._ethic_ts = 0
+        self._search_ts = 0.0   # 网站搜索频控: 间隔5秒
         self.log("init: site=%s" % self.site_url)
 
     def _ethic_block(self):
@@ -288,10 +289,23 @@ class Spider(Spider):
                 h.update(headers)
             rsp = self.fetch(url, headers=h, timeout=timeout)
             if hasattr(rsp, "text"):
-                return rsp.text or ""
-            if hasattr(rsp, "content"):
-                return rsp.content.decode("utf-8", "ignore")
-            return str(rsp)
+                text = rsp.text or ""
+            elif hasattr(rsp, "content"):
+                text = rsp.content.decode("utf-8", "ignore")
+            else:
+                text = str(rsp)
+            # 网站频控拦截页 ("搜索时间间隔为5秒"): 等足间隔后重试一次
+            if "请不要频繁操作" in text or "mac_msg_jump" in text:
+                self.log("频控拦截, 等待 5.5s 重试")
+                time.sleep(5.5)
+                rsp = self.fetch(url, headers=h, timeout=timeout)
+                if hasattr(rsp, "text"):
+                    text = rsp.text or ""
+                elif hasattr(rsp, "content"):
+                    text = rsp.content.decode("utf-8", "ignore")
+                else:
+                    text = str(rsp)
+            return text
         except Exception as e:
             self.log("fetch FAIL %s -> %s" % (url, e))
             return ""
@@ -410,6 +424,13 @@ class Spider(Spider):
         }
 
     def searchContent(self, key, quick, pg="1"):
+        # 网站规则: 搜索间隔须 >= 5 秒, 主动遵守避免被拦
+        now = time.time()
+        wait = 5.5 - (now - self._search_ts)
+        if wait > 0:
+            time.sleep(wait)
+        self._search_ts = time.time()
+
         page = int(pg) if pg else 1
         kw = urllib.parse.quote(str(key).strip(), safe="")
         if page <= 1:
