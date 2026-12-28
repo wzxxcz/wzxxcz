@@ -1629,13 +1629,14 @@ class Spider(_ShellSpider):
         return self._probe_rank(real, ehdr, bare=False) >= 1
 
     def _full_ok(self, got, full, frm, real=None, ehdr=None):
-        """官网流是否完整(非匿名试看): 平台元数据全片时长比对 + 无元数据 600s 阈值"""
+        """官网流是否完整(非匿名试看): 平台元数据全片时长比对 + 无元数据 600s 阈值。
+        爱奇艺免探测: tmts 签发成功即直出, 真机探测假阴性只会误杀好流+拖慢点播"""
         if got:
             if full and got < full * 0.85:
                 return False
             if not full and got < 600:
                 return False
-        if frm in ("qq", "bilibili", "youku"):
+        if frm in ("qq", "bilibili", "youku", "qiyi"):
             return bool(real)
         return bool(real) and self._probe_rank(real, ehdr, bare=False) >= 1
 
@@ -1768,13 +1769,18 @@ class Spider(_ShellSpider):
                     r2, eh2 = self._resolve_external(u2, frm)
                     if r2 and self._full_ok(self._secs_memo(r2, eh2), full, frm, r2, eh2):
                         return self._res(0, r2, eh2)
-                # ④ 官网兜底(同源试看也算有内容, 网站同线路同样如此)
+                # ④ 官网兜底: 官网流只要签发成功就直出(同源试看也算有内容, 网站同线路
+                #    同样如此)。**绝不因探测失败交 parse:1** —— 真机壳子解析能力弱
+                #    (实测 parse:1 必转圈), 官网探测在真机网络下假阴性只会误杀好流
                 for ru, rh in ((real, ehdr), (r2, eh2)):
                     if ru:
-                        if frm in ("qq", "bilibili", "youku"):
-                            return self._res(0, ru, rh)
-                        if self._probe_rank(ru, rh, bare=False) >= 1:
-                            return self._res(0, ru, rh)
+                        return self._res(0, ru, rh)
+                # ⑤ 终极兜底: 网站解析站全新签发直出(零探测, 与网站同流;
+                #    BYTERANGE 保留后直拉 Range 与 localProxy 代理双路径都活)
+                fs3, fh3 = self._resolve_site_follow(u, frm, html)
+                if fs3:
+                    return self._res(0, fs3, fh3)
+                # 官网+解析站全灭才交 parse:1(极端情况)
                 return self._res(1, u)
         return self._res(1, play_page)
 
