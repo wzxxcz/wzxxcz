@@ -257,6 +257,7 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._detail_cache = {}
+        self._master_cache = {}   # master m3u8 -> 单层清单 (缓存 1h)
         self._ethic_ids = set()
         self._ethic_ts = 0
         self._search_ts = 0.0   # 网站搜索频控: 间隔5秒
@@ -294,6 +295,16 @@ class Spider(Spider):
                 text = rsp.content.decode("utf-8", "ignore")
             else:
                 text = str(rsp)
+            # CDN 偶发空响应 (ikun等CDN实测会瞬时空响应): 间隔重试一次
+            if not text:
+                time.sleep(0.8)
+                rsp = self.fetch(url, headers=h, timeout=timeout)
+                if hasattr(rsp, "text"):
+                    text = rsp.text or ""
+                elif hasattr(rsp, "content"):
+                    text = rsp.content.decode("utf-8", "ignore")
+                else:
+                    text = str(rsp)
             # 网站频控拦截页 ("搜索时间间隔为5秒"): 等足间隔后重试一次
             if "请不要频繁操作" in text or "mac_msg_jump" in text:
                 self.log("频控拦截, 等待 5.5s 重试")
@@ -586,7 +597,6 @@ class Spider(Spider):
             ts, res = self._play_cache[play_page]
             if now - ts < 600:
                 return res
-
         html = self._fetch(play_page)
         real_url = ""
         if html:
@@ -600,6 +610,10 @@ class Spider(Spider):
                     self.log("player_aaaa 解析失败: %s" % e)
 
         if real_url:
+            # ikun CDN (bfikuncdn) 偶发空响应率实测 40% (9字节空壳200):
+            # 壳子拉清单单发不重试必转圈, 清单走 localProxy 带重试, ts 分片保持直链
+            if "bfikuncdn.com" in real_url:
+                real_url = "proxy://do=py&type=m3u8&url=" + urllib.parse.quote(real_url, safe="")
             res = {
                 "parse": 0,
                 "playUrl": "",
@@ -609,23 +623,72 @@ class Spider(Spider):
                     "Referer": self.site_url + "/",
                 },
             }
+            self._play_cache[play_page] = (now, res)
         else:
             # 兜底: 交给壳子嗅探 (极少发生)
+            # 注意: 失败结果绝不写缓存, 否则重进详情的 600s 内永远复现失败
             res = {
                 "parse": 1,
                 "playUrl": "",
                 "url": play_page,
                 "header": {"User-Agent": UA, "Referer": self.site_url + "/"},
             }
-        self._play_cache[play_page] = (now, res)
         return res
 
+    def _resolve_master(self, url, depth=0):
+        """master m3u8 (含 EXT-X-STREAM-INF) 跟随到单层可播清单 (陷阱155)
+
+        壳子不跟随 master: wjm3u8 直链与 liangzi 提取链都是 master
+        (liangzi 甚至两层: index.m3u8 -> 3375kb/hls/index.m3u8), 必须递归跟完。
+        结果缓存 1h: master->子流是静态映射, 重复播放省请求。
+        """
+        if not url or ".m3u8" not in url.lower() or depth >= 3:
+            return url
+        now = int(time.time())
+        cached = self._master_cache.get(url)
+        if cached and now - cached[0] < 3600:
+            return cached[1]
+        body = self._fetch(url, timeout=15)
+        if not body or "#EXT-X-STREAM-INF" not in body:
+            if not body:
+                # 播放链关键请求: 再补一轮重试 (防CDN偶发空响应让master漏跟随)
+                time.sleep(1)
+                body = self._fetch(url, timeout=15)
+        if not body or "#EXT-X-STREAM-INF" not in body:
+            self._master_cache[url] = (now, url)
+            return url
+        # 取 BANDWIDTH 最高的子流
+        best_bw, best_sub = -1, ""
+        lines = body.split("\n")
+        for i, ln in enumerate(lines):
+            if "#EXT-X-STREAM-INF" not in ln:
+                continue
+            mb = re.search(r"BANDWIDTH=(\d+)", ln)
+            bw = int(mb.group(1)) if mb else 0
+            for j in range(i + 1, len(lines)):
+                s = lines[j].strip()
+                if not s:
+                    continue
+                if s.startswith("#"):
+                    break
+                if bw > best_bw:
+                    best_bw, best_sub = bw, s
+                break
+        if not best_sub:
+            self._master_cache[url] = (now, url)
+            return url
+        sub = urllib.parse.urljoin(url, best_sub.replace("\\/", "/"))
+        sub = self._resolve_master(sub, depth + 1)
+        self._master_cache[url] = (now, sub)
+        self.log("  master跟随: -> %s" % sub[:110])
+        return sub
+
     def _resolve_play_url(self, raw):
-        """player_aaaa.url -> 可播 m3u8 直链"""
+        """player_aaaa.url -> 可播 m3u8 直链 (master 跟随到单层)"""
         if not raw:
             return ""
         if ".m3u8" in raw.lower():
-            return self._fix_url(raw)
+            return self._resolve_master(self._fix_url(raw))
         # 金鹰云 /play/xxx 量子云 /share/xxx: 拉页面提取 m3u8
         page_url = self._fix_url(raw)
         sub = self._fetch(page_url, timeout=15, referer=self.site_url + "/")
@@ -640,30 +703,38 @@ class Spider(Spider):
                 if cand.startswith("//"):
                     cand = "https:" + cand
                 if ".m3u8" in cand.lower():
+                    # 相对路径拼二级页面自己的域名, 不能拼本站域名
                     host = urllib.parse.urlparse(page_url)
                     if cand.startswith("/"):
                         cand = "%s://%s%s" % (host.scheme, host.netloc, cand)
                     elif not cand.startswith("http"):
                         cand = "%s://%s/%s" % (host.scheme, host.netloc, cand)
                     self.log("  二级提取: %s" % cand[:120])
-                    return cand
+                    return self._resolve_master(cand)
         self.log("  二级提取失败, 保留原地址: %s" % page_url[:120])
         return ""
 
     def localProxy(self, param):
         try:
-            url = ""
+            url, typ = "", ""
             if isinstance(param, dict):
                 url = param.get("url", "")
+                typ = param.get("type", "")
             else:
                 for pair in str(param).split("&"):
                     if "=" in pair:
                         k, v = pair.split("=", 1)
                         if k == "url":
                             url = v
+                        elif k == "type":
+                            typ = v
             if not url:
                 return [200, "image/jpeg", b"", ""]
             url = urllib.parse.unquote(url) if "%" in url else url
+            if typ == "m3u8":
+                return self._proxy_m3u8(url)
+            if typ == "ts":
+                return self._proxy_ts(url)
             url = self._fix_url(url)
             rsp = self.fetch(url, headers={
                 "User-Agent": UA, "Referer": self.site_url + "/"}, timeout=15)
@@ -674,6 +745,48 @@ class Spider(Spider):
             return [200, ctype, content, ""]
         except Exception:
             return [200, "image/jpeg", b"", ""]
+
+    def _proxy_m3u8(self, url):
+        """ikun CDN 清单代理: 重试拉到非空(空响应率40%), ts也套代理(失败率17%)"""
+        body = ""
+        for i in range(5):
+            body = self._fetch(url, timeout=15)
+            if body and "#EXTM3U" in body and len(body) > 100:
+                break
+            self.log("  m3u8代理: 第%d次空响应, 重试" % (i + 1))
+            time.sleep(1)
+        if not (body and "#EXTM3U" in body):
+            return [404, "text/plain", b"", ""]
+        out = []
+        for ln in body.split("\n"):
+            s = ln.strip()
+            if s and not s.startswith("#"):
+                if not s.lower().startswith("http"):
+                    s = urllib.parse.urljoin(url, s)
+                # ikun ts: bfikuncdn 失败率17% + kkzycdn.com:65 非标端口(壳子穿透不稳)
+                # 全部走代理重试, 其他 CDN 不经此路径不受影响
+                if not s.startswith("proxy://"):
+                    s = "proxy://do=py&type=ts&url=" + urllib.parse.quote(s, safe="")
+                ln = ln.replace(ln.strip(), s, 1)
+            out.append(ln)
+        return [200, "application/vnd.apple.mpegurl",
+                "\n".join(out).encode("utf-8"), ""]
+
+    def _proxy_ts(self, url):
+        """ikun ts 分片代理: 重试拉到真实分片"""
+        for i in range(4):
+            try:
+                rsp = self.fetch(url, headers={"User-Agent": UA,
+                                               "Referer": self.site_url + "/"},
+                                 timeout=20)
+                content = rsp.content if hasattr(rsp, "content") else b""
+                if content and len(content) > 1000:
+                    return [200, "video/mp2t", content, ""]
+                self.log("  ts代理: 第%d次空响应(len=%s), 重试" % (i + 1, len(content)))
+            except Exception as e:
+                self.log("  ts代理: 第%d次失败(%s)" % (i + 1, e))
+            time.sleep(1)
+        return [404, "text/plain", b"", ""]
 
     def isVideoFormat(self, url):
         return ".m3u8" in url or ".mp4" in url or url.startswith("http")
