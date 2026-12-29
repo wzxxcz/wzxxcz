@@ -215,11 +215,34 @@ class Spider(Spider):
         self.default_pic = DEFAULT_PIC
         self._play_cache = {}
         self._master_cache = {}
+        self._m3u8_cache = {}
         self._tail_cache = {}
         self._html_cache = {}
         self.log("init: site=%s ethic=%d" % (self.site_url, len(_ETHIC_IDS)))
 
     # ---------- 网络 ----------
+    def _raw_get(self, url, headers=None, timeout=15):
+        """标准库备用通道：真机 TLS 指纹被 RST 时换 urllib 通道补枪（陷阱217）"""
+        try:
+            import ssl as _ssl
+            import urllib.request as _uq
+            try:
+                ctx = _ssl._create_unverified_context()
+            except Exception:
+                ctx = None
+            h = {"User-Agent": UA}
+            if headers:
+                h.update(headers)
+            req = _uq.Request(url, headers=h)
+            if ctx is not None:
+                rsp = _uq.urlopen(req, timeout=timeout, context=ctx)
+            else:
+                rsp = _uq.urlopen(req, timeout=timeout)
+            data = rsp.read()
+            return data.decode("utf-8", "ignore")
+        except Exception:
+            return ""
+
     def _fetch(self, url, timeout=18, headers=None, retry=2, check_html=True):
         if not url:
             return ""
@@ -241,15 +264,24 @@ class Spider(Spider):
                 else:
                     text = str(rsp)
                 if not text or (check_html and "<html" not in text.lower() and len(text) < 200):
-                    last = text
-                    time.sleep(0.3)
-                    continue
+                    alt = self._raw_get(url, h, timeout)
+                    if alt and (not check_html or "<html" in alt.lower() or len(alt) >= 200):
+                        text = alt
+                    else:
+                        last = text
+                        time.sleep(0.3)
+                        continue
                 if len(text) > 2000:
                     self._html_cache[url] = (now, text)
                     if len(self._html_cache) > 60:
                         self._html_cache.clear()
                 return text
             except Exception as e:
+                alt = self._raw_get(url, h, timeout)
+                if alt and (not check_html or "<html" in alt.lower() or len(alt) >= 200):
+                    if len(alt) > 2000:
+                        self._html_cache[url] = (now, alt)
+                    return alt
                 last = ""
                 self.log("fetch FAIL(%d) %s -> %s" % (attempt, url, e))
                 time.sleep(0.4)
@@ -704,8 +736,28 @@ class Spider(Spider):
         mu = re.search(r'https?://[^"\'\s<>]+\.m3u8[^"\'\s<>]*', html)
         return mu.group(0).replace("\\/", "/") if mu else ""
 
+    def _get_m3u8(self, url, timeout=15):
+        """双通道拉 m3u8 文本（短TTL，防重复请求）"""
+        now = int(time.time())
+        hit = self._m3u8_cache.get(url)
+        if hit and now - hit[0] < 120:
+            return hit[1]
+        for fn in (lambda: self.fetch(url, headers={"User-Agent": UA}, timeout=timeout),
+                   lambda: self._raw_get(url, {"User-Agent": UA}, timeout)):
+            try:
+                rsp = fn()
+                text = rsp.text if hasattr(rsp, "text") else (
+                    rsp if isinstance(rsp, str) else str(rsp))
+                if text and "#EXTM3U" in text:
+                    self._m3u8_cache[url] = (now, text)
+                    return text
+            except Exception:
+                pass
+            time.sleep(0.2)
+        return ""
+
     def _resolve_master(self, url, depth=0):
-        """递归跟随 master m3u8（<=3层），选最高 BANDWIDTH 子流，绝对化（陷阱221）"""
+        """递归跟随 master m3u8（<=3层），按带宽降序逐个验证子流（陷阱221/217）"""
         if not url or depth > 3:
             return url
         url = self._fix_url(url)
@@ -714,34 +766,27 @@ class Spider(Spider):
         if hit and now - hit[0] < 600:
             return hit[1]
 
-        text = ""
-        for _ in range(2):
-            try:
-                rsp = self.fetch(url, headers={"User-Agent": UA, "Referer": self.site_url + "/"},
-                                 timeout=15)
-                text = rsp.text if hasattr(rsp, "text") else str(rsp)
-                if text and "#EXTM3U" in text:
-                    break
-                text = ""
-            except Exception:
-                text = ""
-            time.sleep(0.3)
-        if not text or "#EXT-X-STREAM-INF" not in text:
+        text = self._get_m3u8(url)
+        if not text:
+            return url
+        if "#EXT-X-STREAM-INF" not in text:
+            self._master_cache[url] = (now, url)
             return url
 
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
-        best_bw, best_sub = -1, ""
+        cands = []
         for i, line in enumerate(lines):
             if line.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
                 mb = re.search(r"BANDWIDTH=(\d+)", line)
-                bw = int(mb.group(1)) if mb else 0
-                if bw > best_bw:
-                    best_bw = bw
-                    best_sub = lines[i + 1].strip()
-        if not best_sub:
-            return url
-        sub_url = urllib.parse.urljoin(url, best_sub)
-        final = self._resolve_master(sub_url, depth + 1)
+                cands.append((int(mb.group(1)) if mb else 0, lines[i + 1].strip()))
+        cands.sort(key=lambda x: x[0], reverse=True)
+        for bw, sub in cands:
+            sub_url = urllib.parse.urljoin(url, sub)
+            final = self._resolve_master(sub_url, depth + 1)
+            if final and "#EXT-X-STREAM-INF" not in final and self._get_m3u8(final):
+                self._master_cache[url] = (now, final)
+                return final
+        final = urllib.parse.urljoin(url, cands[0][1]) if cands else url
         self._master_cache[url] = (now, final)
         return final
 
@@ -753,19 +798,24 @@ class Spider(Spider):
             return hit[1]
         h = self._fetch(play_page, check_html=True)
         api_url = self._extract_player_url(h)
+        if not api_url:
+            alt = self._raw_get(play_page, self.headers)
+            if alt and "player_aaaa" in alt:
+                h = alt
+                api_url = self._extract_player_url(h)
         if api_url:
             real = self._resolve_master(api_url)
             res = {
                 "parse": 0,
                 "playUrl": "",
                 "url": real,
-                "header": {"User-Agent": UA, "Referer": self.site_url + "/"},
+                "header": {"User-Agent": UA},
             }
             # 只缓存成功结果（陷阱224：失败绝不缓存）
             self._play_cache[play_page] = (now, res)
             return res
         return {"parse": 1, "playUrl": "", "url": play_page,
-                "header": {"User-Agent": UA, "Referer": self.site_url + "/"}}
+                "header": {"User-Agent": UA}}
 
     def localProxy(self, param):
         try:
