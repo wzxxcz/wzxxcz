@@ -246,10 +246,7 @@ class Spider(Spider):
     def _fetch(self, url, timeout=18, headers=None, retry=2, check_html=True):
         if not url:
             return ""
-        now = int(time.time())
-        hit = self._html_cache.get(url)
-        if hit and now - hit[0] < 60:
-            return hit[1]
+        # 实时优先：HTML 一律现抓，不缓存（网站加片/删片/改页立即跟随）
         h = dict(self.headers)
         if headers:
             h.update(headers)
@@ -271,16 +268,10 @@ class Spider(Spider):
                         last = text
                         time.sleep(0.3)
                         continue
-                if len(text) > 2000:
-                    self._html_cache[url] = (now, text)
-                    if len(self._html_cache) > 60:
-                        self._html_cache.clear()
                 return text
             except Exception as e:
                 alt = self._raw_get(url, h, timeout)
                 if alt and (not check_html or "<html" in alt.lower() or len(alt) >= 200):
-                    if len(alt) > 2000:
-                        self._html_cache[url] = (now, alt)
                     return alt
                 last = ""
                 self.log("fetch FAIL(%d) %s -> %s" % (attempt, url, e))
@@ -402,19 +393,13 @@ class Spider(Spider):
         return 1
 
     def _tail_count(self, tail_url, pagecount, cap=48):
-        """现抓尾页真实卡片数（短TTL，pagecount 一变即失效；失败绝不写缓存）"""
-        key = tail_url
-        now = int(time.time())
-        hit = self._tail_cache.get(key)
-        if hit and now - hit[0] < 120 and hit[2] == pagecount:
-            return hit[1]
+        """现抓尾页真实卡片数（零缓存：页数不变但同页加片也立即跟随；失败绝不写缓存）"""
         h = self._fetch(tail_url, check_html=True)
         if not h:
             return cap
         n = len(set(re.findall(r'/mv/(\d+)\.html', h)))
         if n <= 0:
             return cap
-        self._tail_cache[key] = (now, n, pagecount)
         return n
 
     def _build_list_url(self, tid, ext, page):
@@ -496,7 +481,8 @@ class Spider(Spider):
         m = _RE_TAIL.search(h)
         if m:
             tail_url = self._fix_url(_html.unescape(m.group(1)))
-        tail_n = self._tail_count(tail_url, pagecount) if tail_url else 48
+        # 有尾页：现抓末页零头；单页（含空筛选）：现抓首页真实卡数，零硬编码
+        tail_n = self._tail_count(tail_url, pagecount) if tail_url else len(videos)
         total = (pagecount - 1) * 48 + tail_n
         return {
             "list": videos,
@@ -763,14 +749,13 @@ class Spider(Spider):
         url = self._fix_url(url)
         now = int(time.time())
         hit = self._master_cache.get(url)
-        if hit and now - hit[0] < 600:
+        if hit and now - hit[0] < 60:
             return hit[1]
 
         text = self._get_m3u8(url)
         if not text:
             return url
         if "#EXT-X-STREAM-INF" not in text:
-            self._master_cache[url] = (now, url)
             return url
 
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -787,14 +772,14 @@ class Spider(Spider):
                 self._master_cache[url] = (now, final)
                 return final
         final = urllib.parse.urljoin(url, cands[0][1]) if cands else url
-        self._master_cache[url] = (now, final)
+        # 失败/未验证通过的链绝不写缓存（实时跟随，陷阱224）
         return final
 
     def playerContent(self, flag, id, vipFlags):
         play_page = id if id.startswith("http") else self._fix_url(id)
         now = int(time.time())
         hit = self._play_cache.get(play_page)
-        if hit and now - hit[0] < 180:
+        if hit and now - hit[0] < 60:
             return hit[1]
         h = self._fetch(play_page, check_html=True)
         api_url = self._extract_player_url(h)
