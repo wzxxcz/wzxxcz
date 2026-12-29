@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-秋霞影视 www.sdglyt.com | TVBox Python 爬虫 
+秋霞影视 www.sdglyt.com | TVBox Python 爬虫
 关键:
   - MacCMS 定制 stui/ewave 混合模板，12 段筛选路由 + 下划线播放路由
   - 明文尾页 + 现抓末页零头，影片/筛选数量与网站实时一致
@@ -727,11 +727,7 @@ class Spider(Spider):
         return mu.group(0).replace("\\/", "/") if mu else ""
 
     def _get_m3u8(self, url, timeout=15):
-        """双通道拉 m3u8 文本（短TTL，防重复请求）"""
-        now = int(time.time())
-        hit = self._m3u8_cache.get(url)
-        if hit and now - hit[0] < 120:
-            return hit[1]
+        """双通道实时现抓 m3u8 文本（零缓存：网站换源/改清晰度立即跟随）"""
         for fn in (lambda: self.fetch(url, headers={"User-Agent": UA}, timeout=timeout),
                    lambda: self._raw_get(url, {"User-Agent": UA}, timeout)):
             try:
@@ -739,7 +735,6 @@ class Spider(Spider):
                 text = rsp.text if hasattr(rsp, "text") else (
                     rsp if isinstance(rsp, str) else str(rsp))
                 if text and "#EXTM3U" in text:
-                    self._m3u8_cache[url] = (now, text)
                     return text
             except Exception:
                 pass
