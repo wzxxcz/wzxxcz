@@ -188,6 +188,8 @@ class Spider(Spider):
             "Referer": self.site_url + "/",
         }
         self.default_pic = DEFAULT_PIC
+        # 尾页零头按 (分类,筛选,总页数) 绑定缓存：保证翻页秒开，pagecount 一变即重抓
+        self._tail_cache = {}
         self.log("init: site=%s" % self.site_url)
 
     # ---------- 网络 ----------
@@ -356,8 +358,8 @@ class Spider(Spider):
         return 1
 
     def _tail_count(self, tail_url):
-        """现抓尾页真实卡片数（零缓存，失败绝不缓存）"""
-        h = self._fetch(tail_url, check_html=True)
+        """现抓尾页真实卡片数（失败绝不缓存，单页限时避免拖慢首次进入）"""
+        h = self._fetch(tail_url, timeout=12, retry=0, check_html=True)
         if not h:
             return 0
         m = _RE_LIST_AREA.search(h)
@@ -396,9 +398,22 @@ class Spider(Spider):
         pagecount = self._page_count(h)
         if pagecount < page:
             pagecount = page
-        # 有尾页：现抓末页零头；单页/空筛选：按首页真实卡数，零硬编码
+        # 有尾页：末页零头按 (分类,筛选,pagecount) 绑定缓存，同条件翻页仅 1 次请求秒开；
+        # pagecount 一变即重抓，翻到末页时以本页实抓数校正，实时性不打折
         if pagecount > 1:
-            tail_n = self._tail_count(self._build_list_url(tid, norm, pagecount))
+            cache = getattr(self, "_tail_cache", None)
+            if cache is None:
+                cache = self._tail_cache = {}
+            tkey = (tid, tuple(sorted(norm.items())), pagecount)
+            if page == pagecount:
+                tail_n = len(videos)
+                cache[tkey] = tail_n
+            elif tkey in cache:
+                tail_n = cache[tkey]
+            else:
+                tail_n = self._tail_count(self._build_list_url(tid, norm, pagecount))
+                if tail_n:
+                    cache[tkey] = tail_n
             total = (pagecount - 1) * 27 + tail_n
         else:
             total = len(videos)
@@ -435,29 +450,38 @@ class Spider(Spider):
         ix = txt.find("剧情介绍：")
         return txt[ix + 5:].strip() if ix >= 0 else txt
 
+    _SEO_MARKS = ("如果你正在犹豫", "不容错过的作品", "绝对不能错过", "赶紧冲",
+                  "<img", "☁。", ":D。", ":-)。", "由杰拉德", "由康博导演")
+
     def _extract_intro(self, html):
-        """取剧情介绍正文，剔除网站塞入的网友评论/广告块；无正文回退 meta"""
-        m = _RE_INTRO.search(html)
-        body = m.group(1) if m else ""
-        body = re.sub(r"<!--[\s\S]*?-->", "", body)
-        body = re.sub(r"<(script|style)[\s\S]*?</\1>", "", body, flags=re.I)
-        # 网站在剧情正文后塞入带 style 的网友评论/广告块，按首个评论起点截断
-        cut = len(body)
-        for cm in re.finditer(r'<p\b[^>]*style\s*=|<div\b[^>]*style\s*=[^>]*background|网友评论', body, re.I):
+        """取剧情介绍正文：剔除前置SEO营销段与后置网友评论/相关搜索块；无正文回退 meta"""
+        i = html.find('<div class="Synopsis-word"')
+        if i < 0:
+            return self._meta_intro(html)
+        j = html.find("相关搜索", i)
+        seg = html[i:j if j > i else i + 20000]
+        # 网站在正文后塞入带 style 的网友评论块，按首个评论起点截断
+        cut = len(seg)
+        for cm in re.finditer(
+                r'<p\b[^>]*style\s*=|<div\b[^>]*style\s*=[^>]*background|网友评论', seg, re.I):
             cut = cm.start()
             break
-        paras = re.findall(r"<p\b[^>]*>([\s\S]*?)</p>", body[:cut], re.I | re.S)
-        kept = []
-        for p in paras:
-            txt = self._clean(p)
-            if txt and "网友评论" not in txt and "相关搜索" not in txt:
-                kept.append(txt)
-        if kept:
-            return "\n".join(kept)
-        txt = self._clean(body[:cut])
-        if txt:
-            return txt
-        return self._meta_intro(html)
+        body = seg[:cut]
+        body = re.sub(r'^<div class="Synopsis-word"[^>]*>', "", body, flags=re.I)
+        body = re.sub(r"<!--[\s\S]*?-->", "", body)
+        body = re.sub(r"<(script|style)[\s\S]*?</\1>", "", body, flags=re.I)
+        # 首个 <p> 若为 SEO 推荐语（含配图/营销话术），整段剥离，其后才是真剧情
+        mp = re.match(r"\s*<p\b[^>]*>([\s\S]*?)</p>\s*(?:</?br\s*/?>\s*)*", body, re.I | re.S)
+        if mp and any(k in mp.group(1) for k in self._SEO_MARKS):
+            body = body[mp.end():]
+        body = re.sub(r"^\s*(?:</?br\s*/?>\s*)+", "", body, flags=re.I)
+        # 网站用大段 &nbsp; + 全角空格做段落缩进，还原为分段以贴合浏览器渲染
+        body = re.sub(r"(?:&nbsp;|\xa0|　| ){5,}", "\n", body)
+        body = re.sub(r"</?p\b[^>]*>|<br\s*/?>|</?br\s*/?>", "\n", body, flags=re.I)
+        body = _html.unescape(body)
+        lines = [re.sub(r"[ \t\r]+", " ", x).strip() for x in body.split("\n")]
+        txt = "\n".join(x for x in lines if x)
+        return txt or self._meta_intro(html)
 
     def detailContent(self, ids):
         if not ids:
