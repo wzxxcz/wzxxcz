@@ -200,8 +200,10 @@ class Spider(Spider):
     def _fetch(self, url, timeout=18, headers=None, retry=2, check_html=True):
         if not url:
             return ""
-        if url in self._html_cache:
-            return self._html_cache[url]
+        now = int(time.time())
+        hit = self._html_cache.get(url)
+        if hit and now - hit[0] < 60:
+            return hit[1]
         h = dict(self.headers)
         if headers:
             h.update(headers)
@@ -220,7 +222,7 @@ class Spider(Spider):
                     time.sleep(0.3)
                     continue
                 if len(text) > 2000:
-                    self._html_cache[url] = text
+                    self._html_cache[url] = (now, text)
                     if len(self._html_cache) > 60:
                         self._html_cache.clear()
                 return text
@@ -683,7 +685,7 @@ class Spider(Spider):
         url = self._fix_url(url)
         now = int(time.time())
         hit = self._master_cache.get(url)
-        if hit and now - hit[0] < 3600:
+        if hit and now - hit[0] < 600:
             return hit[1]
 
         text = ""
@@ -721,7 +723,7 @@ class Spider(Spider):
         play_page = id if id.startswith("http") else self._fix_url(id)
         now = int(time.time())
         hit = self._play_cache.get(play_page)
-        if hit and now - hit[0] < 600:
+        if hit and now - hit[0] < 180:
             return hit[1]
         h = self._fetch(play_page, check_html=True)
         api_url = self._extract_player_url(h)
