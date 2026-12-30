@@ -66,6 +66,21 @@ except ImportError:
                 pass
 
 HOST = "https://www.bzzdyy.com"
+# 站点发布页/备用地址池（按当前可用性轮换；探测为真实列表页，永久发布页 xiguadh.com
+# 目前只是公告导航页，会自动探测失败并跳过；若它以后恢复影片页会自动入选）
+MIRROR_URLS = [
+    "https://www.bzzdyy.com",   # 备用地址（当前主站）
+    "http://www.bzzdyy.com",
+    "http://www.xiguazx.cc",    # 备用地址2（当前 HTTPS 503、HTTP 200）
+    "https://www.xiguazx.cc",
+    "https://www.xiguadh.com",  # 永久发布页（公告导航页，探测非影片站自动跳过）
+    "http://www.xiguadh.com",
+]
+_SITE_HOSTS = {
+    "www.bzzdyy.com", "bzzdyy.com",
+    "www.xiguazx.cc", "xiguazx.cc",
+    "www.xiguadh.com", "xiguadh.com",
+}
 NAME = "西瓜影院"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
@@ -160,6 +175,23 @@ def _attr(tag, name):
     return _clean(_html.unescape(m.group(1))) if m else ""
 
 
+def _is_site_url(u):
+    try:
+        host = (urllib.parse.urlparse(str(u or "")).hostname or "").lower()
+        return host in _SITE_HOSTS
+    except Exception:
+        return False
+
+
+def _replace_origin(u, base):
+    try:
+        p = urllib.parse.urlparse(str(u or ""))
+        b = urllib.parse.urlparse(str(base or HOST))
+        return "%s://%s%s%s" % (b.scheme, b.netloc, p.path or "/", ("?" + p.query) if p.query else "")
+    except Exception:
+        return str(u or "")
+
+
 def _abs_url(u, base=None):
     u = str(u or "").strip().strip('"\'')
     u = _html.unescape(u).replace("\\/", "/")
@@ -221,6 +253,9 @@ class Spider(_BaseSpider):
         self._player_cache = {}
         self._home_cache = (0.0, None)
         self._home_warm_started = False
+        self._active_base = ""
+        self._mirror_checked_at = 0.0
+        self._mirror_bad = {}
         self._inited = True
 
     def init(self, extend=""):
@@ -314,45 +349,125 @@ class Spider(_BaseSpider):
             self._bzz_sess_obj = s
         return self._bzz_sess_obj
 
+    def _probe_mirror(self, base, timeout=3.5):
+        """快速探测一个镜像是否真的提供影片列表（公告页/404/503 会失败）。"""
+        try:
+            s = self._ensure()
+            url = base.rstrip("/") + "/index.php/vod/show/id/20.html"
+            r = s.get(url, headers={"User-Agent": UA, "Referer": base.rstrip("/") + "/"},
+                      timeout=timeout, verify=False, allow_redirects=True)
+            if r.status_code != 200:
+                return False
+            t = r.text or ""
+            return ("stui-vodlist__thumb" in t) and ("共检索到" in t or "stui-vodlist__box" in t)
+        except Exception:
+            return False
+
+    def _get_active_base(self):
+        """返回当前可用站点 base；首次/过期时按地址池现场快速探测，失败镜像 60s 内跳过。"""
+        try:
+            now = time.time()
+            if self._active_base and (now - self._mirror_checked_at) < 300:
+                return self._active_base
+            bad = getattr(self, "_mirror_bad", {})
+            for base in MIRROR_URLS:
+                if now - float(bad.get(base, 0) or 0) < 60:
+                    continue
+                if self._probe_mirror(base):
+                    self._active_base = base
+                    self._mirror_checked_at = now
+                    self.site_url = base
+                    self.log("mirror selected: %s" % base)
+                    return base
+            # 全部失败：尝试池中第一个（保持请求继续，下次再探测）
+            for base in MIRROR_URLS:
+                if now - float(bad.get(base, 0) or 0) >= 60:
+                    self._active_base = base
+                    self._mirror_checked_at = 0.0
+                    self.site_url = base
+                    return base
+            self._mirror_bad = {}
+            self._active_base = MIRROR_URLS[0]
+            self._mirror_checked_at = 0.0
+            self.site_url = MIRROR_URLS[0]
+            return self._active_base
+        except Exception:
+            return self._active_base or HOST
+
+    def _mark_mirror_bad(self, base):
+        try:
+            self._mirror_bad[base] = time.time()
+            if self._active_base == base:
+                self._active_base = ""
+                self._mirror_checked_at = 0.0
+        except Exception:
+            pass
+
     def _raw_get(self, url, timeout=20, tries=4, headers=None):
         url = _abs_url(url, self.site_url)
+        site_req = _is_site_url(url)
         for attempt in range(max(1, int(tries))):
+            base = ""
             try:
                 s = self._ensure()
                 h = {"User-Agent": UA}
                 if headers:
                     h.update(headers)
-                r = s.get(url, headers=h, timeout=timeout, verify=False, allow_redirects=True)
+                target = url
+                if site_req:
+                    base = self._get_active_base()
+                    target = _replace_origin(url, base)
+                    h.setdefault("Referer", base.rstrip("/") + "/")
+                r = s.get(target, headers=h, timeout=timeout, verify=False, allow_redirects=True)
                 if r.status_code == 200 and r.content:
+                    if site_req and base:
+                        self.site_url = base
                     return r
+                if site_req and base and r.status_code in (403, 429, 500, 502, 503, 504):
+                    self._mark_mirror_bad(base)
             except Exception as e:
+                if site_req and base:
+                    self._mark_mirror_bad(base)
                 if attempt >= 2:
                     self.log("_raw_get ERR(%d) %s: %s" % (attempt + 1, url[:100], e))
-            time.sleep(0.35 * (attempt + 1))
+            time.sleep(0.3 * (attempt + 1))
         return None
 
     def _get_html(self, url, tries=4, timeout=22, headers=None):
         url = _abs_url(url, self.site_url)
+        site_req = _is_site_url(url)
         for attempt in range(max(1, int(tries))):
+            base = ""
+            target = url
             try:
                 s = self._ensure()
                 h = {"Referer": self.site_url + "/"}
                 if headers:
                     h.update(headers)
-                r = s.get(url, headers=h, timeout=timeout, verify=False, allow_redirects=True)
+                if site_req:
+                    base = self._get_active_base()
+                    target = _replace_origin(url, base)
+                    h["Referer"] = base.rstrip("/") + "/"
+                r = s.get(target, headers=h, timeout=timeout, verify=False, allow_redirects=True)
                 text = r.text or ""
                 if r.status_code == 200 and text:
                     if "搜索时间间隔" in text or "请不要频繁操作" in text:
                         self.log("search flood-control, wait 3.3s retry")
                         time.sleep(3.3)
                         continue
+                    if site_req and base:
+                        self.site_url = base
                     return text
+                if site_req and base and r.status_code in (403, 429, 500, 502, 503, 504):
+                    self._mark_mirror_bad(base)
                 if r.status_code in (403, 429, 500, 502, 503, 504):
-                    time.sleep(0.45 * (attempt + 1))
+                    time.sleep(0.35 * (attempt + 1))
             except Exception as e:
+                if site_req and base:
+                    self._mark_mirror_bad(base)
                 if attempt >= 2:
-                    self.log("_get_html ERR(%d) %s: %s" % (attempt + 1, url[:120], e))
-                time.sleep(0.35 * (attempt + 1))
+                    self.log("_get_html ERR(%d) %s: %s" % (attempt + 1, target[:120], e))
+                time.sleep(0.3 * (attempt + 1))
         self.log("_get_html FAIL url=%s" % url[:160])
         return ""
 
