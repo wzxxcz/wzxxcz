@@ -17,6 +17,10 @@ import ssl as _ssl
 import html as _html
 import urllib.parse
 import urllib.request as _uq
+try:
+    import threading as _threading
+except ImportError:
+    _threading = None
 
 sys.path.append('..')
 
@@ -188,8 +192,12 @@ class Spider(Spider):
             "Referer": self.site_url + "/",
         }
         self.default_pic = DEFAULT_PIC
-        # 尾页零头按 (分类,筛选,总页数) 绑定缓存：保证翻页秒开，pagecount 一变即重抓
+        # 筛选秒开：按 (分类,筛选) 记 pagecount，按 (分类,筛选,pagecount) 记末页实抓零头
+        # pagecount 一变即自动失效重抓，总数始终精确；后台轻量预热不干扰前台
         self._tail_cache = {}
+        self._filter_pc = {}
+        self._warm_tids = set()
+        self._warm_lock = _threading.Lock() if _threading else None
         self.log("init: site=%s" % self.site_url)
 
     # ---------- 网络 ----------
@@ -357,14 +365,128 @@ class Spider(Spider):
                 pass
         return 1
 
+    def _fkey(self, tid, norm):
+        return (str(tid), tuple(sorted(norm.items())))
+
+    def _count_cards(self, html):
+        if not html:
+            return 0
+        m = _RE_LIST_AREA.search(html)
+        scope = m.group(1) if m else html[:60000]
+        return len(re.findall(r'<div class="ys-name6">', scope))
+
+    def _tail_url(self, tid, norm, pc):
+        segs = self._build_list_url(tid, norm, 1).split("/tspnbdshow/")[-1]
+        segs = segs.replace(".html", "").split("-")
+        segs[11] = str(pc)
+        return "%s/tspnbdshow/%s.html" % (self.site_url, "-".join(segs))
+
     def _tail_count(self, tail_url):
         """现抓尾页真实卡片数（失败绝不缓存，单页限时避免拖慢首次进入）"""
         h = self._fetch(tail_url, timeout=12, retry=0, check_html=True)
-        if not h:
-            return 0
-        m = _RE_LIST_AREA.search(h)
-        scope = m.group(1) if m else h[:60000]
-        return len(re.findall(r'<div class="ys-name6">', scope))
+        return self._count_cards(h)
+
+    def _fetch_pair(self, url, tail_url):
+        """当前页与尾页并发抓取，总耗时约等于单次请求"""
+        out = ["", ""]
+        def job(i, u):
+            try:
+                out[i] = self._fetch(u, timeout=10, retry=0)
+            except Exception:
+                pass
+        if not _threading:
+            job(0, url)
+            job(1, tail_url)
+            return out[0], out[1]
+        t1 = _threading.Thread(target=job, args=(0, url))
+        t2 = _threading.Thread(target=job, args=(1, tail_url))
+        t1.daemon = True
+        t2.daemon = True
+        t1.start()
+        t2.start()
+        t1.join(10)
+        t2.join(10)
+        return out[0], out[1]
+
+    def _warm_one(self, tid, norm):
+        """后台预热单个筛选组合的 pagecount 与末页零头（独立通道，不干扰前台）"""
+        k = self._fkey(tid, norm)
+        if k in self._filter_pc or tid == "105" or norm.get("class") == "105":
+            return
+        try:
+            h = self._fetch(self._build_list_url(tid, norm, 1), timeout=8, retry=0)
+            pc = self._page_count(h)
+            if not h or pc < 1:
+                return
+            if self._warm_lock:
+                with self._warm_lock:
+                    self._filter_pc[k] = pc
+            else:
+                self._filter_pc[k] = pc
+            if pc > 1:
+                th = self._fetch(self._tail_url(tid, norm, pc), timeout=8, retry=0)
+                tn = self._count_cards(th)
+                if tn:
+                    tkey = (k[0], k[1], pc)
+                    if self._warm_lock:
+                        with self._warm_lock:
+                            self._tail_cache[tkey] = tn
+                    else:
+                        self._tail_cache[tkey] = tn
+        except Exception:
+            pass
+
+    def _warm_batch(self, tasks):
+        for tid, norm in tasks:
+            try:
+                self._warm_one(tid, norm)
+                time.sleep(0.15)
+            except Exception:
+                pass
+
+    def _schedule_warm(self, tid, norm):
+        """轻量预热：首次进分类预热各筛选组前2项；点选后预热同组相邻项"""
+        if not _threading:
+            return
+        tid = str(tid)
+        groups = FILTERS.get(tid, [])
+        tasks = []
+        if tid not in self._warm_tids:
+            self._warm_tids.add(tid)
+            tasks.append((tid, {}))
+            for g in groups:
+                opts = [x.get("v", "") for x in g.get("value", []) if x.get("v", "")]
+                for v in opts[:2]:
+                    tasks.append((tid, {g["key"]: v}))
+        for key, val in norm.items():
+            for g in groups:
+                if g.get("key") != key:
+                    continue
+                opts = [x.get("v", "") for x in g.get("value", []) if x.get("v", "")]
+                picks = opts[:3]
+                if val in opts:
+                    idx = opts.index(val)
+                    picks = opts[max(0, idx - 1): idx + 3]
+                for v in picks:
+                    if v != val:
+                        ext = dict(norm)
+                        ext[key] = v
+                        tasks.append((tid, ext))
+                break
+        uniq = []
+        seen = set()
+        for t in tasks:
+            k = self._fkey(t[0], t[1])
+            if k in seen or k in self._filter_pc:
+                continue
+            seen.add(k)
+            uniq.append(t)
+            if len(uniq) >= 10:
+                break
+        if uniq:
+            th = _threading.Thread(target=self._warm_batch, args=(uniq,))
+            th.daemon = True
+            th.start()
 
     # ---------- 生命周期 ----------
     def homeContent(self, filter=False):
@@ -393,7 +515,21 @@ class Spider(Spider):
 
         url = self._build_list_url(tid, norm, page)
         self.log("category: %s" % url)
-        h = self._fetch(url)
+        cache = getattr(self, "_tail_cache", None)
+        if cache is None:
+            cache = self._tail_cache = {}
+        pcmap = getattr(self, "_filter_pc", None)
+        if pcmap is None:
+            pcmap = self._filter_pc = {}
+        k = self._fkey(tid, norm)
+        pc_hint = pcmap.get(k)
+        tkey_hint = (k[0], k[1], pc_hint) if pc_hint else None
+        pre_tail = ""
+        # 已预热过页数且末页零头未就绪：当前页与尾页并发抓，一轮返回，切换筛选不转圈
+        if page == 1 and pc_hint and pc_hint > 1 and tkey_hint not in cache:
+            h, pre_tail = self._fetch_pair(url, self._tail_url(tid, norm, pc_hint))
+        else:
+            h = self._fetch(url)
         videos = self._extract_videos(h)
         pagecount = self._page_count(h)
         if pagecount < page:
@@ -401,22 +537,28 @@ class Spider(Spider):
         # 有尾页：末页零头按 (分类,筛选,pagecount) 绑定缓存，同条件翻页仅 1 次请求秒开；
         # pagecount 一变即重抓，翻到末页时以本页实抓数校正，实时性不打折
         if pagecount > 1:
-            cache = getattr(self, "_tail_cache", None)
-            if cache is None:
-                cache = self._tail_cache = {}
-            tkey = (tid, tuple(sorted(norm.items())), pagecount)
+            tkey = (k[0], k[1], pagecount)
             if page == pagecount:
                 tail_n = len(videos)
                 cache[tkey] = tail_n
             elif tkey in cache:
                 tail_n = cache[tkey]
+            elif pre_tail and pc_hint == pagecount:
+                tail_n = self._count_cards(pre_tail)
+                if tail_n:
+                    cache[tkey] = tail_n
+                else:
+                    tail_n = self._tail_count(self._tail_url(tid, norm, pagecount))
             else:
-                tail_n = self._tail_count(self._build_list_url(tid, norm, pagecount))
+                tail_n = self._tail_count(self._tail_url(tid, norm, pagecount))
                 if tail_n:
                     cache[tkey] = tail_n
             total = (pagecount - 1) * 27 + tail_n
+            pcmap[k] = pagecount
         else:
             total = len(videos)
+            pcmap[k] = 1
+        self._schedule_warm(tid, norm)
         return {
             "list": videos,
             "page": page,
