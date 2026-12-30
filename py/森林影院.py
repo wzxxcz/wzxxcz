@@ -608,9 +608,10 @@ class Spider(Spider):
                 label = self._clean(ml.group(1)).strip()
                 val = ml.group(2)
                 if label == "主演":
-                    actor = ", ".join(self._clean(x) for x in _RE_A_TXT.findall(val) if self._clean(x))
+                    # 网站演员以 &nbsp; 空格分隔, 导演可为纯文本(如「未知」), 均按渲染文本原样
+                    actor = self._clean(val)
                 elif label == "导演":
-                    director = ", ".join(self._clean(x) for x in _RE_A_TXT.findall(val) if self._clean(x))
+                    director = self._clean(val)
                 elif label == "类型":
                     typ = self._clean(re.split(r'<span class="split-line"', val)[0])
                 elif label == "地区":
