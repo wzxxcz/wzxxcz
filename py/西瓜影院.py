@@ -219,6 +219,8 @@ class Spider(_BaseSpider):
         self._bzz_sess_obj = None
         self._player_cfg_cache = (0.0, None)
         self._player_cache = {}
+        self._home_cache = (0.0, None)
+        self._home_warm_started = False
         self._inited = True
 
     def init(self, extend=""):
@@ -436,22 +438,60 @@ class Spider(_BaseSpider):
 
     # ===================== 契约: 首页 =====================
     def homeContent(self, filter=False):
+        """首屏分类/筛选：纯本地静态数据，零网络、零 requests 导入，毫秒返回。
+        壳子会把 homeContent+homeVideoContent 一起等首屏，任何同步网络都会拖空分类栏。"""
         try:
-            self._ensure()
             classes = [{"type_id": tid, "type_name": name} for tid, name in CLASSES]
-            filters = json.loads(json.dumps(_STATIC_FILTERS, ensure_ascii=False))
+            filters = {}
+            for tid, groups in _STATIC_FILTERS.items():
+                filters[tid] = [
+                    {"key": g["key"], "name": g["name"],
+                     "value": [{"n": x["n"], "v": x["v"]} for x in g["value"]]}
+                    for g in groups
+                ]
             return {"class": classes, "filters": filters}
         except Exception as e:
             self.log("homeContent ERR:", e)
-            return {"class": [], "filters": {}}
+            try:
+                return {"class": [{"type_id": tid, "type_name": name} for tid, name in CLASSES], "filters": {}}
+            except Exception:
+                return {"class": [], "filters": {}}
+
+    def _warm_home_cards(self):
+        """后台预热首页卡片；子线程在部分壳子 fetch 非线程安全，失败静默无妨，不影响分类。"""
+        try:
+            html = self._get_html(self.site_url + "/", tries=2, timeout=8)
+            if html:
+                cards = self._parse_cards(html)
+                if cards:
+                    self._home_cache = (time.time(), cards)
+                    self.log("homeVideo warm cards=%d" % len(cards))
+        except Exception as e:
+            self.log("homeVideo warm ERR:", e)
 
     def homeVideoContent(self):
+        """首屏推荐：命中缓存秒回；未命中只起后台预热并立刻返回空 list，绝不阻塞分类栏。"""
         try:
-            self._ensure()
-            html = self._get_html(self.site_url + "/", tries=4, timeout=22)
-            cards = self._parse_cards(html)
-            self.log("homeVideo cards=%d" % len(cards))
-            return {"list": cards}
+            now = time.time()
+            hc = getattr(self, "_home_cache", (0.0, None))
+            if hc[1]:
+                # 过期也先用旧数据秒回，过期时后台刷新一次
+                if now - hc[0] >= 60 and not getattr(self, "_home_warm_started", False):
+                    self._home_warm_started = True
+                    try:
+                        import threading
+                        threading.Thread(target=self._warm_home_cards, daemon=True).start()
+                    except Exception:
+                        self._home_warm_started = False
+                return {"list": hc[1]}
+            if not getattr(self, "_home_warm_started", False):
+                self._home_warm_started = True
+                try:
+                    import threading
+                    threading.Thread(target=self._warm_home_cards, daemon=True).start()
+                except Exception:
+                    self._home_warm_started = False
+            return {"list": []}
         except Exception as e:
             self.log("homeVideoContent ERR:", e)
             return {"list": []}
@@ -500,34 +540,20 @@ class Spider(_BaseSpider):
                 by = ""
 
             url = self._category_url(use_tid, by, page)
-            html = self._get_html(url, tries=4, timeout=22)
+            html = self._get_html(url, tries=2, timeout=6)
             if not html:
                 self.log("category EMPTY tid=%s page=%s url=%s" % (use_tid, page, url[:150]))
                 return {"list": [], "page": page, "pagecount": 1, "limit": _SHOW_LIMIT, "total": 0}
 
             cards = self._parse_cards(html)
+            # 列表页头“共检索到N条结果”是站点当前页实时显示值；直接透出，只发 1 个请求，
+            # 避免再抓深页末页（实测 show/id/20/page/2334.html 单页 11s）拖垮壳子分类超时。
             total = self._parse_total(html)
             pagecount = self._parse_pagecount(html)
             if total is None:
                 total = len(cards) if page == 1 else 0
             if pagecount is None or pagecount < 1:
                 pagecount = max(1, (int(total) + _SHOW_LIMIT - 1) // _SHOW_LIMIT) if total else 1
-            # 站点列表页头“共检索到N条结果”偶有缓存滞后（观察：id/45 首页9963，实际末页已9964）。
-            # 以页头总页数 + 末页实际卡片数精算真实总数，保证 default 与 by/time、by/hits 口径统一且实时。
-            if int(pagecount) > 1:
-                try:
-                    last_html = self._get_html(self._category_url(use_tid, by, int(pagecount)), tries=3, timeout=20)
-                    if last_html:
-                        last_cards = self._parse_cards(last_html)
-                        calc_total = (int(pagecount) - 1) * _SHOW_LIMIT + len(last_cards)
-                        if calc_total >= 0:
-                            total = calc_total
-                            last_label = self._parse_total(last_html)
-                            if last_label is not None and int(last_label) != int(calc_total):
-                                self.log("category total label=%s calc=%s tid=%s by=%s pagecount=%s lastcards=%d" % (
-                                    last_label, calc_total, use_tid, by or "-", pagecount, len(last_cards)))
-                except Exception as e:
-                    self.log("category last-page total ERR:", e)
             self.log("category tid=%s by=%s page=%s cards=%d total=%s pagecount=%s url=%s" % (
                 use_tid, by or "-", page, len(cards), total, pagecount, url[:150]))
             return {
@@ -570,7 +596,7 @@ class Spider(_BaseSpider):
             total = len(cards)
             if pagecount > 1:
                 try:
-                    last_html = self._get_html(self._search_url(kw, pagecount), tries=3, timeout=20)
+                    last_html = self._get_html(self._search_url(kw, pagecount), tries=1, timeout=8)
                     last_cards = self._parse_cards(last_html) if last_html else []
                     total = (pagecount - 1) * _SEARCH_LIMIT + len(last_cards)
                 except Exception as e:
