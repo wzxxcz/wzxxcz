@@ -344,6 +344,9 @@ class Spider(Spider):
         if not html:
             return videos
         if list_only:
+            # 深页回退成详情页时含播放线路区 zk-plw, 其 12 张推荐卡非分类列表, 严禁混入
+            if 'class="zk-plw"' in html:
+                return videos
             m = _RE_LIST_SCOPE.search(html)
             if not m:
                 return videos
