@@ -4,19 +4,19 @@
     "logo": "./logo.php",
     "lives": [
         {
-            "name": "央卫港台",
+            "name": "裤佬IPTV直播",
             "type": 0,
             "ua": "okhttp/5.3.2",
-            "url": "https://ds65.tv1288.xyz"
+            "url": "https://gh-proxy.org/https://raw.githubusercontent.com/pyapk/1/refs/heads/main/zby"
         },
         {
-            "name": "央卫港台1",
+            "name": "央卫港台",
             "type": 0,
             "ua": "okhttp/5.3.2",
             "url": "http://tv.305362.xyz/tg/live/27f2.txt"
         },
         {
-            "name": "央卫港台2",
+            "name": "央卫港台1",
             "type": 0,
             "ua": "okhttp/5.3.2",
             "url": "http://wangziduoqing.cn/yuan/zb.txt"
@@ -44,12 +44,6 @@
             "type": 0,
             "ua": "okhttp/5.3.2",
             "url": "https://eastscreen.tv/iptvlist.php?token=N1pcBwAGHwkCAx8OTFhABgEFAA"
-        },
-        {
-            "name": "裤佬IPTV直播",
-            "type": 0,
-            "ua": "okhttp/5.3.2",
-            "url": "https://gh-proxy.org/https://raw.githubusercontent.com/pyapk/1/refs/heads/main/zby"
         },
         {
             "name": "裤佬IPTV体育直播",
