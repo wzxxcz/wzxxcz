@@ -5,8 +5,9 @@
   - MacCMS stui lg9_hl048 模板: /sort/{tid}[-{pg}].html 分类
     /choice/{area/}{class/}id/{tid}[/page/{pg}][/year/{y}].html 字母序无关段筛选
     /yingshi/z{id}.html 详情 /vodview/z{id}/{sid}/{nid}.html 播放 /scan.html?wd= 搜索
-  - 按类型筛选是子 tid 切换, 按剧情/地区/年份是 /choice/ 独立段
-  - 实时分页 <span class="num">cur/pagecount</span> + 现抓尾页零头, 全链路零缓存零快照
+  - 按类型是子 tid 切换; 按剧情/地区/年份/语言/字母是 /choice/ 独立段
+  - 排序栏逐字现抓: /choice/by/time|hits|score/id/{tid}.html (按时间/按人气/按评分)
+  - 实时分页 <span class="num">cur/pagecount</span> + 现抓每页卡数与尾页零头, 全链路零缓存零快照
   - var player_aaaa 明文 url; 单 variant master 原链直出(与网站 hls.js 同构),
     多 variant 按 BANDWIDTH 降序实拉验单层清单, AES-128 enc.key 可达即通
   - 简介添加指定前缀, 取 detail-content 完整版 > detail-sketch 截断版
@@ -113,6 +114,20 @@ FILTERS_RAW = {
     ],
 }
 
+# 网站筛选行第5/6行(逐字抄自各分类筛选面板) + 排序栏三个选项
+_LANG_OPTS = {
+    "1": ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "法语", "德语", "其它"],
+    "2": ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
+    "3": ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
+    "4": ["国语", "英语", "粤语", "闽南语", "韩语", "日语", "其它"],
+    "24": [],
+}
+_LETTER_OPTS = (["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
+                 "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+                 "0-9"])
+# 排序栏无「全部」, 逐字抄网站 nav: /choice/by/time|hits|score/id/{tid}.html
+_SORT_OPTS = [["按时间", "time"], ["按人气", "hits"], ["按评分", "score"]]
+
 # 成人/伦理三层剔除: 成人词黑名单 + 强白名单防误杀 + 成人子tid拦截
 _ADULT_TIDS = set(["787160950"])
 _ADULT_WORDS = (
@@ -130,7 +145,13 @@ def _build_filters():
     out = {}
     for tid, rows in FILTERS_RAW.items():
         groups = []
-        for key, label, opts in rows:
+        all_rows = list(rows)
+        all_rows.append(("lang", "按语言", [["全部", ""]] +
+                         [[x, x] for x in _LANG_OPTS.get(tid, [])]))
+        all_rows.append(("letter", "按字母", [["全部", ""]] +
+                         [[x, x] for x in _LETTER_OPTS]))
+        all_rows.append(("by", "排序", _SORT_OPTS))
+        for key, label, opts in all_rows:
             vals = []
             for n, v in opts:
                 if v in _ADULT_TIDS:
@@ -162,6 +183,9 @@ _RE_LAST = re.compile(r'href="([^"]+)">尾页</a>', re.I)
 _RE_SCREEN_ROW = re.compile(
     r'<ul class="stui-screen__list[^"]*">([\s\S]*?)</ul>', re.I)
 _RE_SCREEN_LABEL = re.compile(r'<span class="text-muted">([^<]+)</span>', re.I)
+_RE_SORT_NAV = re.compile(
+    r'<!--\s*排序\s*-->([\s\S]*?)<!--\s*end\s*排序\s*-->', re.I)
+_RE_NAV_LINK = re.compile(r'<a[^>]*href="([^"]+)"[^>]*>([^<]+)</a>', re.I)
 _RE_PLAYER_AAAA = re.compile(r'var\s+player_aaaa\s*=\s*(\{)', re.I)
 
 # 详情
@@ -326,8 +350,10 @@ class Spider(Spider):
         if not isinstance(extend, dict):
             extend = {}
         valid = {}
-        for row in FILTERS.get(tid, []):
-            valid[row["key"]] = set(x["v"] for x in row["value"] if x.get("v"))
+        # 静态打底 ∪ 现抓实时面板: 网站新增选项即时生效, 异常回退页不会误删合法选项
+        for row in FILTERS.get(tid, []) + self._filters_live.get(tid, []):
+            valid.setdefault(row["key"], set()).update(
+                x["v"] for x in row["value"] if x.get("v"))
         out = {}
         for k, v in extend.items():
             if k not in valid or v is None:
@@ -342,11 +368,11 @@ class Spider(Spider):
             out[k] = v
         return out
 
-    # -------- 筛选面板: 首屏快照打底, 分类页现抓同步 --------
+    # -------- 筛选面板: 首屏快照打底, 分类页现抓同步(6行筛选 + 排序栏) --------
     def _parse_filters_html(self, html, tid):
         rows = _RE_SCREEN_ROW.findall(html or "")
-        key_map = {"按类型": "type", "按剧情": "class",
-                   "按地区": "area", "按年份": "year"}
+        key_map = {"按类型": "type", "按剧情": "class", "按地区": "area",
+                   "按年份": "year", "按语言": "lang", "按字母": "letter"}
         groups = []
         for body in rows:
             ml = _RE_SCREEN_LABEL.search(body)
@@ -357,13 +383,15 @@ class Spider(Spider):
             if not key:
                 continue
             vals = [{"n": "全部", "v": ""}]
-            for u, n in re.findall(r'<a[^>]*href="([^"]+)"[^>]*>([^<]+)</a>', body):
+            for u, n in _RE_NAV_LINK.findall(body):
                 u = urllib.parse.unquote(u)
                 n = self._clean(n).strip()
+                if n == "全部":
+                    continue
                 if key == "type":
-                    m = re.search(r"/choice/id/(\d+)\.html", u)
-                elif key == "year":
-                    m = re.search(r"/year/([^/.]+)", u)
+                    m = re.search(r"/choice/id/(\d+)\.html", u) or re.search(r"/sort/(\d+)", u)
+                elif key in ("year", "lang", "letter"):
+                    m = re.search(r"/%s/([^/.]+)" % key, u)
                 else:
                     m = re.search(r"/choice/%s/([^/]+)/" % key, u)
                 if not m:
@@ -373,7 +401,20 @@ class Spider(Spider):
                     continue
                 vals.append({"n": n, "v": v})
             groups.append({"key": key, "name": label, "value": vals})
-        if groups:
+
+        # 排序栏(按时间/按人气/按评分) 逐字现抓, 与网站 nav 同步
+        ms = _RE_SORT_NAV.search(html or "")
+        if ms:
+            svals = []
+            for u, n in _RE_NAV_LINK.findall(ms.group(1)):
+                mb = re.search(r"/by/([^/]+)/", urllib.parse.unquote(u))
+                if mb:
+                    svals.append({"n": self._clean(n).strip(), "v": mb.group(1)})
+            if svals:
+                groups.append({"key": "by", "name": "排序", "value": svals})
+        # 仅在完整面板(6行筛选 + 排序栏)时刷新实时快照, 避免异常页污染
+        keys = set(g["key"] for g in groups)
+        if {"type", "class", "area", "year", "lang", "letter", "by"} <= keys:
             self._filters_live[tid] = groups
         return groups
 
@@ -467,17 +508,30 @@ class Spider(Spider):
         return "%s/sort/%s.html" % (self.site_url, tid)
 
     def _build_choice_url(self, eff_tid, ext, pg):
+        # 严格按网站生成的段序: area/by/class/id/lang/letter/page/year
         segs = []
         if ext.get("area"):
             segs.append("area/" + urllib.parse.quote(ext["area"], safe=""))
+        if ext.get("by"):
+            segs.append("by/" + urllib.parse.quote(ext["by"], safe=""))
         if ext.get("class"):
             segs.append("class/" + urllib.parse.quote(ext["class"], safe=""))
         segs.append("id/" + str(eff_tid))
+        if ext.get("lang"):
+            segs.append("lang/" + urllib.parse.quote(ext["lang"], safe=""))
+        if ext.get("letter"):
+            segs.append("letter/" + urllib.parse.quote(ext["letter"], safe=""))
         if pg and pg > 1:
             segs.append("page/%d" % pg)
         if ext.get("year"):
             segs.append("year/" + urllib.parse.quote(ext["year"], safe=""))
         return "%s/choice/%s.html" % (self.site_url, "/".join(segs))
+
+    def _raw_card_count(self, html):
+        m = _RE_LIST_SCOPE.search(html or "")
+        if not m:
+            return 0
+        return len(re.findall(r'<li\s+class="col-md-5', m.group(1), re.I))
 
     # -------- 生命周期 --------
     def homeContent(self, filter=False):
@@ -509,12 +563,12 @@ class Spider(Spider):
         videos = self._parse_cards(html)
         pagecount = self._page_info(html)
         last_url = self._last_url(html)
-        cap = PAGE_CAP
+        cap = self._raw_card_count(html) or PAGE_CAP
         if last_url and page != pagecount:
             last_html = self._fetch(last_url)
-            tail_n = len(self._parse_cards(last_html))
+            tail_n = self._raw_card_count(last_html) or len(self._parse_cards(last_html))
         else:
-            tail_n = len(videos)
+            tail_n = cap
         total = (pagecount - 1) * cap + tail_n
         return {
             "list": videos, "page": page, "pagecount": max(1, pagecount),
