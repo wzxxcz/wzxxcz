@@ -8,8 +8,8 @@
   - 分类页：/vodtype/{tid}.html；统一筛选/列表页：/vodshow/{tid}-{area}-{by}-{genre}------{page}---{year}.html
     （12 段 MacCMS 槽位；by=year 最新 / hits 最热 / score 评分，page 在槽位 8，year 在槽位 11）。
     24 卡/页；页头 .page_tip「共 N 条 · cur/M 页」，total/pagecount 全部现场读取，零硬编码、零缓存。
-  - 筛选：class=站点 /vodtype 子类 chips（按原序；伦理片 25 剔除）；genre=/vodshow 类型；
-    area=/vodshow 地区；year=/vodshow 年份；order=最新/最热/评分；未选择 order 默认 year。
+  - 筛选：严格对齐 /vodtype/{tid}.html 分类页筛选区，仅「分类=子类 chips（原序；伦理片 25 剔除）」+
+    「排序=最新/最热/评分（year/hits/score）」；网站分类页无类型/地区/年份面板，不外露这些维度。
   - 搜索：/vodsearch/-------------.html?wd=关键词；第2页起 /vodsearch/{wd}----------{page}---.html；
     20 条/页，.search-item 结构；page_tip 同样现场读取。
   - 详情：/voddetail/{vid}.html；h1 片名、.detail-hero .cover img 封面、.score-lg 评分、
@@ -149,33 +149,15 @@ _ORDER_VALS = {"year", "hits", "score"}
 
 
 def _build_filters():
+    """严格对齐 /vodtype/{tid}.html 分类页筛选区：只有「分类 chips（全部+子类，剔除伦理片25）」+「排序 最新/最热/评分」。
+    网站分类页没有 类型/地区/年份 面板，故 filter 中不暴露这些维度，避免与网站筛选不一致。"""
     out = {}
     for tid in _TOP_IDS:
-        groups = []
-        if _SUBS.get(tid):
-            groups.append({
-                "key": "class", "name": "分类",
-                "value": [{"n": "全部", "v": ""}] +
-                         [{"n": nm, "v": v} for nm, v in _SUBS[tid]],
-            })
-        if _GENRES.get(tid):
-            groups.append({
-                "key": "genre", "name": "类型",
-                "value": [{"n": "全部", "v": ""}] +
-                         [{"n": x, "v": x} for x in _GENRES[tid]],
-            })
-        if _AREAS.get(tid):
-            groups.append({
-                "key": "area", "name": "地区",
-                "value": [{"n": "全部", "v": ""}] +
-                         [{"n": x, "v": x} for x in _AREAS[tid]],
-            })
-        if _YEARS.get(tid):
-            groups.append({
-                "key": "year", "name": "年份",
-                "value": [{"n": "全部", "v": ""}] +
-                         [{"n": x, "v": x} for x in _YEARS[tid]],
-            })
+        groups = [{
+            "key": "class", "name": "分类",
+            "value": [{"n": "全部", "v": ""}] +
+                     [{"n": nm, "v": v} for nm, v in _SUBS.get(tid, [])],
+        }]
         groups.append({
             "key": "order", "name": "排序",
             "value": [{"n": nm, "v": v} for nm, v in _ORDER_NAMES],
@@ -687,12 +669,19 @@ class Spider(_BaseSpider):
             area = ""
         if year not in set(_YEARS.get(base_tid, [])):
             year = ""
-        if order not in _ORDER_VALS:
+        explicit_order = order in _ORDER_VALS
+        if not explicit_order:
             order = 'year'
         try:
             pg = max(1, int(page or 1))
         except Exception:
             pg = 1
+        # 网站分类页默认入口是 /vodtype/{tid}.html（分页 /vodtype/{tid}-{page}.html）；
+        # 只有显式选择排序或带旧版附加筛选时才走 /vodshow/... 排序页，完全对齐站点真实 URL。
+        if not explicit_order and not genre and not area and not year:
+            if pg <= 1:
+                return "%s/vodtype/%s.html" % (self.site_url, use_tid)
+            return "%s/vodtype/%s-%d.html" % (self.site_url, use_tid, pg)
         parts = [
             use_tid, area, order, genre, '', '', '', '',
             str(pg) if pg > 1 else '', '', '', year,
