@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-1234影视 m.aotanajeans.com | TVBox Python 爬虫 
+1234影视 m.aotanajeans.com | TVBox Python 爬虫
 关键:
   - MACCMS V10 移动端模板: /html/{tid}.html 分类, /htmlshow/{tid}-----------.html 筛选
     /htmlsearch/...-------------.html 搜索与条件跳转, /vod/{id}.html 详情
@@ -140,9 +140,17 @@ _RE_REMARKS_SPAN = re.compile(
     r'<(?:span|em|b|i|strong)[^>]*>\s*(HD中字|HD国语|HD|TC中字|全\d+集|完结|已完结|更新至[^<\s]{1,20})\s*</',
     re.I)
 _RE_SHOW_LINK = re.compile(
-    r'<a[^>]*href=["\']([^"\']*/(?:htmlshow|htmlsearch)/[^"\']+\.html)["\'][^>]*>([\s\S]*?)</a>',
+    r'<a[^>]*href=["\']([^"\']*/htmlshow/[^"\']+\.html)["\'][^>]*>([\s\S]*?)</a>',
     re.I)
-_RE_SHOW_PATH = re.compile(r'/(htmlshow|htmlsearch)/([^\s"\']+\.html)', re.I)
+_RE_SHOW_PATH = re.compile(r'/htmlshow/([^\s"\']+\.html)', re.I)
+_RE_FILTER_START = re.compile(
+    r'(?:按)?(?:类型|剧情|地区|年份|语言|字母|排序|时间|人气|评分|分类|状态)\s*[：:]')
+_RE_FILTER_LABEL = re.compile(
+    r'(?:按)?(类型|地区|年份|排序|字母|语言|剧情|分类|状态)\s*[：:]')
+_RE_FILTER_END = re.compile(
+    r'<ul\b|<div[^>]*class=["\'][^"\']*(?:list|vodlist|paging|page|hot|recommend)',
+    re.I)
+_SORT_WORDS = ("按时间", "按人气", "按评分")
 _RE_PAGE_HREF = re.compile(r'href=["\']([^"\']+)["\'][^>]*>([\s\S]*?)</a>', re.I)
 _RE_PAGE_NUM = re.compile(r'共\s*(\d+)\s*页|/(\d+)\s*页|总页数[：:]\s*(\d+)')
 _RE_TOTAL_NUM = re.compile(r'共\s*(\d+)\s*(?:条|部|个|部影片|个结果)|找到\s*(\d+)\s*个')
@@ -426,10 +434,38 @@ class Spider(Spider):
         m = _RE_SHOW_PATH.search(path)
         if not m:
             return None
-        raw = m.group(2)
+        raw = m.group(1)
         if raw.endswith(".html"):
             raw = raw[:-5]
-        return m.group(1), raw.split("-")
+        return "htmlshow", raw.split("-")
+
+    def _filter_zone(self, html):
+        # 只取筛选面板片段, 排除正文演员/导演/热播榜/分页中的同类链接
+        ms = _RE_FILTER_START.search(html)
+        if ms is None:
+            return html
+        start = max(0, ms.start() - 220)
+        tail = html[ms.start():]
+        me = _RE_FILTER_END.search(tail)
+        end = ms.start() + me.start() if me else min(len(html), ms.start() + 30000)
+        return html[start:end]
+
+    def _norm_segs(self, segs, target):
+        # 站点 "0-9" 等含连字符的段值会被 split 多切一段, 按数字对合并回原段
+        if len(segs) <= target:
+            return segs
+        merged = []
+        i = 0
+        while i < len(segs):
+            cur = segs[i]
+            while (i + 1 < len(segs) and len(merged) < target - 1
+                   and re.fullmatch(r"\d+", cur)
+                   and re.fullmatch(r"\d+", segs[i + 1])):
+                i += 1
+                cur = cur + "-" + segs[i]
+            merged.append(cur)
+            i += 1
+        return merged
 
     def _seg_key(self, segs, base_segs):
         diffs = []
@@ -454,63 +490,52 @@ class Spider(Spider):
         return "筛选%d" % (idx + 1)
 
     def _parse_filters_html(self, html, tid):
+        zone = self._filter_zone(html)
         base = self._show_base(tid)
         kind, base_segs = self._show_segments(base)
         rows = {}
         row_order = []
         defaults = {}
-        for m in _RE_SHOW_LINK.finditer(html):
+        sort_default = ""
+        for m in _RE_SHOW_LINK.finditer(zone):
             href = m.group(1).replace("&amp;", "&")
             label = self._clean(m.group(2))
-            # 分页/翻页链接不是筛选条件: 文本与段数双重排除
-            if (label in _PAGE_TEXT_SKIP or re.fullmatch(r"\d+", label)
+            if (label in _PAGE_TEXT_SKIP or label.startswith("全部")
                     or re.search(r"(?:上一页|下一页|尾页|末页)", label)):
                 continue
             k, segs = self._show_segments(href)
-            if k == "htmlshow":
-                if segs is None or len(segs) != len(base_segs):
-                    continue
-            elif k == "htmlsearch":
-                if segs is None or len(segs) != 14:
-                    continue
-            else:
+            if k != "htmlshow" or segs is None:
                 continue
-            if k == "htmlsearch":
-                # 搜索筛选(14 段)保留完整相对链接, 单独归一行
-                diff = self._seg_key(segs, [""] * len(segs))
-                if not diff:
-                    continue
-                idx = diff[0][0]
-                if idx not in rows:
-                    rows[idx] = {"label": "", "items": [], "urls": []}
-                    row_order.append(idx)
-                val = diff[0][1]
-                if val and val not in rows[idx]["urls"]:
-                    rows[idx]["urls"].append(val)
-                    rows[idx]["items"].append({"n": label or val, "v": href})
+            segs = self._norm_segs(segs, len(base_segs))
+            if len(segs) != len(base_segs):
                 continue
             diff = self._seg_key(segs, base_segs)
             if not diff:
-                label = self._clean(m.group(2))
-                if label and label not in ("全部", "全部地区", "全部年份", "全部类型"):
-                    prefix = html[max(0, m.start() - 260):m.start()]
-                    mlab = re.findall(r'(类型|地区|年份|排序|字母|语言|剧情|分类|状态)\s*[：:]', prefix)
+                if label in _SORT_WORDS:
+                    sort_default = label
+                elif label and label not in ("全部", "全部地区", "全部年份", "全部类型"):
+                    prefix = zone[max(0, m.start() - 260):m.start()]
+                    mlab = _RE_FILTER_LABEL.findall(prefix)
                     defaults[mlab[-1] if mlab else ""] = label
                 continue
-            if len(diff) != 1:
+            # 纯数字页码排除; 4 位年份是网站真实筛选选项, 必须保留
+            if re.fullmatch(r"\d+", label) and not re.fullmatch(r"(?:19|20)\d{2}", label):
                 continue
             idx, val = diff[0]
-            label = self._clean(m.group(2))
+            if any(sw in label for sw in _SORT_WORDS):
+                idx = 900
             if idx not in rows:
                 rows[idx] = {"label": "", "items": [], "urls": []}
                 row_order.append(idx)
             if not rows[idx]["items"]:
                 rows[idx]["items"].append({"n": "全部", "v": ""})
                 rows[idx]["urls"].append("")
-                prefix = html[max(0, m.start() - 260):m.start()]
-                mlab = re.findall(r'(类型|地区|年份|排序|字母|语言|剧情|分类|状态)\s*[：:]', prefix)
+                prefix = zone[max(0, m.start() - 260):m.start()]
+                mlab = _RE_FILTER_LABEL.findall(prefix)
                 if mlab:
                     rows[idx]["label"] = mlab[-1]
+                elif idx == 900:
+                    rows[idx]["label"] = "排序"
             if val and val not in rows[idx]["urls"]:
                 rows[idx]["urls"].append(val)
                 rows[idx]["items"].append({"n": label or val, "v": href})
@@ -525,6 +550,8 @@ class Spider(Spider):
             if len(r["items"]) > 1:
                 lab = r["label"]
                 dlab = defaults.get(lab)
+                if idx == 900 and sort_default:
+                    dlab = sort_default
                 if dlab and dlab not in [x["n"] for x in r["items"]]:
                     r["items"].insert(1, {"n": dlab, "v": ""})
                 result.append({"key": "seg%d" % idx, "name": lab, "value": r["items"]})
@@ -533,6 +560,9 @@ class Spider(Spider):
             if lab and lab not in [x["name"] for x in result]:
                 result.append({"key": "def_" + lab, "name": lab,
                                "value": [{"n": "全部", "v": ""}, {"n": dlab, "v": ""}]})
+        if sort_default and 900 not in rows:
+            result.append({"key": "def_排序", "name": "排序",
+                           "value": [{"n": "全部", "v": ""}, {"n": sort_default, "v": ""}]})
         return result
 
     def _build_filter_url(self, tid, extend, page):
@@ -546,6 +576,7 @@ class Spider(Spider):
                 continue
             if val.startswith("/htmlshow/") or val.startswith("/htmlsearch/"):
                 kk, vs = self._show_segments(val)
+                vs = self._norm_segs(vs, len(segs)) if vs else vs
                 if vs and len(vs) == len(segs):
                     for i in range(len(segs)):
                         if vs[i] != base_segs[i]:
@@ -709,7 +740,12 @@ class Spider(Spider):
         if filter:
             for c in classes:
                 tid = c["type_id"]
-                ch = self._fetch(self._fix_url(self._show_base(tid)), timeout=15)
+                # 以网站分类入口页 /html/{tid}.html 的筛选面板为准, 与用户点击分类所见完全一致
+                ch = self._fetch("%s/html/%s.html" % (self.site_url, tid), timeout=15)
+                if not ch or (_RE_FILTER_START.search(ch) is None):
+                    sh = self._fetch(self._fix_url(self._show_base(tid)), timeout=15)
+                    if sh:
+                        ch = sh
                 if not ch:
                     ch = html
                 rows = self._parse_filters_html(ch, tid)
