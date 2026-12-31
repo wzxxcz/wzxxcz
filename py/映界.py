@@ -384,7 +384,13 @@ class Spider(_BaseSpider):
         return None
 
     def _get_html(self, url, timeout=15, tries=3, headers=None):
-        r = self._get(url, timeout=timeout, tries=tries, headers=headers)
+        # 站点前面有 CDN 页面缓存（实测 /vodtype/13.html 可能缓存 1~2 小时），
+        # 每次站内 HTML 请求追加时间戳参数绕过 CDN 缓存，保证分类/详情/数量实时取自源站。
+        u = _abs_url(url, self.site_url)
+        if u and 'yingjietv.com' in u.lower():
+            cb = '_yjcb=%d' % int(time.time() * 1000)
+            u = u + ('&' if '?' in u else '?') + cb
+        r = self._get(u, timeout=timeout, tries=tries, headers=headers)
         if r is not None and getattr(r, 'status_code', 0) == 200:
             return r.text or ''
         return ''
