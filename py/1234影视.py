@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-1234影视 m.aotanajeans.com | TVBox Python 爬虫
+1234影视 m.aotanajeans.com | TVBox Python 爬虫 
 关键:
   - MACCMS V10 移动端模板: /html/{tid}.html 分类, /htmlshow/{tid}-----------.html 筛选
     /htmlsearch/...-------------.html 搜索与条件跳转, /vod/{id}.html 详情
@@ -162,6 +162,7 @@ _RE_DIRECTOR = re.compile(
     r'导演[：:]\s*([\s\S]*?)(?=类型[：:]|地区[：:]|年份[：:]|时间[：:]|简介[：:]|</|$)')
 _RE_META = re.compile(
     r'类型[：:]\s*([\s\S]*?)地区[：:]\s*([\s\S]*?)年份[：:]\s*(\d{4})')
+_RE_TIME = re.compile(r'时间[：:]\s*(20\d{2}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?)')
 _RE_INTRO = re.compile(r'简介[：:]\s*([\s\S]*?)(?=</div>|</p>|剧情简介|猜你喜欢|本周热门|$)', re.I)
 _RE_INTRO_BLOCK = re.compile(
     r'剧情简介[\s\S]*?(?:</h[234]>|icon_30\.png[^>]*>)\s*([\s\S]*?)(?=icon_6\.png|猜你喜欢|本周热门|</section>|\[详情\]|$)',
@@ -820,18 +821,12 @@ class Spider(Spider):
     def searchContentPage(self, key, quick, pg="1"):
         return self.searchContent(key, quick, pg)
 
-    def _detail_intro(self, html, play_url):
+    def _detail_intro(self, html):
+        # 严格以详情页信息区「简介：」原文为准, 绝不回抓播放页, 保证与网站详情页一致
         content = ""
         m = _RE_INTRO.search(html)
         if m:
             content = self._clean(m.group(1))
-        if not content or len(content) < 4:
-            ph = self._fetch(play_url, timeout=15) if play_url else ""
-            if ph:
-                mb = _RE_INTRO_BLOCK.search(ph)
-                if mb:
-                    content = self._clean(mb.group(1))
-                    content = content.replace("[详情]", "").strip()
         if content:
             # 站点模板简介区偶有同段重复输出, 仅保留单段原文
             half = len(content) // 2
@@ -859,30 +854,45 @@ class Spider(Spider):
                 name = self._clean(mt.group(1).split("_")[0].split("-")[0])
         name = re.sub(r"\s*\(\d{4}\)\s*$", "", name).strip() or vod_id
 
-        pic = self._img_of(html)
+        # 详情信息区: 本片海报所在位置起至首个线路标题, 杜绝侧栏"本周热门"的海报/评分/演员混入
+        info_start = max(0, html.find(mh.group(0)) - 1500) if mh else 0
+        cut = len(html)
+        for mcut in _RE_GROUP_H3.finditer(html, info_start):
+            htxt = self._clean(mcut.group(1))
+            if any(w in htxt for w in ("路线", "播放", "线路")):
+                cut = mcut.start()
+                break
+        info_zone = html[info_start:cut]
+
+        pic = self._img_of(info_zone)
+        if pic == self.default_pic:
+            pic = self._img_of(html)
 
         # 副标题: 顶部首条 /paly/ 标签
         remarks = ""
-        mp = _RE_PALY_HREF.search(html)
+        mp = _RE_PALY_HREF.search(info_zone)
+        if mp is None:
+            mp = _RE_PALY_HREF.search(html)
         if mp:
             t = self._clean(mp.group(5))
             if t and t not in ("立即播放", "播放"):
                 remarks = t
 
-        ma = _RE_ACTOR.search(html)
+        ma = _RE_ACTOR.search(info_zone)
         actor = self._clean(ma.group(1)) if ma else ""
         actor = re.sub(r"\s*,\s*", ", ", actor)
-        md = _RE_DIRECTOR.search(html)
+        md = _RE_DIRECTOR.search(info_zone)
         director = self._clean(md.group(1)) if md else ""
-        mm = _RE_META.search(html)
+        mm = _RE_META.search(info_zone)
         meta_type, meta_area, meta_year = "", "", ""
         if mm:
-            meta_type = self._clean(mm.group(1))
-            meta_area = self._clean(mm.group(2))
+            meta_type = self._clean(mm.group(1)).strip(" |｜/、-")
+            meta_area = self._clean(mm.group(2)).strip(" |｜/、-")
             meta_year = self._clean(mm.group(3))
+        mtm = _RE_TIME.search(info_zone)
+        meta_time = self._clean(mtm.group(1)) if mtm else ""
 
-        first_play = self._fix_url(mp.group(1)) if mp else ""
-        content = self._detail_intro(html, first_play)
+        content = self._detail_intro(info_zone)
 
         # 线路与分集: 只取线路标题之后的 /paly/ 链接, 按页面顺序
         groups = []
@@ -925,37 +935,32 @@ class Spider(Spider):
                 if not found:
                     groups.append((sid, [(ep_name, self._fix_url(me.group(1).replace("&amp;", "&")))]))
 
-        # 评分
+        # 评分: 只在本片信息区识别, 不取侧栏"本周热门"评分
         score = ""
-        mscore = _RE_SCORE.search(html)
+        mscore = _RE_SCORE.search(info_zone)
         if mscore:
             score = mscore.group(1)
 
+        common = {
+            "vod_id": vod_id, "vod_name": name, "vod_pic": pic,
+            "vod_content": content, "vod_actor": actor, "vod_director": director,
+            "vod_type": meta_type, "vod_area": meta_area, "vod_year": meta_year,
+            "vod_time": meta_time, "vod_remarks": remarks, "vod_score": score,
+        }
         if not groups:
-            return {"list": [{
-                "vod_id": vod_id, "vod_name": name, "vod_pic": pic,
-                "vod_content": content, "vod_actor": actor, "vod_director": director,
-                "vod_remarks": remarks, "vod_score": score,
-                "vod_play_from": "", "vod_play_url": "",
-            }]}
+            common["vod_play_from"] = ""
+            common["vod_play_url"] = ""
+            return {"list": [common]}
 
         play_from = []
         play_url = []
         for head, eps in groups:
             play_from.append(head or "线路%d" % (len(play_from) + 1))
             play_url.append("#".join("%s$%s" % (n, h) for n, h in eps))
-        return {"list": [{
-            "vod_id": vod_id,
-            "vod_name": name,
-            "vod_pic": pic,
-            "vod_content": content,
-            "vod_actor": actor,
-            "vod_director": director,
-            "vod_score": score,
-            "vod_remarks": remarks or (meta_type + " " + meta_area + " " + meta_year).strip(),
-            "vod_play_from": "$$$".join(play_from),
-            "vod_play_url": "$$$".join(play_url),
-        }]}
+        common["vod_remarks"] = remarks or (meta_type + " " + meta_area + " " + meta_year).strip()
+        common["vod_play_from"] = "$$$".join(play_from)
+        common["vod_play_url"] = "$$$".join(play_url)
+        return {"list": [common]}
 
     # -------- 播放链 --------
     def _extract_json_brace(self, html, start):
@@ -982,6 +987,22 @@ class Spider(Spider):
                     return html[start:i + 1]
         return ""
 
+    def _media_values(self, obj, out):
+        if isinstance(obj, str):
+            if obj.strip():
+                out.append(obj.strip())
+        elif isinstance(obj, (list, tuple)):
+            for x in obj:
+                self._media_values(x, out)
+        elif isinstance(obj, dict):
+            for key in ("url", "playUrl", "m3u8", "src"):
+                if key in obj:
+                    self._media_values(obj[key], out)
+            if not any(k in obj for k in ("url", "playUrl", "m3u8", "src")):
+                for v in obj.values():
+                    if isinstance(v, str) and (".m3u8" in v or ".mp4" in v):
+                        out.append(v.strip())
+
     def _extract_media(self, html, base_url):
         cands = []
         m = _RE_PLAYER_AAAA.search(html)
@@ -990,9 +1011,7 @@ class Spider(Spider):
             if raw:
                 try:
                     aa = json.loads(raw)
-                    u = aa.get("url") or aa.get("playUrl") or ""
-                    if u:
-                        cands.append(u)
+                    self._media_values(aa, cands)
                 except Exception:
                     mu = _RE_URL_QUOTED.search(raw)
                     if mu:
@@ -1010,27 +1029,28 @@ class Spider(Spider):
         for mu in _RE_IFRAME_SRC.finditer(html):
             cands.append(mu.group(1))
         for raw in cands:
-            u = raw.replace("\\/", "/").replace("&amp;", "&").strip()
-            if not u or u.startswith("javascript:") or u.startswith("data:"):
-                continue
-            if u.startswith("//"):
-                u = "https:" + u
-            elif u.startswith("/"):
-                u = self.site_url + u
-            elif not u.startswith("http"):
-                u = urllib.parse.urljoin(base_url, u)
-            if ".m3u8" in u.lower() or ".mp4" in u.lower():
-                return u
-            # 站内跳转播放页/接口, 再抓一次
-            if self.site_url in u and u != base_url and ("paly" in u or "api" in u or "play" in u):
-                sub = self._fetch(u, timeout=12)
-                if sub:
-                    ms = _RE_M3U8.search(sub)
-                    if ms:
-                        return ms.group(0)
-                    mq = _RE_URL_QUOTED.search(sub)
-                    if mq and ".m3u8" in mq.group(1).lower():
-                        return self._fix_url(mq.group(1))
+            for part in re.split(r"[|]", str(raw)):
+                u = part.replace("\\/", "/").replace("&amp;", "&").strip()
+                if not u or u.startswith("javascript:") or u.startswith("data:"):
+                    continue
+                if u.startswith("//"):
+                    u = "https:" + u
+                elif u.startswith("/"):
+                    u = self.site_url + u
+                elif not u.startswith("http"):
+                    u = urllib.parse.urljoin(base_url, u)
+                if ".m3u8" in u.lower() or ".mp4" in u.lower():
+                    return u
+                # 站内跳转播放页/接口, 再抓一次
+                if self.site_url in u and u != base_url and ("paly" in u or "api" in u or "play" in u):
+                    sub = self._fetch(u, timeout=12)
+                    if sub:
+                        ms = _RE_M3U8.search(sub)
+                        if ms:
+                            return ms.group(0)
+                        mq = _RE_URL_QUOTED.search(sub)
+                        if mq and ".m3u8" in mq.group(1).lower():
+                            return self._fix_url(mq.group(1))
         return ""
 
     def playerContent(self, flag, id, vipFlags):
