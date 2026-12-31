@@ -1,6 +1,6 @@
 # coding=utf-8
 """
-1234影视 m.aotanajeans.com | TVBox Python 爬虫
+1234影视 m.aotanajeans.com | TVBox Python 爬虫 
 关键:
   - MACCMS V10 移动端模板: /html/{tid}.html 分类, /htmlshow/{tid}-----------.html 筛选
     /htmlsearch/...-------------.html 搜索与条件跳转, /vod/{id}.html 详情
@@ -112,6 +112,18 @@ _RE_PALY_ANY = re.compile(r'/paly/(\d+)-(\d+)-(\d+)\.html', re.I)
 _RE_IMG_TAG = re.compile(r'<img[^>]*>', re.I)
 _RE_IMG_ORIG = re.compile(r'\bdata-original=["\']([^"\']+)["\']', re.I)
 _RE_IMG_SRC = re.compile(r'\b(?:data-src|data-echo|src)=["\']([^"\']+)["\']', re.I)
+# 站点用懒加载: src="/statics/img/load.gif", 真实海报在 data-original/data-src 等属性
+_IMG_ATTRS = (
+    "data-original", "data-src", "data-echo", "data-lazy-src", "lay-src",
+    "data-url", "data-img", "original", "src",
+)
+_PLACEHOLDER_HINTS = (
+    "load.gif", "loading", "placeholder", "shoutou", "default",
+    "nopic", "noimg", "blank", "/statics/img/",
+)
+_PAGE_TEXT_SKIP = frozenset((
+    "首页", "上一页", "下一页", "下页", "尾页", "末页", "第一页", "最后一页",
+))
 _RE_REMARKS_SPAN = re.compile(
     r'<(?:span|em|b|i|strong)[^>]*>\s*(HD中字|HD国语|HD|TC中字|全\d+集|完结|已完结|更新至[^<\s]{1,20})\s*</',
     re.I)
@@ -285,10 +297,13 @@ class Spider(Spider):
             return self.default_pic
         for mi in _RE_IMG_TAG.finditer(html):
             tag = mi.group(0)
-            mo = _RE_IMG_ORIG.search(tag) or _RE_IMG_SRC.search(tag)
-            if mo:
-                p = mo.group(1).strip().replace("&amp;", "&")
-                if p.startswith("data:") or "load.gif" in p or "loading" in p.lower():
+            for attr in _IMG_ATTRS:
+                ma = re.search(r'\b' + attr + r'\s*=\s*["\']([^"\']+)["\']', tag, re.I)
+                if not ma:
+                    continue
+                p = ma.group(1).strip().replace("&amp;", "&")
+                low = p.lower()
+                if not p or p.startswith("data:") or any(h in low for h in _PLACEHOLDER_HINTS):
                     continue
                 return self._fix_url(p)
         return self.default_pic
@@ -342,18 +357,30 @@ class Spider(Spider):
             videos.append(v)
         if videos:
             return videos
-        # 兜底: 无 <li> 包装时按 /vod/ 链接顺序取
-        for m in _RE_VOD_HREF.finditer(html):
+        # 兜底: 无 <li> 包装时按 /vod/ 链接顺序逐卡取标题/海报/副标题
+        matches = list(_RE_VOD_HREF.finditer(html))
+        for i, m in enumerate(matches):
             href = m.group(1).replace("&amp;", "&")
             if href in seen:
                 continue
             seen.add(href)
             mt = _RE_VOD_TITLE.search(m.group(0))
+            chunk = html[max(0, m.start() - 800):
+                         (matches[i + 1].start() if i + 1 < len(matches)
+                          else min(len(html), m.end() + 400))]
+            remarks = ""
+            mp = _RE_PALY_HREF.search(chunk)
+            if mp:
+                remarks = self._clean(mp.group(5))
+            if not remarks or remarks.lower() in ("立即播放", "播放"):
+                ms = _RE_REMARKS_SPAN.search(chunk)
+                if ms:
+                    remarks = self._clean(ms.group(1))
             videos.append({
                 "vod_id": href,
                 "vod_name": self._clean(mt.group(1)) if mt else ("vod" + m.group(2)),
-                "vod_pic": self.default_pic,
-                "vod_remarks": "",
+                "vod_pic": self._img_of(chunk),
+                "vod_remarks": remarks,
             })
         return videos
 
@@ -400,14 +427,22 @@ class Spider(Spider):
         defaults = {}
         for m in _RE_SHOW_LINK.finditer(html):
             href = m.group(1).replace("&amp;", "&")
-            k, segs = self._show_segments(href)
-            if k not in ("htmlshow", "htmlsearch") or segs is None:
+            label = self._clean(m.group(2))
+            # 分页/翻页链接不是筛选条件: 文本与段数双重排除
+            if (label in _PAGE_TEXT_SKIP or re.fullmatch(r"\d+", label)
+                    or re.search(r"(?:上一页|下一页|尾页|末页)", label)):
                 continue
-            if len(segs) != len(base_segs):
+            k, segs = self._show_segments(href)
+            if k == "htmlshow":
+                if segs is None or len(segs) != len(base_segs):
+                    continue
+            elif k == "htmlsearch":
+                if segs is None or len(segs) != 14:
+                    continue
+            else:
                 continue
             if k == "htmlsearch":
                 # 搜索筛选(14 段)保留完整相对链接, 单独归一行
-                label = self._clean(m.group(2))
                 diff = self._seg_key(segs, [""] * len(segs))
                 if not diff:
                     continue
@@ -481,6 +516,12 @@ class Spider(Spider):
                     for i in range(len(segs)):
                         if vs[i] != base_segs[i]:
                             segs[i] = vs[i]
+                elif vs and len(vs) == len(segs) - 1 and vs[-1].isdigit():
+                    # 网站真实分页链接少一段, 末段为页码
+                    page = int(vs[-1])
+                    for i in range(len(vs) - 1):
+                        if vs[i] != base_segs[i]:
+                            segs[i] = vs[i]
                 continue
             if k.startswith("seg") and k[3:].isdigit():
                 i = int(k[3:])
@@ -489,15 +530,13 @@ class Spider(Spider):
                 continue
             if k == "page":
                 continue
-            for i, word in enumerate(_SHOW_ROWS):
-                if k in (word[0], "class", "area", "year", "sort", "letter", "lang"):
-                    # 未带段位线索时按行名顺序落在常见段位
-                    pos = 1 + i
-                    if pos < len(segs):
-                        segs[pos] = urllib.parse.quote(val, safe="")
-                    break
-        # 页码: 末段若已是数字或需要页码, 从网站分页链接学习
-        segs[-1] = str(page) if page > 1 else ""
+            # 仅接受真实段位 key(segN) 或网站原始 href; 壳子附带的未知键一律忽略,
+            # 避免猜测段位拼出站点不存在的 URL 而回退到热播页导致分类内容错位
+        # 网站真实分页 URL: 页码>1 时总段数少 1 (12 -> 11), 末段为页码
+        if page > 1:
+            parts = list(segs[:len(segs) - 1])
+            parts[-1] = str(page)
+            return "/htmlshow/" + "-".join(parts) + ".html"
         return "/htmlshow/" + "-".join(segs) + ".html"
 
     def _paging_zone(self, html):
@@ -524,9 +563,10 @@ class Spider(Spider):
             if depth == 0:
                 return html[m.start():pos]
             return html[m.start():min(len(html), m.start() + 6000)]
-        idx = html.find("下一页")
-        if idx >= 0:
-            return html[max(0, idx - 800):idx + 400]
+        for kw in ("下一页", "尾页", "末页", "首页"):
+            idx = html.find(kw)
+            if idx >= 0:
+                return html[max(0, idx - 1200):idx + 600]
         return ""
 
     def _parse_page_info(self, html, tid, page):
@@ -574,32 +614,55 @@ class Spider(Spider):
         if not base:
             return ""
         zone = self._paging_zone(base)
+        links = {}
         for m in _RE_PAGE_HREF.finditer(zone):
             href = m.group(1).replace("&amp;", "&")
             txt = self._clean(m.group(2))
-            if txt == str(page):
-                return self._fix_url(href)
-            info = self._show_segments(href)
-            if info and info[1] and info[1][-1] == str(page):
-                return self._fix_url(href)
-            mp = re.search(r"[?&]page=(\d+)", href)
-            if mp and mp.group(1) == str(page):
-                return self._fix_url(href)
+            if txt in _PAGE_TEXT_SKIP:
+                continue
+            n = 0
+            if re.fullmatch(r"\d+", txt):
+                n = int(txt)
+            else:
+                info = self._show_segments(href)
+                if info and info[1] and info[1][-1].isdigit():
+                    n = int(info[1][-1])
+                else:
+                    mp = re.search(r"[?&]page=(\d+)", href)
+                    if mp:
+                        n = int(mp.group(1))
+            if n > 0:
+                links[n] = href
+        if page in links:
+            return self._fix_url(links[page])
+        # 从任一真实页码链接推断模板, 完全跟随站点段位格式
+        for n, href in links.items():
+            if str(n) in href:
+                return self._fix_url(href.replace(str(n), str(page), 1))
         return ""
 
     def _category_list(self, tid, page, extend):
         url = self._build_filter_url(tid, extend, page)
-        html = self._fetch(url, timeout=18)
-        if not html:
-            # 兜底: 网站可能用 /html/{tid}-{pg}.html 分页
-            alt = "%s/html/%s-%d.html" % (self.site_url, tid, page) if page > 1 else "%s/html/%s.html" % (self.site_url, tid)
-            html = self._fetch(alt, timeout=18)
-            url = alt
-        if not html and page > 1:
+        html = ""
+        # 深页优先采用网站分页区真实链接, 完全跟随站点段位与页码格式
+        if page > 1:
             real = self._find_page_url(tid, page, extend)
             if real:
                 url = real
                 html = self._fetch(real, timeout=18)
+        if not html or "/vod/" not in html:
+            u = self._build_filter_url(tid, extend, page)
+            h = self._fetch(u, timeout=18)
+            if h and "/vod/" in h:
+                url = u
+                html = h
+        if not html or "/vod/" not in html:
+            # 兜底: 仅当 /htmlshow/ 确实不可达时回退 /html/{tid}.html
+            alt = "%s/html/%s-%d.html" % (self.site_url, tid, page) if page > 1 else "%s/html/%s.html" % (self.site_url, tid)
+            h2 = self._fetch(alt, timeout=18)
+            if h2 and "/vod/" in h2:
+                html = h2
+                url = alt
         cards = self._parse_cards(html)
         pagecount, has_next, total = self._parse_page_info(html, tid, page)
         return html, url, cards, pagecount, has_next, total
