@@ -109,17 +109,29 @@ _RE_VOD_TITLE = re.compile(r'title=["\']([^"\']+)["\']', re.I)
 _RE_H4 = re.compile(r'<h[234][^>]*>([\s\S]*?)</h[234]>', re.I)
 _RE_PALY_HREF = re.compile(r'<a[^>]*href=["\']([^"\']*?/paly/(\d+)-(\d+)-(\d+)\.html)["\'][^>]*>([\s\S]*?)</a>', re.I)
 _RE_PALY_ANY = re.compile(r'/paly/(\d+)-(\d+)-(\d+)\.html', re.I)
-_RE_IMG_TAG = re.compile(r'<img[^>]*>', re.I)
-_RE_IMG_ORIG = re.compile(r'\bdata-original=["\']([^"\']+)["\']', re.I)
-_RE_IMG_SRC = re.compile(r'\b(?:data-src|data-echo|src)=["\']([^"\']+)["\']', re.I)
-# 站点用懒加载: src="/statics/img/load.gif", 真实海报在 data-original/data-src 等属性
+# 站点懒加载写法不固定: 真实海报可能落在 img/div/a 的任意 data-* 或 CSS background 中
+# 因此不限定 <img> 标签, 按属性优先级在整个卡片 HTML 内现扫
 _IMG_ATTRS = (
-    "data-original", "data-src", "data-echo", "data-lazy-src", "lay-src",
-    "data-url", "data-img", "original", "src",
+    "data-original", "data-src", "data-echo", "data-lazy-src", "data-lazy",
+    "lay-src", "data-url", "data-img", "data-pic", "data-bg",
+    "data-background", "data-thumb", "original", "src", "_src", "data-file",
 )
+_RE_IMG_ATTR = {}
+for _img_attr_name in _IMG_ATTRS:
+    _RE_IMG_ATTR[_img_attr_name] = re.compile(
+        r'\b' + _img_attr_name + r'\s*=\s*["\']([^"\']+)["\']', re.I)
+_RE_BG_IMG = re.compile(
+    r'background(?:-image)?\s*:\s*url\(\s*["\']?([^)"\']+)', re.I)
+_RE_REL_IMG = re.compile(
+    r'(?:^|["\'(=, >])(/[^\s"\'<>\\()]+?\.(?:jpg|jpeg|png|webp)(?:\?[^\s"\'<>\\()]*)?)',
+    re.I)
+_RE_ANY_IMG = re.compile(
+    r'https?://[^\s"\'<>\\\]]+?\.(?:jpg|jpeg|png|webp)(?:\?[^\s"\'<>\\\]]*)?', re.I)
 _PLACEHOLDER_HINTS = (
-    "load.gif", "loading", "placeholder", "shoutou", "default",
-    "nopic", "noimg", "blank", "/statics/img/",
+    "load.gif", "load.jpg", "load.png", "loading.gif", "loading.png",
+    "placeholder", "shoutou", "nopic", "noimg", "blank.gif",
+    "default.gif", "default.jpg", "default.png", "/statics/icon/",
+    "icon_", "logo.",
 )
 _PAGE_TEXT_SKIP = frozenset((
     "首页", "上一页", "下一页", "下页", "尾页", "末页", "第一页", "最后一页",
@@ -292,19 +304,41 @@ class Spider(Spider):
         return out or CLASSES
 
     # -------- 卡片解析 --------
+    def _ok_pic(self, p):
+        if not p:
+            return False
+        p = p.strip().replace("&amp;", "&")
+        if not p or p.startswith("data:") or p.lower().endswith(".js"):
+            return False
+        low = p.lower()
+        for hint in _PLACEHOLDER_HINTS:
+            if hint in low:
+                return False
+        return True
+
     def _img_of(self, html):
         if not html:
             return self.default_pic
-        for mi in _RE_IMG_TAG.finditer(html):
-            tag = mi.group(0)
-            for attr in _IMG_ATTRS:
-                ma = re.search(r'\b' + attr + r'\s*=\s*["\']([^"\']+)["\']', tag, re.I)
-                if not ma:
-                    continue
-                p = ma.group(1).strip().replace("&amp;", "&")
-                low = p.lower()
-                if not p or p.startswith("data:") or any(h in low for h in _PLACEHOLDER_HINTS):
-                    continue
+        # 1) 任意标签上的懒加载属性 (data-original / data-src / ...)
+        for attr in _IMG_ATTRS:
+            for ma in _RE_IMG_ATTR[attr].finditer(html):
+                p = ma.group(1)
+                if self._ok_pic(p):
+                    return self._fix_url(p)
+        # 2) CSS background-image: url(...)
+        for mb in _RE_BG_IMG.finditer(html):
+            p = mb.group(1)
+            if self._ok_pic(p):
+                return self._fix_url(p)
+        # 3) 绝对图片 URL
+        for mn in _RE_ANY_IMG.finditer(html):
+            p = mn.group(0)
+            if self._ok_pic(p):
+                return self._fix_url(p)
+        # 4) 相对路径图片
+        for mr in _RE_REL_IMG.finditer(html):
+            p = mr.group(1)
+            if self._ok_pic(p):
                 return self._fix_url(p)
         return self.default_pic
 
