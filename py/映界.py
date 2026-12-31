@@ -1,7 +1,7 @@
 # coding=utf-8
 """
 映界 https://yingjietv.com/ | TVBox Python 爬虫
-站点实测：
+站点实测（2026-12-31）：
   - 站点：映界，MacCMS + 自研 yingjie 模板，HTML 直出；桌面/移动 Chrome UA 页面一致。
   - 主导航原序：电影1 / 连续剧2 / 综艺3 / 动漫4 / 短剧20 / 纪录片21 / 体育22 / 其他23；
     短剧 20 保持一级分类，不放进连续剧。
@@ -625,7 +625,7 @@ class Spider(_BaseSpider):
         try:
             now = time.time()
             ts, cards = self._home_cache
-            if cards and now - ts < 180:
+            if cards and now - ts < 30:
                 return {'list': cards}
             if not self._home_warm_started:
                 self._home_warm_started = True
