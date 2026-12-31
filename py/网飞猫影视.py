@@ -1,10 +1,11 @@
 # coding=utf-8
 """
 网飞猫影视 www.allurespabeauty.com | TVBox Python 爬虫
-站点实测（2026-12-30）：
+站点实测：
   - 站点：网飞猫影视，MacCMS + MIP 模板（<html mip> / mip-img / mip-vd-tabs / mip-iframe），HTML 直出。
   - UA：完整移动 Chrome 130 UA 正常 200（桌面 UA 未作为主用；本脚本固定移动 UA）。
-  - 导航主类原序：电视剧 2 / 电影 1 / 综艺 3 / 动漫 4；短剧 29 是电视剧子类，不单列主导航。
+  - 导航主类原序：电视剧 2 / 电影 1 / 综艺 3 / 动漫 4；按用户要求短剧 29 提升为一级分类
+    （排在 4 个主类之后），不再放进电视剧子类筛选；短剧保留地区/年份/排序三组筛选。
   - 列表：/all/{tid}.html、/all/{tid}-{page}.html，36 卡/页；页头 .stui-page .num 当前/总页。
   - 筛选/统一列表：/search.php?page=N&searchtype=5&tid=T[&area=..][&year=..][&order=..]。
     分类 class 选项来自 /all 页面子类（电影 5~12、电视剧 13~16/25~29、综艺 30~33、动漫 34~38）；
@@ -74,6 +75,7 @@ _CLASSES = [
     {"type_id": "1", "type_name": "电影"},
     {"type_id": "3", "type_name": "综艺"},
     {"type_id": "4", "type_name": "动漫"},
+    {"type_id": "29", "type_name": "短剧"},
 ]
 _CLASS_NAMES = {c["type_id"]: c["type_name"] for c in _CLASSES}
 
@@ -82,8 +84,7 @@ _SUBS = {
     "1": [("动作片", "5"), ("喜剧片", "6"), ("爱情片", "7"), ("科幻片", "8"),
           ("恐怖片", "9"), ("剧情片", "10"), ("战争片", "11"), ("纪录片", "12")],
     "2": [("国产剧", "13"), ("香港剧", "14"), ("台湾剧", "15"), ("欧美剧", "16"),
-          ("韩国剧", "25"), ("日本剧", "26"), ("泰国剧", "27"), ("海外剧", "28"),
-          ("短剧", "29")],
+          ("韩国剧", "25"), ("日本剧", "26"), ("泰国剧", "27"), ("海外剧", "28")],
     "3": [("大陆综艺", "30"), ("港台综艺", "31"), ("日韩综艺", "32"), ("欧美综艺", "33")],
     "4": [("大陆动漫", "34"), ("日本动漫", "35"), ("欧美动漫", "36"),
           ("海外动漫", "37"), ("动画片", "38")],
@@ -109,11 +110,16 @@ _ALLOWED = {
 
 def _build_filters():
     out = {}
-    for p in ("1", "2", "3", "4"):
-        out[p] = [
-            {"key": "class", "name": "分类",
-             "value": [{"n": "全部", "v": ""}] +
-                      [{"n": nm, "v": tid} for nm, tid in _SUBS[p]]},
+    for p in ("1", "2", "3", "4", "29"):
+        groups = []
+        # 短剧 29 已提升为一级分类：站点 /all/29 的「按分类」实际是电视剧兄弟子类，
+        # 不再放进短剧筛选，避免把电视剧分类挂到短剧下面；短剧只保留地区/年份/排序。
+        if _SUBS.get(p):
+            groups.append(
+                {"key": "class", "name": "分类",
+                 "value": [{"n": "全部", "v": ""}] +
+                          [{"n": nm, "v": tid} for nm, tid in _SUBS[p]]})
+        groups.extend([
             {"key": "area", "name": "地区",
              "value": [{"n": "全部", "v": ""}] +
                       [{"n": a, "v": a} for a in _AREA_VALS]},
@@ -122,7 +128,8 @@ def _build_filters():
                       [{"n": y, "v": y} for y in _YEAR_VALS]},
             {"key": "order", "name": "排序",
              "value": [{"n": nm, "v": v} for nm, v in _ORDER_NAMES]},
-        ]
+        ])
+        out[p] = groups
     return out
 
 
