@@ -34551,14 +34551,6 @@
             "api": "csp_AnimeTsukimi"
         },
         {
-            "key": "微微动漫",
-            "name": "🤣微微动漫",
-            "type": 3,
-            "api": "csp_AnimeVivy",
-            "searchable": 1,
-            "quickSearch": 1
-        },
-        {
             "key": "稀饭动漫",
             "name": "🍚稀饭动漫",
             "type": 3,
