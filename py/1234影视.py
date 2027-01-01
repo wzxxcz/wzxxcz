@@ -160,6 +160,16 @@ _RE_ACTOR = re.compile(
     r'主演[：:]\s*([\s\S]*?)(?=导演[：:]|类型[：:]|地区[：:]|年份[：:]|时间[：:]|简介[：:]|</|$)')
 _RE_DIRECTOR = re.compile(
     r'导演[：:]\s*([\s\S]*?)(?=类型[：:]|地区[：:]|年份[：:]|时间[：:]|简介[：:]|</|$)')
+# 纯文本版: 站点把字段值包在 <span>/<a>/<i> 等标签里时, HTML 匹配会被第一个 "</" 截断成空,
+# 故先去标签再匹配(标签已剥离, 不再用 "</" 作边界), 保证「未知」也能取到
+_ACTOR_STOPS = r"(?:导演|类型|地区|年份|时间|简介|语言|更新|状态|别名|上映|集数|播放)"
+_RE_ACTOR_T = re.compile(
+    r'主演[：:][ \t]*([^\n]*?)(?=\s*' + _ACTOR_STOPS + r'[：:]|\n|$)')
+_RE_DIRECTOR_T = re.compile(
+    r'导演[：:][ \t]*([^\n]*?)(?=\s*' + _ACTOR_STOPS + r'[：:]|\n|$)')
+_RE_META_T = re.compile(
+    r'类型[：:]\s*([^\n|｜]*?)\s*[|｜]?\s*地区[：:]\s*([^\n|｜]*?)\s*[|｜]?\s*年份[：:]\s*(\d{4})')
+_RE_TIME_T = re.compile(r'时间[：:]\s*(20\d{2}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?)')
 _RE_META = re.compile(
     r'类型[：:]\s*([\s\S]*?)地区[：:]\s*([\s\S]*?)年份[：:]\s*(\d{4})')
 _RE_TIME = re.compile(r'时间[：:]\s*(20\d{2}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?)')
@@ -878,18 +888,27 @@ class Spider(Spider):
             if t and t not in ("立即播放", "播放"):
                 remarks = t
 
-        ma = _RE_ACTOR.search(info_zone)
+        # 主演/导演: 站点模板常把值包在 <span>/<a> 里, 直接在 HTML 上匹配会被 "</" 截断成空;
+        # 改以信息区去标签后的纯文本为主、HTML 匹配兜底; 站点写「未知」原样输出「未知」,
+        # 站点缺行也补「未知」, 确保 TVBox 详情页与网站一样恒定显示这两行。
+        plain = self._clean(info_zone)
+        ma = _RE_ACTOR_T.search(plain) or _RE_ACTOR.search(info_zone)
         actor = self._clean(ma.group(1)) if ma else ""
-        actor = re.sub(r"\s*,\s*", ", ", actor)
-        md = _RE_DIRECTOR.search(info_zone)
+        actor = re.sub(r"\s*,\s*", ", ", actor).strip(" |｜/、-")
+        md = _RE_DIRECTOR_T.search(plain) or _RE_DIRECTOR.search(info_zone)
         director = self._clean(md.group(1)) if md else ""
-        mm = _RE_META.search(info_zone)
+        director = re.sub(r"\s*,\s*", ", ", director).strip(" |｜/、-")
+        if not actor:
+            actor = "未知"
+        if not director:
+            director = "未知"
+        mm = _RE_META.search(info_zone) or _RE_META_T.search(plain)
         meta_type, meta_area, meta_year = "", "", ""
         if mm:
             meta_type = self._clean(mm.group(1)).strip(" |｜/、-")
             meta_area = self._clean(mm.group(2)).strip(" |｜/、-")
             meta_year = self._clean(mm.group(3))
-        mtm = _RE_TIME.search(info_zone)
+        mtm = _RE_TIME.search(info_zone) or _RE_TIME_T.search(plain)
         meta_time = self._clean(mtm.group(1)) if mtm else ""
 
         content = self._detail_intro(info_zone)
