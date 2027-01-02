@@ -13,6 +13,7 @@ import sys
 import json
 import time
 import base64
+import threading
 import urllib.parse
 
 sys.path.append('..')
@@ -99,6 +100,15 @@ CLEAN_TOKENS = (
     "xgplay", "lzcdnv",
 )
 
+# 分片并发预取加速: 网站 player.js 是「hls直连 + 6路预取 + 内存缓存 + 在途合并」,
+# 预取多路并发正是为了绕过源站单连接限速(站内 SegCache 注释原话: 绕过源站单连接限速);
+# 壳子播放器单连接逐片拉, 叠加源站单连接限速(实测 0.2~0.35MB/s, 贴着 2Mbps 码率)必卡。
+# 这里把清单与分片都收进壳代理 proxy://do=py, 由 PY 侧多线程预取窗口 + 内存缓存喂给壳子。
+ACC_WORKERS = 6
+ACC_WINDOW_SEC = 120
+ACC_MAX_SEGS = 90
+ACC_MAX_BYTES = 48 * 1024 * 1024
+
 _ADULT_WORDS = (
     "成人", "伦理", "乱伦", "色情", "性爱", "做爱", "艳照", "裸体",
     "AV大片", "午夜成人", "三级片", "风流寡妇", "肉体", "情欲",
@@ -181,6 +191,10 @@ class Spider(Spider):
             "Referer": self.site_url + "/",
         }
         self.default_pic = self.site_url + "/assets/nopic.svg"
+        self._acc = None
+        # 可用 extend 里的 "accel": false 一键关闭分片预取加速(仅作逃生门, 默认开)
+        acc = self.extend.get("accel")
+        self._accel_on = False if acc in (False, 0, "0", "false") else True
         self._try_idx = 0
         self.log("init: site=%s sites=%s" % (self.site_url, len(self.sites)))
 
@@ -301,14 +315,21 @@ class Spider(Spider):
             return self.site_url + url
         return urllib.parse.urljoin(self.site_url + "/", url)
 
-    def _clean(self, s):
+    def _clean(self, s, keep_nl=False):
         if not s:
             return ""
         s = _RE_TAG.sub("", str(s))
         s = (s.replace("&nbsp;", " ").replace("\xa0", " ")
               .replace("&amp;", "&").replace("&quot;", '"')
               .replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">"))
-        s = re.sub(r"[ \t\r\f\v]+", " ", s)
+        s = s.replace("\r\n", "\n").replace("\r", "\n")
+        if keep_nl:
+            # 简介保留网站原段落换行与全角缩进, 与网页逐字一致
+            s = re.sub(r"[ \t\f\v]+", " ", s)
+            s = re.sub(r"[ \t]*\n[ \t]*", "\n", s)
+            return s.strip()
+        s = s.replace("\n", " ")
+        s = re.sub(r"[ \t]+", " ", s)
         return s.strip()
 
     def _is_adult(self, name):
@@ -598,7 +619,7 @@ class Spider(Spider):
             if vscore and vscore != "0.0":
                 score = vscore
         name = self._clean(vod.get("name") or "")
-        content = self._clean(vod.get("content") or "")
+        content = self._clean(vod.get("content") or "", True)
         intro = INTRO_PREFIX + ("\n" + content if content else "")
         actor = self._clean(vod.get("actor") or "") or "未知"
         director = self._clean(vod.get("director") or "") or "未知"
@@ -818,6 +839,9 @@ class Spider(Spider):
         if url and not url.startswith("http"):
             url = self._fix_url(url)
         url = self._resolve_play(url, vod_id)
+        if url and self._want_accel(url):
+            # 清单交给壳代理: 换取 PY 侧 6 路并发预取(与网站 6 路预取同构), 壳子单连接不再卡
+            url = "proxy://do=py&type=m3u8&url=" + urllib.parse.quote(url, safe="")
         return {
             "parse": 0,
             "playUrl": "",
@@ -826,20 +850,261 @@ class Spider(Spider):
                        "Referer": self.site_url.rstrip("/") + "/"},
         }
 
+    # ---------- 分片并发预取加速(与网站 6 路预取同构) ----------
+    def _want_accel(self, url):
+        if not getattr(self, "_accel_on", True):
+            return False
+        u = str(url or "")
+        low = u.lower()
+        if "/fenzhu/play" in low:
+            # 猪猪/柚子适配器自带 302 与子线路切换, 不进代理
+            return False
+        if ".mp4" in low or ".m4a" in low:
+            return False
+        return (".m3u8" in low or "/clean.php" in low or "/m3u8proxy.php" in low)
+
+    def _acc_new_gen(self, urls, durs):
+        old = getattr(self, "_acc", None)
+        if old:
+            try:
+                old["dead"] = True
+                if old.get("pool") is not None:
+                    old["pool"].shutdown(wait=False)
+            except Exception:
+                pass
+        st = {"urls": list(urls), "dur": list(durs), "idx": {}, "futs": {},
+              "cache": {}, "bytes": 0, "ahead": 0, "dead": False,
+              "pool": None, "lock": threading.Lock()}
+        for i, u in enumerate(urls):
+            st["idx"][u] = i
+        self._acc = st
+        return st
+
+    def _tls_sess(self):
+        """每线程独立 Session: 并发预取共用一条连接池会被串行化."""
+        tl = getattr(self, "_tls", None)
+        if tl is None:
+            tl = threading.local()
+            self._tls = tl
+        sess = getattr(tl, "sess", None)
+        if sess is None:
+            try:
+                import requests as _rq
+                try:
+                    import urllib3
+                    urllib3.disable_warnings()
+                except Exception:
+                    pass
+                sess = _rq.Session()
+                sess.verify = False
+                ad = _rq.adapters.HTTPAdapter(pool_connections=2, pool_maxsize=4,
+                                              max_retries=0)
+                sess.mount("https://", ad)
+                sess.mount("http://", ad)
+            except Exception:
+                sess = False
+            tl.sess = sess
+        return sess or None
+
+    def _raw_bytes(self, url, timeout=15):
+        """二进制抓取: 优先本线程 requests, 退回壳子 fetch; 只认真实字节."""
+        h = {"User-Agent": UA, "Referer": self.site_url.rstrip("/") + "/"}
+        sess = self._tls_sess()
+        if sess is not None:
+            try:
+                r = sess.get(url, headers=h, timeout=timeout)
+                c = r.content
+                if r.status_code in (200, 206) and isinstance(c, (bytes, bytearray)) and c:
+                    return bytes(c)
+            except Exception:
+                pass
+        try:
+            rsp = self.fetch(url, headers=h, timeout=timeout)
+            c = getattr(rsp, "content", None)
+            if isinstance(c, (bytes, bytearray)) and c:
+                return bytes(c)
+        except Exception:
+            pass
+        return b""
+
+    def _seg_fetch(self, url):
+        for k in range(2):
+            data = self._raw_bytes(url, timeout=15)
+            if data and len(data) > 200:
+                return data
+            if k == 0:
+                time.sleep(0.25)
+        return None
+
+    def _acc_win_end(self, st, pos):
+        """预取窗口按秒算: 网站深预取 120~240s, 这里 120s(2s 短分片=60 片, 6s 长分片=20 片)."""
+        durs = st["dur"]
+        n = len(durs)
+        end = pos
+        acc = 0.0
+        while end < n and acc < ACC_WINDOW_SEC and (end - pos) < ACC_MAX_SEGS:
+            acc += durs[end] if end < len(durs) else 4.0
+            end += 1
+        return min(n, end)
+
+    def _acc_worker(self, st, i, u):
+        try:
+            if st.get("dead"):
+                return None
+            data = self._seg_fetch(u)
+            if not data or st.get("dead"):
+                if not st.get("dead"):
+                    with st["lock"]:
+                        st["futs"].pop(u, None)
+                return None
+            with st["lock"]:
+                if st.get("dead"):
+                    return None
+                if u not in st["cache"]:
+                    st["cache"][u] = data
+                    st["bytes"] += len(data)
+                    if st["bytes"] > ACC_MAX_BYTES:
+                        prune = max(0, st["ahead"] - 6)
+                        for k in list(st["cache"].keys()):
+                            if st["bytes"] <= ACC_MAX_BYTES:
+                                break
+                            if st["idx"].get(k, 0) < prune:
+                                st["bytes"] -= len(st["cache"].pop(k))
+            return data
+        except Exception:
+            return None
+
+    def _acc_ensure(self, st, pos, limit=0):
+        """确保 [pos, pos+窗口) 内分片都已排队: 空闲就并发下发, 已缓存/在途不重复拉."""
+        if st.get("dead") or pos < 0:
+            return
+        end = self._acc_win_end(st, pos)
+        if limit > 0:
+            end = min(end, pos + limit)
+        urls = st["urls"]
+        with st["lock"]:
+            if pos > st["ahead"]:
+                st["ahead"] = pos
+            todo = []
+            for i in range(pos, end):
+                u = urls[i]
+                if u in st["cache"] or u in st["futs"]:
+                    continue
+                todo.append(u)
+            if todo and st.get("pool") is None:
+                try:
+                    import concurrent.futures as _cf
+                    st["pool"] = _cf.ThreadPoolExecutor(max_workers=ACC_WORKERS)
+                except Exception:
+                    st["pool"] = False
+            pool = st.get("pool")
+            if pool:
+                for u in todo:
+                    try:
+                        st["futs"][u] = pool.submit(self._acc_worker, st, st["idx"][u], u)
+                    except Exception:
+                        pass
+
+    def _proxy_m3u8(self, url):
+        """壳代理入口: 拉净化清单, 分片全部改写回壳代理, 排队窗口并发预取."""
+        body = ""
+        for k in range(3):
+            body = self._fetch(url, timeout=20)
+            if body and "#EXTM3U" in body[:600]:
+                break
+            time.sleep(0.3)
+        hop = 0
+        while body and "#EXT-X-STREAM-INF" in body and hop < 2:
+            sub = self._m3u8_first(body, url)
+            if not sub:
+                break
+            url = sub
+            hop += 1
+            body = self._fetch(url, timeout=20)
+        if not (body and "#EXTM3U" in body[:600]):
+            return [404, "text/plain", b"", ""]
+        out = []
+        urls = []
+        durs = []
+        cur = 4.0
+        for ln in body.split("\n"):
+            s = ln.strip()
+            if not s:
+                out.append(ln)
+                continue
+            if s.startswith("#"):
+                if s[:8].upper() == "#EXTINF:":
+                    try:
+                        cur = float(s[8:].split(",")[0].strip())
+                    except Exception:
+                        cur = 4.0
+                out.append(ln)
+                continue
+            if not s.lower().startswith("http"):
+                s = urllib.parse.urljoin(url, s)
+            urls.append(s)
+            durs.append(cur if cur > 0 else 4.0)
+            out.append("proxy://do=py&type=ts&url=" + urllib.parse.quote(s, safe=""))
+        st = self._acc_new_gen(urls, durs)
+        # 清单还在下发给壳子的空档, 先把头 4 片并发拉起来, 壳子来要首片时已在缓存/在途
+        self._acc_ensure(st, 0, 4)
+        self.log("acc m3u8: segs=%d" % len(urls))
+        return [200, "application/vnd.apple.mpegurl",
+                "\n".join(out).encode("utf-8"), ""]
+
+    def _proxy_ts(self, url):
+        """分片入口: 命中预取缓存秒回; 未命中则并入在途预取同一路, 绝不重复下两遍."""
+        st = getattr(self, "_acc", None)
+        data = None
+        pos = -1
+        if st:
+            with st["lock"]:
+                data = st["cache"].get(url)
+                pos = st["idx"].get(url, -1)
+        if data is not None:
+            if pos >= 0:
+                self._acc_ensure(st, pos)
+            return [200, "video/mp2t", data, ""]
+        if st and pos >= 0:
+            self._acc_ensure(st, pos)
+            with st["lock"]:
+                fut = st["futs"].get(url)
+            if fut is not None:
+                try:
+                    data = fut.result(timeout=20)
+                except Exception:
+                    data = None
+            if data is None:
+                with st["lock"]:
+                    data = st["cache"].get(url)
+        if data is None:
+            data = self._seg_fetch(url)
+        if not data:
+            return [404, "text/plain", b"", ""]
+        return [200, "video/mp2t", data, ""]
+
     def localProxy(self, param):
         try:
             url = ""
+            typ = ""
             if isinstance(param, dict):
                 url = param.get("url", "")
+                typ = param.get("type", "")
             else:
                 for pair in str(param).split("&"):
                     if "=" in pair:
                         k, v = pair.split("=", 1)
                         if k == "url":
                             url = v
+                        elif k == "type":
+                            typ = v
             if not url:
                 return [200, "image/jpeg", b"", ""]
             url = urllib.parse.unquote(url) if "%" in url else url
+            if typ == "m3u8":
+                return self._proxy_m3u8(url)
+            if typ == "ts":
+                return self._proxy_ts(url)
             url = self._fix_url(url)
             rsp = self.fetch(url, headers={"User-Agent": UA,
                                            "Referer": self.site_url + "/"}, timeout=15)
@@ -852,13 +1117,22 @@ class Spider(Spider):
             return [200, "image/jpeg", b"", ""]
 
     def isVideoFormat(self, url):
-        return ".m3u8" in url or ".mp4" in url or url.startswith("http")
+        u = str(url or "")
+        return ".m3u8" in u or ".mp4" in u or u.startswith("http") or u.startswith("proxy://")
 
     def manualVideoCheck(self):
         return False
 
     def destroy(self):
-        pass
+        st = getattr(self, "_acc", None)
+        if st:
+            try:
+                st["dead"] = True
+                if st.get("pool"):
+                    st["pool"].shutdown(wait=False)
+            except Exception:
+                pass
+        self._acc = None
 
     def close(self):
         self.destroy()
