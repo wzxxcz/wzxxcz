@@ -179,13 +179,33 @@ class Spider(Spider):
             self.init()
 
     def _rsp_text(self, rsp):
-        if hasattr(rsp, "text"):
-            return rsp.text or ""
-        if hasattr(rsp, "content"):
-            if isinstance(rsp.content, bytes):
-                return rsp.content.decode("utf-8", "ignore")
-            return str(rsp.content)
-        return str(rsp)
+        """兼容 TVBox base.fetch 的 Response/字符串/bytes 多种返回形态."""
+        if rsp is None:
+            return ""
+        try:
+            txt = getattr(rsp, "text", None)
+            if isinstance(txt, str) and txt:
+                return txt
+            if isinstance(txt, bytes) and txt:
+                return txt.decode("utf-8", "ignore")
+        except Exception:
+            pass
+        try:
+            c = getattr(rsp, "content", None)
+            if isinstance(c, bytes) and c:
+                return c.decode("utf-8", "ignore")
+            if isinstance(c, str) and c:
+                return c
+        except Exception:
+            pass
+        try:
+            if isinstance(rsp, str):
+                return rsp
+            if isinstance(rsp, bytes):
+                return rsp.decode("utf-8", "ignore")
+            return str(rsp)
+        except Exception:
+            return ""
 
     def _looks_ok(self, txt):
         if not txt:
@@ -199,7 +219,7 @@ class Spider(Spider):
         try:
             rsp = self.fetch(url, headers=h, timeout=timeout)
             txt = self._rsp_text(rsp)
-            if txt and self._looks_ok(txt):
+            if txt:
                 return txt
         except Exception as e:
             self.log("base.fetch fail: %s" % e)
@@ -217,14 +237,18 @@ class Spider(Spider):
                 self._session = sess
             r = sess.get(url, headers=h, timeout=timeout)
             r.encoding = "utf-8"
-            if r.status_code == 200 and self._looks_ok(r.text):
-                return r.text or ""
+            if r.status_code == 200 and r.text:
+                return r.text
         except Exception as e:
             self.log("requests fail: %s" % e)
         return ""
 
     def _fetch(self, url, timeout=20, headers=None):
-        """主域不通自动切永久发布页; 每个域的 Referer 同步切换, 零缓存."""
+        """主域不通自动切永久发布页; 每个域的 Referer 同步切换, 零缓存.
+
+        任何域只要返回非空内容即直接采用(绝不以页面特征误判丢弃有效响应),
+        仅在完全无响应时才切下一个域; 全失败兜底首个非空结果.
+        """
         self._ensure()
         h = dict(self.headers)
         if headers:
@@ -238,6 +262,7 @@ class Spider(Spider):
             path = "/" + path
         n = len(self.sites)
         start = self._try_idx % n
+        fallback = ""
         for k in range(n):
             idx = (start + k) % n
             host = self.sites[idx]
@@ -251,7 +276,7 @@ class Spider(Spider):
                 self.default_pic = host + "/assets/nopic.svg"
                 return txt
             self.log("fetch fail host=%s path=%s" % (host, path[:80]))
-        return ""
+        return fallback
 
     def _fix_url(self, url):
         if not url:
@@ -379,6 +404,10 @@ class Spider(Spider):
 
     def _warm_filters(self):
         """后台现抓筛选面板, 自愈首屏快照, 绝不阻塞首屏."""
+        if getattr(self, "_warm_busy", False):
+            return
+        self._warm_busy = True
+
         def _job():
             try:
                 for c in CLASSES:
@@ -390,49 +419,25 @@ class Spider(Spider):
                         FILTERS[tid] = rows
             except Exception as e:
                 self.log("warm filters: %s" % e)
+            finally:
+                self._warm_busy = False
+
         try:
             import threading as _th
             t = _th.Thread(target=_job)
             t.daemon = True
             t.start()
         except Exception:
-            pass
+            self._warm_busy = False
 
     def homeContent(self, filter=False):
-        h = self._fetch(self.site_url + "/", timeout=15)
+        # 首屏用实测快照秒开, 后台现抓7频道自愈; 绝不因现抓超时导致首页空白
+        h = self._fetch(self.site_url + "/", timeout=12)
         classes = self._parse_classes(h) if h else []
         if not classes:
             classes = list(CLASSES)
         if filter:
-            got = {}
-            try:
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    futs = {}
-                    for c in classes:
-                        tid = c["type_id"]
-                        path = "/list/46-1.html" if tid == "46" else "/list/%s.html" % tid
-                        futs[pool.submit(self._fetch,
-                                         self.site_url + path, 12)] = tid
-                    for fut, tid in futs.items():
-                        try:
-                            sh = fut.result()
-                        except Exception:
-                            sh = ""
-                        rows = self._parse_filters(sh, tid) if sh else []
-                        if rows:
-                            got[tid] = rows
-            except Exception:
-                got = {}
-            for tid in [c["type_id"] for c in classes]:
-                if tid not in got:
-                    path = "/list/46-1.html" if tid == "46" else "/list/%s.html" % tid
-                    sh = self._fetch(self.site_url + path, timeout=12)
-                    rows = self._parse_filters(sh, tid) if sh else []
-                    if rows:
-                        got[tid] = rows
-            for tid, rows in got.items():
-                FILTERS[tid] = rows
+            self._warm_filters()
         return {"class": classes, "filters": FILTERS}
 
     def homeVideoContent(self):
@@ -440,6 +445,8 @@ class Spider(Spider):
         i = h.find('<div class="grid">')
         zone = h[i:] if i >= 0 else h
         videos = self._parse_cards(zone[:60000])
+        if not videos and i >= 0:
+            videos = self._parse_cards(h[:120000])
         return {"list": videos[:21]}
 
     def categoryContent(self, tid, pg, filter, extend):
