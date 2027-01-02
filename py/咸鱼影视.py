@@ -89,6 +89,15 @@ LINE_META = {
     "zhuzhu4k": "咸鱼", "daqi4k": "玫瑰",
 }
 
+# player.js proxySrc 的净化白名单兜底(正常每次 detailContent 现抓 window.__CLEAN_HOSTS 覆盖)
+CLEAN_TOKENS = (
+    "ffzy", "feifei", "lzcdn", "lfthirtytwo", "lz15uu", "jisuzyv",
+    "wsyzym3u8", "dytt", "ffzyread", "lzcdn33v1", "phimgood",
+    "ryplay", "bfikuncdn", "maowushi", "lzv", "modujx", "cdnlz",
+    "lzfile", "guoluche", "360zyx", "taopianplay", "rstu6",
+    "xgplay", "lzcdnv",
+)
+
 _ADULT_WORDS = (
     "成人", "伦理", "乱伦", "色情", "性爱", "做爱", "艳照", "裸体",
     "AV大片", "午夜成人", "三级片", "风流寡妇", "肉体", "情欲",
@@ -574,6 +583,7 @@ class Spider(Spider):
                 vod = json.loads(jm.group(1))
             except Exception:
                 vod = None
+        self._load_play_conf(ph)
         if not vod:
             vod = self._detail_from_html(dh or ph, vid)
         # 评分以详情页 HTML 为准(VOD.score 常为 0.0)
@@ -607,7 +617,7 @@ class Spider(Spider):
             ep_strs = []
             for ep in eps:
                 t = self._clean(ep.get("t") or "") or ("第%d集" % (len(ep_strs) + 1))
-                u = str(ep.get("u") or "").replace("\\u0026", "&")
+                u = self._proxy_src(ep.get("u"), vod.get("id") or 0)
                 if u:
                     ep_strs.append("%s$%s" % (t, u))
             if ep_strs:
@@ -634,105 +644,61 @@ class Spider(Spider):
         raw = base64.b64encode(text.encode("utf-8")).decode("ascii")
         return raw.replace("+", "-").replace("/", "_").rstrip("=")
 
-    def _m3u8_first(self, txt, base):
-        """取清单首个媒体/子清单 URI, 兼容绝对/协议相对/根相对/路径相对."""
-        for row in txt.splitlines():
-            ln = row.strip().replace("&amp;", "&")
-            if not ln or ln.startswith("#"):
-                continue
-            if ln.startswith("//"):
-                return "https:" + ln
-            if ln.startswith("/"):
-                return self.site_url.rstrip("/") + ln
-            return urllib.parse.urljoin(base, ln)
-        return ""
-
-    def _probe_playable(self, url):
-        """现抓清单并实拉首分片, 确认真能出媒体数据; 零缓存."""
-        hdr = {"User-Agent": UA, "Referer": self.site_url.rstrip("/") + "/"}
+    def _load_play_conf(self, html):
+        """现抓详情页注入的 __CLEAN_HOSTS / CLEAN_OFF, 与网站后台即时同步, 零缓存."""
+        text = str(html or "")
         try:
-            rsp = self.fetch(url, headers=hdr, timeout=8)
-            txt = self._rsp_text(rsp)
-            if "#EXTM3U" not in txt[:300]:
-                return False
-            seg = self._m3u8_first(txt, url)
-            if not seg:
-                return False
-            sr = self.fetch(seg, headers=hdr, timeout=8)
-            body = getattr(sr, "content", None)
-            if not isinstance(body, bytes):
-                body = self._rsp_text(sr).encode("utf-8", "ignore")
-            if len(body) < 8192:
-                return False
-            low = body[:200].lower()
-            if (b"<html" in low or b"not a media segment" in low
-                    or b"#extm3u" in low or b"<?xml" in low):
-                return False
-            return True
+            m = re.search(r"window\.__CLEAN_HOSTS\s*=\s*(\[[\s\S]*?\])", text)
+            if m:
+                arr = json.loads(m.group(1))
+                if isinstance(arr, list) and arr:
+                    self._clean_tokens = [str(x) for x in arr if x]
         except Exception:
-            return False
+            pass
+        try:
+            m = re.search(r"\bCLEAN_OFF\s*=\s*(\d+)", text)
+            if m:
+                self._clean_off = int(m.group(1))
+        except Exception:
+            pass
+
+    def _proxy_src(self, u, vod_id=0):
+        """逐条复刻 player.js 的 proxySrc(): 网站怎么播, PY 就怎么播.
+
+        网站对命中 __CLEAN_HOSTS 的源(快/备用/魔都/爱坤等)走 /clean.php 净化清单,
+        分片直连源站; 对 rstu6.com / tscjzy.com(索尼)走 /m3u8proxy.php?...&seg=direct
+        清单, 分片直连; 对 http 源走 /m3u8proxy.php 反代. 不做 PY 侧探测或改写域名,
+        避免沙箱网络与真机网络差异把正确线路剔掉.
+        """
+        raw = str(u or "").replace("&amp;", "&").replace("\\u0026", "&")
+        if not raw:
+            return ""
+        host = self.site_url.rstrip("/")
+        hd = (urllib.parse.urlparse(host).hostname or "").lower()
+        p = urllib.parse.urlparse(raw)
+        if ((p.hostname or "").lower() in (hd, "www.xianyu8.my", "xianyu8yingshi.top")
+                and p.path in ("/clean.php", "/m3u8proxy.php")):
+            return raw
+        raw = re.sub(r"^https?://(?:www\.)?jxw888\.cn/", "/", raw, flags=re.I)
+        if raw.startswith("/"):
+            raw = host + raw
+        p = urllib.parse.urlparse(raw)
+        if re.match(r"^/fenzhu/play(?:\.mp4|\.m3u8)?\?", p.path, re.I):
+            return raw
+        if raw.lower().startswith("http://"):
+            return host + "/m3u8proxy.php?u=" + self._b64url(raw)
+        if getattr(self, "_clean_off", 0):
+            return raw
+        tokens = getattr(self, "_clean_tokens", None) or CLEAN_TOKENS
+        h = (p.hostname or "").lower()
+        if re.search(r"(^|\.)(rstu6\.com|tscjzy\.com)$", h):
+            return host + "/m3u8proxy.php?u=" + self._b64url(raw) + "&seg=direct"
+        if not any(t in h for t in tokens):
+            return raw
+        return host + "/clean.php?h=" + raw.encode("utf-8").hex() + "&v=" + str(vod_id or 0)
 
     def _resolve_m3u8(self, raw, vod_id=0):
-        """构造与网站播放器同链路的候选, 并实时挑出真能播的同源代理清单.
-
-        网站 player.js 的 proxySrc 对备用(wsym3u8)/爱坤/快等走 clean.php 净化代理,
-        对索尼(snm3u8 -> rstu6.com / tscjzy.com)走 m3u8proxy.php 反代;
-        裸链在电视盒子上会因跨域签名/国内 CDN 超时而播不了, 必须走同源代理.
-        索尼源主清单域与分片域不同(rstu6 -> snv16.tscjzy.com), 需按分片域
-        生成反代清单, 让全部分片走本站 m3u8proxy 反代.
-        """
-        host = self.site_url.rstrip("/")
-        raw = str(raw or "").replace("&amp;", "&")
-        if ".m3u8" not in raw.lower():
-            return raw
-        hdr = {"User-Agent": UA, "Referer": host + "/"}
-        sub = ""
-        real = ""
-        txt = ""
-        try:
-            rsp = self.fetch(raw, headers=hdr, timeout=8)
-            txt = self._rsp_text(rsp)
-            if "#EXTM3U" in txt[:300]:
-                if "#EXT-X-STREAM-INF" in txt:
-                    first = self._m3u8_first(txt, raw)
-                    if first:
-                        sub = first
-                        r2 = self.fetch(sub, headers=hdr, timeout=8)
-                        t2 = self._rsp_text(r2)
-                        if "#EXTM3U" in t2[:300]:
-                            txt = t2
-                        else:
-                            sub = ""
-                else:
-                    sub = raw
-                if sub:
-                    seg = self._m3u8_first(txt, sub)
-                    if seg:
-                        sh = urllib.parse.urlparse(seg).hostname or ""
-                        bh = urllib.parse.urlparse(sub).hostname or ""
-                        if sh and bh and sh != bh:
-                            real = sub.replace("://" + bh + "/", "://" + sh + "/", 1)
-        except Exception as e:
-            self.log("resolve m3u8 fail: %s" % e)
-        if not sub:
-            sub = raw
-        p_sub = host + "/m3u8proxy.php?u=" + self._b64url(sub)
-        p_real = (host + "/m3u8proxy.php?u=" + self._b64url(real)) if real else ""
-        clean = host + "/clean.php?h=" + raw.encode("utf-8").hex() + "&v=" + str(vod_id or 0)
-        cands = []
-        if re.search(r"(rstu6|tscjzy)", raw, re.I) and p_real:
-            order = [p_real, p_real + "&seg=direct", real, p_sub, p_sub + "&seg=direct", clean, sub]
-        elif "wsyzym3u8" in raw.lower():
-            order = [clean, p_sub, p_sub + "&seg=direct", sub, p_real, p_real + "&seg=direct"]
-        else:
-            order = [clean, p_sub, p_real, p_sub + "&seg=direct", p_real + "&seg=direct", real, sub]
-        for u in order:
-            if u and u not in cands:
-                cands.append(u)
-        for c in cands[:5]:
-            if self._probe_playable(c):
-                return c
-        return cands[0] if cands else raw
+        return self._proxy_src(raw, vod_id)
 
     def playerContent(self, flag, id, vipFlags):
         url = str(id or "").replace("&amp;", "&")
@@ -742,6 +708,7 @@ class Spider(Spider):
             if im:
                 ph = self._fetch(self.site_url + "/detail/%s-1-0.html" % im.group(1),
                                  timeout=20)
+                self._load_play_conf(ph)
                 jm = _RE_VOD_JSON.search(ph or "")
                 if jm:
                     try:
@@ -767,7 +734,8 @@ class Spider(Spider):
             "parse": 0,
             "playUrl": "",
             "url": url,
-            "header": {"User-Agent": UA},
+            "header": {"User-Agent": UA,
+                       "Referer": self.site_url.rstrip("/") + "/"},
         }
 
     def localProxy(self, param):
