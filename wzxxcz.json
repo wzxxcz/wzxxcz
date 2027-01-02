@@ -287,6 +287,12 @@
             "ext": "https://gitee.com/wzbdyr/hqds/raw/master/lib/live.json"
         },
         {
+            "key": "tmxk2020",
+            "name": "📺tmxk2020",
+            "type": 3,
+            "api": "https://gh-proxy.org/https://raw.githubusercontent.com/tmxk2020/ysp-live/refs/heads/main/ysp-live-v20261125.py"
+        },
+        {
             "key": "央视片库",
             "name": "🇨🇳央视大全",
             "type": 3,
