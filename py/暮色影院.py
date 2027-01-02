@@ -695,9 +695,6 @@ class Spider(Spider):
 
         j = self._api_post(params)
         raw = j.get("list") if isinstance(j.get("list"), list) else []
-        ajax = j.get("ajax") if isinstance(j.get("ajax"), dict) else {}
-        # 卡片副标题模式与网站 HTML.Title(ajax.vod_bottom, data) 完全一致
-        bottom = str(ajax.get("vod_bottom") or "3")
         videos = []
         for it in raw:
             name = str(it.get("vod_name") or "")
@@ -709,19 +706,15 @@ class Spider(Spider):
             pic = self._fix_url(it.get("vod_pic") or "")
             if not it.get("vod_pic"):
                 pic = self.default_pic
-            if bottom == "2":
-                sub = str(it.get("vod_sub") or "") or str(it.get("vod_actor") or "")
-            elif bottom == "4":
-                sub = str(it.get("vod_remarks") or "") or str(it.get("vod_serial") or "")
-            else:
-                sub = str(it.get("vod_blurb") or "") or str(it.get("vod_actor") or "")
-            sub = self._clean(sub)
-            score = str(it.get("vod_score") or "")
+            # 卡片评分与网站 HTML.tag 完全一致: 豆瓣分>1 优先, 否则站点评分
+            douban = float(it.get("vod_douban_score") or 0)
+            score = (str(it.get("vod_douban_score") or "") if douban > 1
+                     else str(it.get("vod_score") or ""))
             videos.append({
                 "vod_id": "/vod/%s.html" % vid,
                 "vod_name": name,
                 "vod_pic": pic,
-                "vod_remarks": sub,
+                "vod_remarks": score,
                 "vod_score": score,
             })
         limit = int(j.get("limit") or 40)
