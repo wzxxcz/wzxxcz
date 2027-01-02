@@ -79,7 +79,7 @@ DEFAULT_PIC = HOST + "/static/ds3/img/null.png"
 
 INTRO_PREFIX = "🍊小橙子为您介绍剧情👉请不要相信视频中的广告，以免上当受骗！"
 
-# 网站首页导航实测快照(首屏零网络秒开), 后台每次现抓首页导航自愈
+# 网站首页导航一级频道实测快照(仅7个, 与网站导航完全一致; 每次 homeContent 现抓覆盖)
 CLASSES = [
     {"type_id": "63", "type_name": "电影"},
     {"type_id": "64", "type_name": "电视剧"},
@@ -88,50 +88,28 @@ CLASSES = [
     {"type_id": "67", "type_name": "短剧"},
     {"type_id": "68", "type_name": "纪录片"},
     {"type_id": "127", "type_name": "体育赛事"},
-    {"type_id": "70", "type_name": "剧情片"},
-    {"type_id": "71", "type_name": "动作片"},
-    {"type_id": "73", "type_name": "喜剧片"},
-    {"type_id": "81", "type_name": "科幻片"},
-    {"type_id": "75", "type_name": "恐怖片"},
-    {"type_id": "77", "type_name": "惊悚片"},
-    {"type_id": "79", "type_name": "爱情片"},
-    {"type_id": "83", "type_name": "悬疑片"},
-    {"type_id": "94", "type_name": "犯罪片"},
-    {"type_id": "84", "type_name": "国产剧"},
-    {"type_id": "85", "type_name": "港剧"},
-    {"type_id": "86", "type_name": "韩剧"},
-    {"type_id": "87", "type_name": "日剧"},
-    {"type_id": "88", "type_name": "泰剧"},
-    {"type_id": "89", "type_name": "台剧"},
-    {"type_id": "90", "type_name": "欧美剧"},
-    {"type_id": "117", "type_name": "欧美动漫"},
-    {"type_id": "118", "type_name": "日韩动漫"},
-    {"type_id": "120", "type_name": "国产动漫"},
-    {"type_id": "123", "type_name": "其他动漫"},
-    {"type_id": "97", "type_name": "大陆综艺"},
-    {"type_id": "98", "type_name": "港台综艺"},
-    {"type_id": "100", "type_name": "日韩综艺"},
-    {"type_id": "102", "type_name": "欧美综艺"},
-    {"type_id": "110", "type_name": "重生民国"},
-    {"type_id": "105", "type_name": "穿越现代"},
-    {"type_id": "106", "type_name": "反转爽剧"},
-    {"type_id": "107", "type_name": "言情总裁"},
-    {"type_id": "108", "type_name": "现代都市"},
-    {"type_id": "109", "type_name": "古装仙侠"},
 ]
 
-# 子分类 -> 父级频道 tid (筛选面板与父级完全一致)
+# 筛选面板"分类"行: 父级频道 -> 子频道tid与名称(网络不可达时兜底, 每次现抓覆盖)
+_SUBS = {
+    "63": [("70", "剧情片"), ("71", "动作片"), ("73", "喜剧片"),
+           ("81", "科幻片"), ("75", "恐怖片"), ("77", "惊悚片"),
+           ("79", "爱情片"), ("83", "动画电影"), ("94", "战争片")],
+    "64": [("84", "国产剧"), ("85", "港剧"), ("86", "韩剧"), ("87", "日剧"),
+           ("88", "泰剧"), ("89", "台剧"), ("90", "欧美剧"), ("92", "其他剧")],
+    "66": [("97", "大陆综艺"), ("98", "港台综艺"), ("100", "日韩综艺"),
+           ("102", "欧美综艺")],
+    "65": [("117", "欧美动漫"), ("118", "日韩动漫"), ("120", "国产动漫"),
+           ("123", "其他动漫")],
+    "67": [("110", "重生民国"), ("105", "穿越现代"), ("106", "反转爽剧"),
+           ("107", "言情总裁"), ("108", "现代都市"), ("109", "古装仙侠"),
+           ("111", "悬疑烧脑")],
+    "127": [("128", "篮球"), ("129", "足球"), ("130", "网球"), ("131", "斯诺克")],
+}
 _PARENT = {}
-for _t in ("70", "71", "73", "81", "75", "77", "79", "83", "94"):
-    _PARENT[_t] = "63"
-for _t in ("84", "85", "86", "87", "88", "89", "90"):
-    _PARENT[_t] = "64"
-for _t in ("117", "118", "120", "123"):
-    _PARENT[_t] = "65"
-for _t in ("97", "98", "100", "102"):
-    _PARENT[_t] = "66"
-for _t in ("110", "105", "106", "107", "108", "109"):
-    _PARENT[_t] = "67"
+for _par, _items in _SUBS.items():
+    for _tid, _nm in _items:
+        _PARENT[_tid] = _par
 
 # 一级频道筛选实测快照(网络不可达时兜底), homeContent(filter=True) 每次现抓覆盖
 _AREAS = ["全部", "中国大陆", "中国香港", "中国台湾", "美国", "英国", "法国",
@@ -154,14 +132,25 @@ def _opt_row(key, name, vals):
             "value": [{"n": x, "v": "" if x == "全部" else x} for x in vals]}
 
 
+def _cat_row(tid):
+    items = [{"n": "全部", "v": str(tid)}]
+    for sub, nm in _SUBS.get(str(tid), []):
+        items.append({"n": nm, "v": sub})
+    return {"key": "type", "name": "分类", "value": items}
+
+
 FILTERS = {
-    "63": [_opt_row("area", "地区", _AREAS), _opt_row("year", "年份", _YEARS), _sort_row()],
-    "64": [_opt_row("class", "类型", _TYPES), _opt_row("year", "年份", _YEARS), _sort_row()],
-    "65": [_opt_row("class", "类型", _TYPES), _opt_row("year", "年份", _YEARS), _sort_row()],
-    "66": [_opt_row("year", "年份", _YEARS), _sort_row()],
-    "67": [_sort_row()],
-    "68": [_opt_row("area", "地区", _AREAS), _opt_row("lang", "语言", _LANGS), _sort_row()],
-    "127": [_sort_row()],
+    "63": [_cat_row("63"), _opt_row("area", "地区", _AREAS),
+           _opt_row("year", "年份", _YEARS), _sort_row()],
+    "64": [_cat_row("64"), _opt_row("class", "类型", _TYPES),
+           _opt_row("year", "年份", _YEARS), _sort_row()],
+    "66": [_cat_row("66"), _opt_row("year", "年份", _YEARS), _sort_row()],
+    "65": [_cat_row("65"), _opt_row("class", "类型", _TYPES),
+           _opt_row("year", "年份", _YEARS), _sort_row()],
+    "67": [_cat_row("67"), _sort_row()],
+    "68": [_opt_row("area", "地区", _AREAS), _opt_row("lang", "语言", _LANGS),
+           _sort_row()],
+    "127": [_cat_row("127"), _sort_row()],
 }
 for _sub, _par in _PARENT.items():
     FILTERS[_sub] = FILTERS[_par]
@@ -479,9 +468,12 @@ class Spider(Spider):
 
     # ---------- 首页 ----------
     def _parse_classes(self, html):
+        """只取头部导航一级影片频道(与网站导航数量/顺序/名称完全一致)."""
+        i = html.find('class="head-nav')
+        zone = html[i:html.find("</ul>", i)] if i >= 0 else html
         classes = []
         seen = set()
-        for m in _RE_NAV_A.finditer(html):
+        for m in _RE_NAV_A.finditer(zone):
             tid = m.group(1)
             nm = self._clean(_RE_EM.sub("", m.group(2)))
             if not nm or nm in ("首页", "更多") or tid in seen:
@@ -501,9 +493,22 @@ class Spider(Spider):
         zone = html[i:j if j > i else len(html)]
         rows = []
         seen = set()
+        subs = []
         for rm in _RE_FILTER_ROW.finditer(zone):
             rname = self._clean(rm.group(1))
             body = rm.group(2)
+            if rname == "频道":
+                continue
+            if rname == "分类":
+                # 子频道筛选行: 选项 href 为 /vodshow/id/{subtid}.html
+                for sm in re.finditer(
+                        r'<a[^>]*href="/vodshow/id/(\d+)\.html"[^>]*>([\s\S]*?)</a>',
+                        body, re.I):
+                    sid = sm.group(1)
+                    sname = self._clean(sm.group(2))
+                    if sid and sid not in [x[0] for x in subs]:
+                        subs.append((sid, sname))
+                continue
             opts = []
             opt_seen = set()
             dim = ""
@@ -526,6 +531,11 @@ class Spider(Spider):
                     opts.insert(0, {"n": "全部", "v": ""})
                 rows.append({"key": dim, "name": rname or _DIM_NAMES.get(dim, dim),
                              "value": opts})
+        if subs:
+            _SUBS[str(tid)] = subs
+            for sid, _nm in subs:
+                _PARENT[sid] = str(tid)
+            rows.insert(0, _cat_row(tid))
         sorts = []
         for sm in re.finditer(
                 r'<a[^>]*data-type="(time|hits|score)"[^>]*>([\s\S]*?)</a>',
@@ -542,7 +552,7 @@ class Spider(Spider):
         """后台线程现抓一级频道筛选面板, 自愈首屏快照; 绝不阻塞首屏."""
         def _job():
             try:
-                for c in CLASSES[:7]:
+                for c in CLASSES:
                     tid = c["type_id"]
                     h = self._fetch("/vodshow/id/%s.html" % tid, timeout=12)
                     if h and 'id="dataList"' in h:
@@ -563,10 +573,11 @@ class Spider(Spider):
             pass
 
     def homeContent(self, filter=False):
-        classes = list(CLASSES)
+        home = self._fetch("/", timeout=15)
+        classes = self._parse_classes(home) or list(CLASSES)
         if filter:
             # 按一级频道现抓筛选面板(与网站逐项一致), 并发提速
-            tops = [c["type_id"] for c in classes if c["type_id"] not in _PARENT]
+            tops = [c["type_id"] for c in classes]
             got = {}
             try:
                 from concurrent.futures import ThreadPoolExecutor
@@ -670,6 +681,10 @@ class Spider(Spider):
             extend = {}
         page = int(pg) if pg else 1
         params = {"type": str(tid), "page": str(page)}
+        # "分类"筛选行选中的是子频道tid, 与网站 /vodshow/id/{subtid}.html 一致
+        sub_tid = str(extend.get("type") or "").strip()
+        if sub_tid.isdigit():
+            params["type"] = sub_tid
         for k in _FILTER_KEYS + ("by",):
             v = extend.get(k)
             if v is None:
@@ -680,6 +695,9 @@ class Spider(Spider):
 
         j = self._api_post(params)
         raw = j.get("list") if isinstance(j.get("list"), list) else []
+        ajax = j.get("ajax") if isinstance(j.get("ajax"), dict) else {}
+        # 卡片副标题模式与网站 HTML.Title(ajax.vod_bottom, data) 完全一致
+        bottom = str(ajax.get("vod_bottom") or "3")
         videos = []
         for it in raw:
             name = str(it.get("vod_name") or "")
@@ -691,16 +709,14 @@ class Spider(Spider):
             pic = self._fix_url(it.get("vod_pic") or "")
             if not it.get("vod_pic"):
                 pic = self.default_pic
-            sub = ""
-            if it.get("vod_sub"):
-                sub = str(it.get("vod_sub"))
-            elif it.get("vod_blurb"):
-                sub = self._clean(str(it.get("vod_blurb")))[:60]
-            elif it.get("vod_remarks"):
-                sub = str(it.get("vod_remarks"))
+            if bottom == "2":
+                sub = str(it.get("vod_sub") or "") or str(it.get("vod_actor") or "")
+            elif bottom == "4":
+                sub = str(it.get("vod_remarks") or "") or str(it.get("vod_serial") or "")
+            else:
+                sub = str(it.get("vod_blurb") or "") or str(it.get("vod_actor") or "")
+            sub = self._clean(sub)
             score = str(it.get("vod_score") or "")
-            if score and score != "0.0" and not sub:
-                sub = score
             videos.append({
                 "vod_id": "/vod/%s.html" % vid,
                 "vod_name": name,
@@ -709,7 +725,8 @@ class Spider(Spider):
                 "vod_score": score,
             })
         limit = int(j.get("limit") or 40)
-        pagecount = int(j.get("pagecount") or 1)
+        pagecount = (int(j["pagecount"]) if j.get("pagecount") not in (None, "")
+                     else 1)
         total = int(j.get("total") or len(raw))
         self.log("category tid=%s pg=%d list=%d pagecount=%d total=%d"
                  % (tid, page, len(videos), pagecount, total))
