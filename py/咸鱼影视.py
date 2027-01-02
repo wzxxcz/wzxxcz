@@ -622,6 +622,29 @@ class Spider(Spider):
         }]}
 
     # ---------- 播放 ----------
+    def _resolve_m3u8(self, url):
+        """把 master m3u8 展开为真实子 m3u8 绝对地址(同网站 hls.js 行为).
+
+        本站 wsym3u8/snm3u8 等线路的首层 m3u8 是 master, 且子路径为相对地址
+        (如 2000k_1080/hls/index.m3u8, BANDWIDTH=128), TVBox 直接播 master
+        会无法秒播; 展开成绝对子 m3u8 后与网站一致秒播. 零缓存, 失败原样返回.
+        """
+        if ".m3u8" not in url.lower():
+            return url
+        try:
+            rsp = self.fetch(url, headers={"User-Agent": UA}, timeout=8)
+            txt = self._rsp_text(rsp)
+            if "#EXTM3U" in txt and "#EXT-X-STREAM-INF" in txt:
+                lines = [x.strip() for x in txt.splitlines() if x.strip()]
+                for i, ln in enumerate(lines):
+                    if ln.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
+                        sub = lines[i + 1]
+                        if sub and not sub.startswith("#"):
+                            return urllib.parse.urljoin(url, sub.replace("&amp;", "&"))
+        except Exception as e:
+            self.log("resolve m3u8 fail: %s" % e)
+        return url
+
     def playerContent(self, flag, id, vipFlags):
         url = str(id or "").replace("&amp;", "&")
         if "/detail/" in url and not re.search(r"\.(m3u8|mp4)(\?|$)", url, re.I):
@@ -648,6 +671,7 @@ class Spider(Spider):
                         pass
         if url and not url.startswith("http"):
             url = self._fix_url(url)
+        url = self._resolve_m3u8(url)
         return {
             "parse": 0,
             "playUrl": "",
