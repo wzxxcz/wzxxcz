@@ -11,6 +11,7 @@
 import re
 import sys
 import json
+import time
 import base64
 import urllib.parse
 
@@ -617,7 +618,7 @@ class Spider(Spider):
             ep_strs = []
             for ep in eps:
                 t = self._clean(ep.get("t") or "") or ("第%d集" % (len(ep_strs) + 1))
-                u = self._proxy_src(ep.get("u"), vod.get("id") or 0)
+                u = str(ep.get("u") or "").replace("\\u0026", "&")
                 if u:
                     ep_strs.append("%s$%s" % (t, u))
             if ep_strs:
@@ -697,8 +698,146 @@ class Spider(Spider):
             return raw
         return host + "/clean.php?h=" + raw.encode("utf-8").hex() + "&v=" + str(vod_id or 0)
 
+    def _m3u8_first(self, txt, base):
+        """取清单首个媒体/子清单 URI, 兼容绝对/协议相对/根相对/路径相对."""
+        for row in str(txt or "").splitlines():
+            ln = row.strip().replace("&amp;", "&")
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.startswith("//"):
+                return "https:" + ln
+            if ln.startswith("/"):
+                return self.site_url.rstrip("/") + ln
+            return urllib.parse.urljoin(base, ln)
+        return ""
+
+    def _probe_score(self, cand, hdr):
+        """真机本地现抓清单+首片测速, 返回耗时评分; 失败返回 None. 零缓存.
+
+        TVBox/IJK/ExoPlayer(ffmpeg hls.c) 要求分片 URL 以 .ts/.m4s/.mp4 结尾,
+        形如 /m3u8proxy.php?u=<b64> 的无后缀分片会被 allowed_segment_extensions
+        直接拒播, 这类候选一律淘汰(网站 hls.js 不校验后缀才没暴露).
+        """
+        try:
+            r = self.fetch(cand, headers=hdr, timeout=4)
+            txt = self._rsp_text(r)
+            if "#EXTM3U" not in txt[:300]:
+                return None
+            segs = [x.strip().replace("&amp;", "&") for x in txt.splitlines()
+                    if x.strip() and not x.startswith("#")]
+            if len(segs) < 2:
+                return None
+            for s in segs[:5]:
+                if not re.search(r"\.(ts|m4s|mp4)(\?|$)", s, re.I):
+                    return None
+            seg = self._m3u8_first(txt, cand)
+            if not seg:
+                return None
+            h2 = dict(hdr)
+            h2["Range"] = "bytes=0-65535"
+            t0 = time.time()
+            sr = self.fetch(seg, headers=h2, timeout=4)
+            dt = time.time() - t0
+            body = getattr(sr, "content", None)
+            if not isinstance(body, bytes):
+                body = self._rsp_text(sr).encode("utf-8", "ignore")
+            st = int(getattr(sr, "status_code", 200) or 200)
+            if st not in (200, 206) or len(body) < 8192:
+                return None
+            low = body[:200].lower()
+            if (b"<html" in low or b"not a media segment" in low
+                    or b"#extm3u" in low or b"<?xml" in low):
+                return None
+            return dt + (0 if len(body) >= 32768 else 4)
+        except Exception:
+            return None
+
+    def _play_candidates(self, raw, vod_id=0):
+        """围绕网站原链路, 构造同内容的所有可播形态(单层/换域/站内反代)."""
+        host = self.site_url.rstrip("/")
+        raw = str(raw or "").replace("&amp;", "&").replace("\\u0026", "&")
+        cands = []
+
+        def add(u):
+            if u and u not in cands:
+                cands.append(u)
+
+        # 首位永远是与网站 player.js 完全一致的链路
+        add(self._proxy_src(raw, vod_id))
+        if ".m3u8" in raw.lower():
+            try:
+                hdr = {"User-Agent": UA}
+                r = self.fetch(raw, headers=hdr, timeout=5)
+                txt = self._rsp_text(r)
+                if "#EXTM3U" in txt[:300]:
+                    sub = raw
+                    if "#EXT-X-STREAM-INF" in txt:
+                        sub = self._m3u8_first(txt, raw) or raw
+                    add(sub)
+                    if sub != raw:
+                        r2 = self.fetch(sub, headers=hdr, timeout=5)
+                        t2 = self._rsp_text(r2)
+                        if "#EXTM3U" in t2[:300]:
+                            seg = self._m3u8_first(t2, sub)
+                            if seg:
+                                sh = urllib.parse.urlparse(seg).hostname or ""
+                                bh = urllib.parse.urlparse(sub).hostname or ""
+                                if sh and bh and sh != bh:
+                                    add(sub.replace("://" + bh + "/", "://" + sh + "/", 1))
+                        else:
+                            sub = ""
+                    if sub:
+                        b = self._b64url(sub)
+                        add(host + "/m3u8proxy.php?u=" + b + "&seg=direct")
+            except Exception:
+                pass
+        if "http" in raw.lower() and "xianyu8.my" not in raw and "xianyu8yingshi.top" not in raw:
+            add(host + "/clean.php?h=" + raw.encode("utf-8").hex() + "&v=" + str(vod_id or 0))
+        # 换域后的单层裸链也配 seg=direct 反代候选(保证分片仍是 .ts 绝对地址)
+        extra = [c for c in cands
+                 if c.startswith("http")
+                 and "xianyu8.my" not in c
+                 and "xianyu8yingshi.top" not in c
+                 and "/m3u8proxy.php" not in c]
+        for e in extra[:2]:
+            b = self._b64url(e)
+            add(host + "/m3u8proxy.php?u=" + b + "&seg=direct")
+        return cands[:8]
+
     def _resolve_m3u8(self, raw, vod_id=0):
-        return self._proxy_src(raw, vod_id)
+        """网站链路快检优先, 不通才在真机本地并发实测切换可播链路.
+
+        所有候选都强制分片 URL 以 .ts/.m4s/.mp4 结尾, 规避 ffmpeg hls.c
+        allowed_segment_extensions 拒播(浏览器 hls.js 不校验后缀才没暴露).
+        """
+        if ".m3u8" not in str(raw or "").lower():
+            return self._proxy_src(raw, vod_id)
+        cands = self._play_candidates(raw, vod_id)
+        if not cands:
+            return raw
+        hdr = {"User-Agent": UA, "Referer": self.site_url.rstrip("/") + "/"}
+        # 网站链路快检通过 -> 秒返回, 与网站逐字符一致
+        if self._probe_score(cands[0], hdr) is not None:
+            return cands[0]
+        if len(cands) <= 1:
+            return cands[0]
+        best = None
+        best_sc = 1e9
+        try:
+            import concurrent.futures as _cf
+            ex = _cf.ThreadPoolExecutor(max_workers=min(5, len(cands) - 1))
+            futs = {ex.submit(self._probe_score, c, hdr): c for c in cands[1:]}
+            try:
+                for fut in _cf.as_completed(futs, timeout=5):
+                    sc = fut.result()
+                    if sc is not None and sc < best_sc:
+                        best_sc, best = sc, futs[fut]
+            except Exception:
+                pass
+            ex.shutdown(wait=False)
+        except Exception as e:
+            self.log("probe fail: %s" % e)
+        return best or cands[0]
 
     def playerContent(self, flag, id, vipFlags):
         url = str(id or "").replace("&amp;", "&")
