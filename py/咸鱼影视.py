@@ -11,6 +11,7 @@
 import re
 import sys
 import json
+import base64
 import urllib.parse
 
 sys.path.append('..')
@@ -629,31 +630,113 @@ class Spider(Spider):
         }]}
 
     # ---------- 播放 ----------
-    def _resolve_m3u8(self, url):
-        """把 master m3u8 展开为真实子 m3u8 绝对地址(同网站 hls.js 行为).
+    def _b64url(self, text):
+        raw = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        return raw.replace("+", "-").replace("/", "_").rstrip("=")
 
-        本站 wsym3u8/snm3u8 等线路的首层 m3u8 是 master, 且子路径为相对地址
-        (如 2000k_1080/hls/index.m3u8, BANDWIDTH=128), TVBox 直接播 master
-        会无法秒播; 展开成绝对子 m3u8 后与网站一致秒播. 零缓存, 失败原样返回.
-        """
-        if ".m3u8" not in url.lower():
-            return url
+    def _m3u8_first(self, txt, base):
+        """取清单首个媒体/子清单 URI, 兼容绝对/协议相对/根相对/路径相对."""
+        for row in txt.splitlines():
+            ln = row.strip().replace("&amp;", "&")
+            if not ln or ln.startswith("#"):
+                continue
+            if ln.startswith("//"):
+                return "https:" + ln
+            if ln.startswith("/"):
+                return self.site_url.rstrip("/") + ln
+            return urllib.parse.urljoin(base, ln)
+        return ""
+
+    def _probe_playable(self, url):
+        """现抓清单并实拉首分片, 确认真能出媒体数据; 零缓存."""
+        hdr = {"User-Agent": UA, "Referer": self.site_url.rstrip("/") + "/"}
         try:
-            rsp = self.fetch(url, headers={"User-Agent": UA}, timeout=8)
+            rsp = self.fetch(url, headers=hdr, timeout=8)
             txt = self._rsp_text(rsp)
-            if "#EXTM3U" in txt and "#EXT-X-STREAM-INF" in txt:
-                lines = [x.strip() for x in txt.splitlines() if x.strip()]
-                for i, ln in enumerate(lines):
-                    if ln.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
-                        sub = lines[i + 1]
-                        if sub and not sub.startswith("#"):
-                            return urllib.parse.urljoin(url, sub.replace("&amp;", "&"))
+            if "#EXTM3U" not in txt[:300]:
+                return False
+            seg = self._m3u8_first(txt, url)
+            if not seg:
+                return False
+            sr = self.fetch(seg, headers=hdr, timeout=8)
+            body = getattr(sr, "content", None)
+            if not isinstance(body, bytes):
+                body = self._rsp_text(sr).encode("utf-8", "ignore")
+            if len(body) < 8192:
+                return False
+            low = body[:200].lower()
+            if (b"<html" in low or b"not a media segment" in low
+                    or b"#extm3u" in low or b"<?xml" in low):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _resolve_m3u8(self, raw, vod_id=0):
+        """构造与网站播放器同链路的候选, 并实时挑出真能播的同源代理清单.
+
+        网站 player.js 的 proxySrc 对备用(wsym3u8)/爱坤/快等走 clean.php 净化代理,
+        对索尼(snm3u8 -> rstu6.com / tscjzy.com)走 m3u8proxy.php 反代;
+        裸链在电视盒子上会因跨域签名/国内 CDN 超时而播不了, 必须走同源代理.
+        索尼源主清单域与分片域不同(rstu6 -> snv16.tscjzy.com), 需按分片域
+        生成反代清单, 让全部分片走本站 m3u8proxy 反代.
+        """
+        host = self.site_url.rstrip("/")
+        raw = str(raw or "").replace("&amp;", "&")
+        if ".m3u8" not in raw.lower():
+            return raw
+        hdr = {"User-Agent": UA, "Referer": host + "/"}
+        sub = ""
+        real = ""
+        txt = ""
+        try:
+            rsp = self.fetch(raw, headers=hdr, timeout=8)
+            txt = self._rsp_text(rsp)
+            if "#EXTM3U" in txt[:300]:
+                if "#EXT-X-STREAM-INF" in txt:
+                    first = self._m3u8_first(txt, raw)
+                    if first:
+                        sub = first
+                        r2 = self.fetch(sub, headers=hdr, timeout=8)
+                        t2 = self._rsp_text(r2)
+                        if "#EXTM3U" in t2[:300]:
+                            txt = t2
+                        else:
+                            sub = ""
+                else:
+                    sub = raw
+                if sub:
+                    seg = self._m3u8_first(txt, sub)
+                    if seg:
+                        sh = urllib.parse.urlparse(seg).hostname or ""
+                        bh = urllib.parse.urlparse(sub).hostname or ""
+                        if sh and bh and sh != bh:
+                            real = sub.replace("://" + bh + "/", "://" + sh + "/", 1)
         except Exception as e:
             self.log("resolve m3u8 fail: %s" % e)
-        return url
+        if not sub:
+            sub = raw
+        p_sub = host + "/m3u8proxy.php?u=" + self._b64url(sub)
+        p_real = (host + "/m3u8proxy.php?u=" + self._b64url(real)) if real else ""
+        clean = host + "/clean.php?h=" + raw.encode("utf-8").hex() + "&v=" + str(vod_id or 0)
+        cands = []
+        if re.search(r"(rstu6|tscjzy)", raw, re.I) and p_real:
+            order = [p_real, p_real + "&seg=direct", real, p_sub, p_sub + "&seg=direct", clean, sub]
+        elif "wsyzym3u8" in raw.lower():
+            order = [clean, p_sub, p_sub + "&seg=direct", sub, p_real, p_real + "&seg=direct"]
+        else:
+            order = [clean, p_sub, p_real, p_sub + "&seg=direct", p_real + "&seg=direct", real, sub]
+        for u in order:
+            if u and u not in cands:
+                cands.append(u)
+        for c in cands[:5]:
+            if self._probe_playable(c):
+                return c
+        return cands[0] if cands else raw
 
     def playerContent(self, flag, id, vipFlags):
         url = str(id or "").replace("&amp;", "&")
+        vod_id = 0
         if "/detail/" in url and not re.search(r"\.(m3u8|mp4)(\?|$)", url, re.I):
             im = _RE_VOD_ID.search(url)
             if im:
@@ -663,6 +746,7 @@ class Spider(Spider):
                 if jm:
                     try:
                         vod = json.loads(jm.group(1))
+                        vod_id = vod.get("id") or 0
                         lines = vod.get("lines") or []
                         li = 0
                         ei = 0
@@ -678,7 +762,7 @@ class Spider(Spider):
                         pass
         if url and not url.startswith("http"):
             url = self._fix_url(url)
-        url = self._resolve_m3u8(url)
+        url = self._resolve_m3u8(url, vod_id)
         return {
             "parse": 0,
             "playUrl": "",
